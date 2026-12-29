@@ -11,12 +11,11 @@
 #include <string.h>
 
 #define OIPC_RTP_HDR_MIN 12u
-#define OIPC_RTP_MAX_PKT 2048u
+#define OIPC_RTP_MAX_PKT 4096u
 #define OIPC_RTP_MAX_AU (4u << 20)
 #define OIPC_RTP_PS_MAX 4096u
 #define OIPC_RTP_DEFAULT_REORDER 64u
 #define OIPC_RTP_REORDER_MAX 256u
-#define OIPC_RTP_FRAME_PKTS_MAX 256u
 
 #define OIPC_ANNEXB_LEN 4u
 static const uint8_t oipc_annexb[OIPC_ANNEXB_LEN] = {0, 0, 0, 1};
@@ -41,8 +40,8 @@ struct oipc_rtp {
     int frame_active;
     int frame_marker_seen;
     int frame_gap;
-    struct oipc_rtp_pkt *frame_pkts;
-    unsigned frame_pkt_count;
+    int frame_keyframe;
+    int pending_gap;
 
     uint8_t *au;
     size_t au_len;
@@ -54,7 +53,7 @@ struct oipc_rtp {
     int wait_keyframe;
     int fu_active;
     uint8_t fu_hdr[2];
-    size_t fu_nal_len;
+    size_t fu_nal_off;
 
     /* H.264 FU-A */
     uint8_t h264_fu_indicator;
@@ -64,7 +63,7 @@ static uint16_t seq_after(uint16_t s) { return (uint16_t)(s + 1u); }
 
 static int seq_less(uint16_t a, uint16_t b)
 {
-    return (uint16_t)(b - a) < 0x8000u;
+    return a != b && (uint16_t)(b - a) < 0x8000u;
 }
 
 static unsigned seq_diff(uint16_t from, uint16_t to)
@@ -104,40 +103,82 @@ static size_t rtp_payload_off(const uint8_t *pkt, size_t len, size_t *pay_len)
             return 0;
         }
     }
-    *pay_len = len - off;
+    size_t payload_len = len - off;
+    if (pkt[0] & 0x20u) {
+        if (payload_len == 0u) {
+            return 0;
+        }
+        uint8_t pad = pkt[len - 1u];
+        if (pad == 0u || (size_t)pad > payload_len) {
+            return 0;
+        }
+        payload_len -= (size_t)pad;
+    }
+    *pay_len = payload_len;
     return off;
 }
 
-static int append_annexb_nal(uint8_t **buf, size_t *len, size_t *cap, const uint8_t *nal,
-                             size_t nal_len)
+static int au_reserve(struct oipc_rtp *r, size_t add_len)
 {
-    if (nal_len == 0) {
+    if (add_len == 0u) {
         return 0;
     }
-    size_t need = *len + OIPC_ANNEXB_LEN + nal_len;
+    if (add_len > OIPC_RTP_MAX_AU - r->au_len) {
+        return -1;
+    }
+    size_t need = r->au_len + add_len;
+    if (need <= r->au_cap) {
+        return 0;
+    }
+    size_t new_cap = r->au_cap ? r->au_cap : 4096u;
+    while (new_cap < need && new_cap < OIPC_RTP_MAX_AU) {
+        size_t grown = new_cap * 2u;
+        new_cap = grown > OIPC_RTP_MAX_AU ? OIPC_RTP_MAX_AU : grown;
+        if (new_cap == OIPC_RTP_MAX_AU) {
+            break;
+        }
+    }
+    if (new_cap < need) {
+        new_cap = need;
+    }
+    if (new_cap > OIPC_RTP_MAX_AU) {
+        return -1;
+    }
+    uint8_t *p = realloc(r->au, new_cap);
+    if (!p) {
+        return -1;
+    }
+    r->au = p;
+    r->au_cap = new_cap;
+    return 0;
+}
+
+static int au_append(struct oipc_rtp *r, const uint8_t *data, size_t len)
+{
+    if (len == 0u) {
+        return 0;
+    }
+    if (au_reserve(r, len) != 0) {
+        return -1;
+    }
+    memcpy(r->au + r->au_len, data, len);
+    r->au_len += len;
+    return 0;
+}
+
+static int append_annexb_nal(struct oipc_rtp *r, const uint8_t *nal, size_t nal_len)
+{
+    if (nal_len == 0u) {
+        return 0;
+    }
+    size_t need = OIPC_ANNEXB_LEN + nal_len;
     if (need > OIPC_RTP_MAX_AU) {
         return -1;
     }
-    if (need > *cap) {
-        size_t new_cap = *cap ? *cap : 4096u;
-        while (new_cap < need) {
-            new_cap *= 2u;
-        }
-        if (new_cap > OIPC_RTP_MAX_AU) {
-            new_cap = OIPC_RTP_MAX_AU;
-        }
-        uint8_t *p = realloc(*buf, new_cap);
-        if (!p) {
-            return -1;
-        }
-        *buf = p;
-        *cap = new_cap;
+    if (au_append(r, oipc_annexb, OIPC_ANNEXB_LEN) != 0) {
+        return -1;
     }
-    memcpy(*buf + *len, oipc_annexb, OIPC_ANNEXB_LEN);
-    *len += OIPC_ANNEXB_LEN;
-    memcpy(*buf + *len, nal, nal_len);
-    *len += nal_len;
-    return 0;
+    return au_append(r, nal, nal_len);
 }
 
 static int h264_nal_type(const uint8_t *nal, size_t len)
@@ -298,7 +339,7 @@ static int depayload_h264(struct oipc_rtp *r, const uint8_t *pay, size_t pay_len
                 return -1;
             }
         }
-        return append_annexb_nal(&r->au, &r->au_len, &r->au_cap, pay, pay_len);
+        return append_annexb_nal(r, pay, pay_len);
     }
     if (nal_type == 24) {
         /* STAP-A */
@@ -322,7 +363,7 @@ static int depayload_h264(struct oipc_rtp *r, const uint8_t *pay, size_t pay_len
                     return -1;
                 }
             }
-            if (append_annexb_nal(&r->au, &r->au_len, &r->au_cap, nal, sz) != 0) {
+            if (append_annexb_nal(r, nal, sz) != 0) {
                 return -1;
             }
             off += sz;
@@ -340,50 +381,29 @@ static int depayload_h264(struct oipc_rtp *r, const uint8_t *pay, size_t pay_len
         int t = (int)(fu_hdr & 0x1fu);
         const uint8_t *frag = pay + 2u;
         size_t frag_len = pay_len - 2u;
+        uint8_t nal_hdr = (uint8_t)((pay[0] & 0xe0u) | (unsigned)t);
 
-        if (start && end) {
-            uint8_t hdr = (uint8_t)((pay[0] & 0xe0u) | (unsigned)t);
-            uint8_t nal[2048];
-            if (frag_len + 1u > sizeof nal) {
+        if (start) {
+            if (r->fu_active) {
                 return -1;
             }
-            nal[0] = hdr;
-            memcpy(nal + 1, frag, frag_len);
-            if (h264_is_key_nal(t)) {
-                *key_out = 1;
-            }
-            if (h264_is_ps(t)) {
-                if (store_ps(r, nal, 1u + frag_len, 0) != 0) {
-                    return -1;
-                }
-            }
-            return append_annexb_nal(&r->au, &r->au_len, &r->au_cap, nal, 1u + frag_len);
-        }
-        if (start) {
-            r->fu_active = 1;
-            r->fu_hdr[0] = (uint8_t)((pay[0] & 0xe0u) | (unsigned)t);
-            r->fu_nal_len = 1;
-            if (r->au_cap < r->au_len + OIPC_ANNEXB_LEN + 2048u) {
-                size_t need = r->au_len + OIPC_ANNEXB_LEN + 2048u;
-                uint8_t *p = realloc(r->au, need);
-                if (!p) {
-                    return -1;
-                }
-                r->au = p;
-                r->au_cap = need;
-            }
-            memcpy(r->au + r->au_len, oipc_annexb, OIPC_ANNEXB_LEN);
-            r->au_len += OIPC_ANNEXB_LEN;
-            r->au[r->au_len++] = r->fu_hdr[0];
-            if (frag_len) {
-                if (r->au_len + frag_len > OIPC_RTP_MAX_AU) {
-                    return -1;
-                }
-                memcpy(r->au + r->au_len, frag, frag_len);
-                r->au_len += frag_len;
+            size_t nal_off = r->au_len + OIPC_ANNEXB_LEN;
+            if (au_append(r, oipc_annexb, OIPC_ANNEXB_LEN) != 0 || au_append(r, &nal_hdr, 1u) != 0 ||
+                au_append(r, frag, frag_len) != 0) {
+                return -1;
             }
             if (h264_is_key_nal(t)) {
                 *key_out = 1;
+            }
+            if (!end) {
+                r->fu_active = 1;
+                r->fu_hdr[0] = nal_hdr;
+                r->fu_nal_off = nal_off;
+                return 0;
+            }
+            if (h264_is_ps(t) &&
+                store_ps(r, r->au + nal_off, r->au_len - nal_off, 0) != 0) {
+                return -1;
             }
             return 0;
         }
@@ -394,22 +414,14 @@ static int depayload_h264(struct oipc_rtp *r, const uint8_t *pay, size_t pay_len
         if (t != expect_t) {
             return -1;
         }
-        if (r->au_len + frag_len > OIPC_RTP_MAX_AU) {
+        if (au_append(r, frag, frag_len) != 0) {
             return -1;
         }
-        memcpy(r->au + r->au_len, frag, frag_len);
-        r->au_len += frag_len;
         if (end) {
             r->fu_active = 0;
-            if (h264_is_ps(expect_t)) {
-                size_t i = r->au_len;
-                while (i >= OIPC_ANNEXB_LEN) {
-                    if (memcmp(r->au + i - OIPC_ANNEXB_LEN, oipc_annexb, OIPC_ANNEXB_LEN) == 0) {
-                        store_ps(r, r->au + i, r->au_len - i, 0);
-                        break;
-                    }
-                    i--;
-                }
+            if (h264_is_ps(expect_t) &&
+                store_ps(r, r->au + r->fu_nal_off, r->au_len - r->fu_nal_off, 0) != 0) {
+                return -1;
             }
         }
         return 0;
@@ -434,7 +446,7 @@ static int depayload_h265(struct oipc_rtp *r, const uint8_t *pay, size_t pay_len
                 return -1;
             }
         }
-        return append_annexb_nal(&r->au, &r->au_len, &r->au_cap, pay, pay_len);
+        return append_annexb_nal(r, pay, pay_len);
     }
     if (nal_type == 48) {
         /* AP */
@@ -458,7 +470,7 @@ static int depayload_h265(struct oipc_rtp *r, const uint8_t *pay, size_t pay_len
                     return -1;
                 }
             }
-            if (append_annexb_nal(&r->au, &r->au_len, &r->au_cap, nal, sz) != 0) {
+            if (append_annexb_nal(r, nal, sz) != 0) {
                 return -1;
             }
             off += sz;
@@ -480,40 +492,28 @@ static int depayload_h265(struct oipc_rtp *r, const uint8_t *pay, size_t pay_len
         uint8_t nal_hdr0 = (uint8_t)((pay[0] & 0x81u) | ((unsigned)t << 1));
         uint8_t nal_hdr1 = pay[1];
 
-        if (start && end) {
-            uint8_t nal[2048];
-            if (2u + frag_len > sizeof nal) {
-                return -1;
-            }
-            nal[0] = nal_hdr0;
-            nal[1] = nal_hdr1;
-            memcpy(nal + 2, frag, frag_len);
-            if (h265_is_key_nal(t)) {
-                *key_out = 1;
-            }
-            if (h265_is_ps(t)) {
-                if (store_ps(r, nal, 2u + frag_len, 1) != 0) {
-                    return -1;
-                }
-            }
-            return append_annexb_nal(&r->au, &r->au_len, &r->au_cap, nal, 2u + frag_len);
-        }
         if (start) {
-            r->fu_active = 1;
-            r->fu_hdr[0] = nal_hdr0;
-            r->fu_hdr[1] = nal_hdr1;
-            if (append_annexb_nal(&r->au, &r->au_len, &r->au_cap, r->fu_hdr, 2u) != 0) {
+            if (r->fu_active) {
                 return -1;
             }
-            if (frag_len) {
-                if (r->au_len + frag_len > OIPC_RTP_MAX_AU) {
-                    return -1;
-                }
-                memcpy(r->au + r->au_len, frag, frag_len);
-                r->au_len += frag_len;
+            size_t nal_off = r->au_len + OIPC_ANNEXB_LEN;
+            if (au_append(r, oipc_annexb, OIPC_ANNEXB_LEN) != 0 || au_append(r, &nal_hdr0, 1u) != 0 ||
+                au_append(r, &nal_hdr1, 1u) != 0 || au_append(r, frag, frag_len) != 0) {
+                return -1;
             }
             if (h265_is_key_nal(t)) {
                 *key_out = 1;
+            }
+            if (!end) {
+                r->fu_active = 1;
+                r->fu_hdr[0] = nal_hdr0;
+                r->fu_hdr[1] = nal_hdr1;
+                r->fu_nal_off = nal_off;
+                return 0;
+            }
+            if (h265_is_ps(t) &&
+                store_ps(r, r->au + nal_off, r->au_len - nal_off, 1) != 0) {
+                return -1;
             }
             return 0;
         }
@@ -524,22 +524,14 @@ static int depayload_h265(struct oipc_rtp *r, const uint8_t *pay, size_t pay_len
         if (t != expect_t) {
             return -1;
         }
-        if (r->au_len + frag_len > OIPC_RTP_MAX_AU) {
+        if (au_append(r, frag, frag_len) != 0) {
             return -1;
         }
-        memcpy(r->au + r->au_len, frag, frag_len);
-        r->au_len += frag_len;
         if (end) {
             r->fu_active = 0;
-            if (h265_is_ps(expect_t)) {
-                size_t i = r->au_len;
-                while (i >= OIPC_ANNEXB_LEN) {
-                    if (memcmp(r->au + i - OIPC_ANNEXB_LEN, oipc_annexb, OIPC_ANNEXB_LEN) == 0) {
-                        store_ps(r, r->au + i, r->au_len - i, 1);
-                        break;
-                    }
-                    i--;
-                }
+            if (h265_is_ps(expect_t) &&
+                store_ps(r, r->au + r->fu_nal_off, r->au_len - r->fu_nal_off, 1) != 0) {
+                return -1;
             }
         }
         return 0;
@@ -552,62 +544,27 @@ static void clear_frame(struct oipc_rtp *r)
     r->frame_active = 0;
     r->frame_marker_seen = 0;
     r->frame_gap = 0;
-    r->frame_pkt_count = 0;
+    r->frame_keyframe = 0;
     r->au_len = 0;
     r->fu_active = 0;
 }
 
-static int frame_seq_ok(const struct oipc_rtp *r)
-{
-    if (r->frame_pkt_count == 0u) {
-        return 1;
-    }
-    uint16_t min_s = (uint16_t)(((uint16_t)r->frame_pkts[0].data[2] << 8) | r->frame_pkts[0].data[3]);
-    uint16_t max_s = min_s;
-    for (unsigned i = 1; i < r->frame_pkt_count; i++) {
-        const uint8_t *pkt = r->frame_pkts[i].data;
-        uint16_t s = (uint16_t)(((uint16_t)pkt[2] << 8) | pkt[3]);
-        if (seq_less(s, min_s)) {
-            min_s = s;
-        }
-        if (seq_less(max_s, s)) {
-            max_s = s;
-        }
-    }
-    return seq_diff(min_s, max_s) + 1u == r->frame_pkt_count;
-}
-
-static int compare_seq_pkt(const void *a, const void *b)
-{
-    const struct oipc_rtp_pkt *pa = a;
-    const struct oipc_rtp_pkt *pb = b;
-    uint16_t sa = (uint16_t)(((uint16_t)pa->data[2] << 8) | pa->data[3]);
-    uint16_t sb = (uint16_t)(((uint16_t)pb->data[2] << 8) | pb->data[3]);
-    if (seq_less(sa, sb)) {
-        return -1;
-    }
-    if (seq_less(sb, sa)) {
-        return 1;
-    }
-    return 0;
-}
-
 static void emit_au(struct oipc_rtp *r, int keyframe, int damaged)
 {
-    if (r->au_len == 0u) {
-        return;
-    }
     if (damaged) {
         r->wait_keyframe = 1;
+        return;
+    }
+    if (r->au_len == 0u) {
         return;
     }
     if (r->wait_keyframe && !keyframe) {
         return;
     }
 
-    uint8_t *out = r->au;
+    const uint8_t *out = r->au;
     size_t out_len = r->au_len;
-    uint8_t stack[OIPC_RTP_PS_MAX + OIPC_RTP_MAX_AU];
+    uint8_t *prefixed = NULL;
     int need_ps = 0;
     if (keyframe && r->ps_len) {
         if (r->codec == OIPC_RTP_H264) {
@@ -617,20 +574,23 @@ static void emit_au(struct oipc_rtp *r, int keyframe, int damaged)
         }
     }
     if (need_ps) {
-        if (r->ps_len + r->au_len > sizeof stack) {
+        size_t total = r->ps_len + r->au_len;
+        prefixed = malloc(total);
+        if (!prefixed) {
             r->wait_keyframe = 1;
             return;
         }
-        memcpy(stack, r->ps, r->ps_len);
-        memcpy(stack + r->ps_len, r->au, r->au_len);
-        out = stack;
-        out_len = r->ps_len + r->au_len;
+        memcpy(prefixed, r->ps, r->ps_len);
+        memcpy(prefixed + r->ps_len, r->au, r->au_len);
+        out = prefixed;
+        out_len = total;
     }
 
     r->wait_keyframe = 0;
     if (r->on_access_unit) {
         r->on_access_unit(r->on_ctx, out, out_len, keyframe);
     }
+    free(prefixed);
 }
 
 static void finish_frame(struct oipc_rtp *r)
@@ -638,45 +598,8 @@ static void finish_frame(struct oipc_rtp *r)
     if (!r->frame_active) {
         return;
     }
-    int damaged = r->frame_gap || !frame_seq_ok(r);
-    int keyframe = 0;
-
-    if (r->frame_pkt_count > 1u) {
-        qsort(r->frame_pkts, r->frame_pkt_count, sizeof r->frame_pkts[0], compare_seq_pkt);
-    }
-
-    for (unsigned i = 0; i < r->frame_pkt_count; i++) {
-        const uint8_t *pkt = r->frame_pkts[i].data;
-        size_t len = r->frame_pkts[i].len;
-        size_t pay_len;
-        size_t off = rtp_payload_off(pkt, len, &pay_len);
-        if (off == 0u) {
-            damaged = 1;
-            continue;
-        }
-        int key_part = 0;
-        int rc;
-        if (r->codec == OIPC_RTP_H264) {
-            rc = depayload_h264(r, pkt + off, pay_len, &key_part);
-        } else {
-            rc = depayload_h265(r, pkt + off, pay_len, &key_part);
-        }
-        if (rc != 0) {
-            damaged = 1;
-            r->au_len = 0;
-            r->fu_active = 0;
-            break;
-        }
-        if (key_part) {
-            keyframe = 1;
-        }
-    }
-
-    if (r->fu_active) {
-        damaged = 1;
-    }
-
-    emit_au(r, keyframe, damaged);
+    int damaged = r->frame_gap || r->fu_active;
+    emit_au(r, r->frame_keyframe, damaged);
     clear_frame(r);
 }
 
@@ -684,22 +607,9 @@ static void note_seq_gap(struct oipc_rtp *r)
 {
     if (r->frame_active) {
         r->frame_gap = 1;
+    } else {
+        r->pending_gap = 1;
     }
-}
-
-static int push_frame_pkt(struct oipc_rtp *r, const uint8_t *pkt, size_t len)
-{
-    if (r->frame_pkt_count >= OIPC_RTP_FRAME_PKTS_MAX) {
-        r->frame_gap = 1;
-        return -1;
-    }
-    if (len > OIPC_RTP_MAX_PKT) {
-        return -1;
-    }
-    struct oipc_rtp_pkt *slot = &r->frame_pkts[r->frame_pkt_count++];
-    memcpy(slot->data, pkt, len);
-    slot->len = len;
-    return 0;
 }
 
 static void process_rtp(struct oipc_rtp *r, const uint8_t *pkt, size_t len)
@@ -710,9 +620,10 @@ static void process_rtp(struct oipc_rtp *r, const uint8_t *pkt, size_t len)
     if ((pkt[0] >> 6) != 2u) {
         return;
     }
-    uint32_t ts = ((uint32_t)pkt[4] << 24) | ((uint32_t)pkt[5] << 16) | ((uint32_t)pkt[6] << 8) |
-                pkt[7];
+    uint32_t ts = rtp_ts(pkt);
     int marker = (pkt[1] >> 7) & 1;
+    size_t pay_len = 0;
+    size_t pay_off = rtp_payload_off(pkt, len, &pay_len);
 
     if (r->frame_active && ts != r->frame_ts) {
         finish_frame(r);
@@ -721,15 +632,34 @@ static void process_rtp(struct oipc_rtp *r, const uint8_t *pkt, size_t len)
         r->frame_ts = ts;
         r->frame_active = 1;
         r->frame_marker_seen = 0;
-        r->frame_gap = 0;
-        r->frame_pkt_count = 0;
+        r->frame_gap = r->pending_gap;
+        r->pending_gap = 0;
+        r->frame_keyframe = 0;
         r->au_len = 0;
         r->fu_active = 0;
     }
 
-    if (push_frame_pkt(r, pkt, len) != 0) {
+    if (pay_off == 0u || pay_len == 0u) {
         r->frame_gap = 1;
+        r->au_len = 0;
+        r->fu_active = 0;
+    } else if (!r->frame_gap) {
+        int key_part = 0;
+        int rc;
+        if (r->codec == OIPC_RTP_H264) {
+            rc = depayload_h264(r, pkt + pay_off, pay_len, &key_part);
+        } else {
+            rc = depayload_h265(r, pkt + pay_off, pay_len, &key_part);
+        }
+        if (rc != 0) {
+            r->frame_gap = 1;
+            r->au_len = 0;
+            r->fu_active = 0;
+        } else if (key_part) {
+            r->frame_keyframe = 1;
+        }
     }
+
     if (marker) {
         r->frame_marker_seen = 1;
         finish_frame(r);
@@ -765,6 +695,19 @@ static int reorder_insert(struct oipc_rtp *r, const uint8_t *pkt, size_t len)
     return 0;
 }
 
+static void reorder_drop_old(struct oipc_rtp *r, uint16_t limit)
+{
+    unsigned i = 0;
+    while (i < r->reorder_count) {
+        uint16_t s = (uint16_t)(((uint16_t)r->reorder[i].data[2] << 8) | r->reorder[i].data[3]);
+        if (seq_less(s, limit)) {
+            r->reorder[i] = r->reorder[--r->reorder_count];
+        } else {
+            i++;
+        }
+    }
+}
+
 static void reorder_drain(struct oipc_rtp *r)
 {
     for (;;) {
@@ -779,58 +722,19 @@ static void reorder_drain(struct oipc_rtp *r)
         process_rtp(r, buf, len);
         r->next_seq = seq_after(r->next_seq);
     }
+    reorder_drop_old(r, r->next_seq);
 }
 
 static void reorder_skip_to(struct oipc_rtp *r, uint16_t seq)
 {
+    if (!seq_less(r->next_seq, seq)) {
+        return;
+    }
     while (r->next_seq != seq) {
         note_seq_gap(r);
         r->next_seq = seq_after(r->next_seq);
     }
-}
-
-static void reorder_advance_on_new_ts(struct oipc_rtp *r, uint16_t seq, uint32_t ts)
-{
-    if (!r->reorder_count || !seq_less(r->next_seq, seq)) {
-        return;
-    }
-    uint32_t buf_min_ts = UINT32_MAX;
-    uint16_t buf_min_seq = 0xffffu;
-    int have_min = 0;
-    for (unsigned i = 0; i < r->reorder_count; i++) {
-        uint32_t t = rtp_ts(r->reorder[i].data);
-        uint16_t s = rtp_seq(r->reorder[i].data);
-        if (t < buf_min_ts) {
-            buf_min_ts = t;
-        }
-        if (!have_min || seq_less(s, buf_min_seq)) {
-            buf_min_seq = s;
-            have_min = 1;
-        }
-    }
-    if (ts <= buf_min_ts) {
-        return;
-    }
-    if (have_min && seq_less(buf_min_seq, seq)) {
-        reorder_skip_to(r, buf_min_seq);
-        reorder_drain(r);
-    }
-    if (seq_less(r->next_seq, seq)) {
-        reorder_skip_to(r, seq);
-    }
-}
-
-static void reorder_drop_old(struct oipc_rtp *r, uint16_t limit)
-{
-    unsigned i = 0;
-    while (i < r->reorder_count) {
-        uint16_t s = (uint16_t)(((uint16_t)r->reorder[i].data[2] << 8) | r->reorder[i].data[3]);
-        if (seq_less(s, limit)) {
-            r->reorder[i] = r->reorder[--r->reorder_count];
-        } else {
-            i++;
-        }
-    }
+    reorder_drop_old(r, r->next_seq);
 }
 
 struct oipc_rtp *oipc_rtp_create(const struct oipc_rtp_cfg *cfg)
@@ -838,7 +742,7 @@ struct oipc_rtp *oipc_rtp_create(const struct oipc_rtp_cfg *cfg)
     if (!cfg || !cfg->on_access_unit) {
         return NULL;
     }
-  if (cfg->codec != OIPC_RTP_H264 && cfg->codec != OIPC_RTP_H265) {
+    if (cfg->codec != OIPC_RTP_H264 && cfg->codec != OIPC_RTP_H265) {
         return NULL;
     }
     unsigned depth = cfg->reorder_depth ? cfg->reorder_depth : OIPC_RTP_DEFAULT_REORDER;
@@ -855,8 +759,7 @@ struct oipc_rtp *oipc_rtp_create(const struct oipc_rtp_cfg *cfg)
     r->on_ctx = cfg->on_ctx;
     r->reorder_depth = depth;
     r->reorder = calloc(depth, sizeof *r->reorder);
-    r->frame_pkts = calloc(OIPC_RTP_FRAME_PKTS_MAX, sizeof *r->frame_pkts);
-    if (!r->reorder || !r->frame_pkts) {
+    if (!r->reorder) {
         oipc_rtp_destroy(r);
         return NULL;
     }
@@ -871,7 +774,6 @@ void oipc_rtp_destroy(struct oipc_rtp *rtp)
     }
     free(rtp->au);
     free(rtp->reorder);
-    free(rtp->frame_pkts);
     free(rtp);
 }
 
@@ -885,6 +787,7 @@ void oipc_rtp_reset(struct oipc_rtp *rtp)
     rtp->have_seq = 0;
     rtp->wait_keyframe = 1;
     rtp->fu_active = 0;
+    rtp->pending_gap = 0;
 }
 
 void oipc_rtp_flush(struct oipc_rtp *rtp)
@@ -893,7 +796,6 @@ void oipc_rtp_flush(struct oipc_rtp *rtp)
         return;
     }
     if (rtp->frame_active && !rtp->frame_marker_seen) {
-        rtp->frame_gap = 1;
         finish_frame(rtp);
     }
 }
@@ -903,26 +805,23 @@ int oipc_rtp_input(struct oipc_rtp *r, const uint8_t *pkt, size_t len)
     if (!r || !pkt) {
         return -1;
     }
-    if ((pkt[0] >> 6) != 2u || len < OIPC_RTP_HDR_MIN) {
+    if (len < OIPC_RTP_HDR_MIN || len > OIPC_RTP_MAX_PKT) {
+        return -1;
+    }
+    if ((pkt[0] >> 6) != 2u) {
         return -1;
     }
     size_t pay_len;
-    if (rtp_payload_off(pkt, len, &pay_len) == 0u) {
-        return -1;
-    }
-    if (pay_len == 0u) {
+    if (rtp_payload_off(pkt, len, &pay_len) == 0u || pay_len == 0u) {
         return -1;
     }
 
     uint16_t seq = rtp_seq(pkt);
-    uint32_t ts = rtp_ts(pkt);
 
     if (!r->have_seq) {
         r->next_seq = seq;
         r->have_seq = 1;
     }
-
-    reorder_advance_on_new_ts(r, seq, ts);
 
     if (seq == r->next_seq) {
         process_rtp(r, pkt, len);
@@ -932,22 +831,41 @@ int oipc_rtp_input(struct oipc_rtp *r, const uint8_t *pkt, size_t len)
     }
 
     if (seq_less(seq, r->next_seq)) {
+        unsigned behind = seq_diff(seq, r->next_seq);
+        if (!r->frame_active && r->reorder_count == 0u && behind > r->reorder_depth) {
+            r->next_seq = seq;
+            r->wait_keyframe = 1;
+            process_rtp(r, pkt, len);
+            r->next_seq = seq_after(r->next_seq);
+            reorder_drain(r);
+        }
         return 0;
     }
 
     unsigned gap = seq_diff(r->next_seq, seq);
     if (gap > r->reorder_depth) {
+        if (reorder_insert(r, pkt, len) == 0) {
+            uint16_t target = seq;
+            for (unsigned i = 0; i < r->reorder_count; i++) {
+                uint16_t s = rtp_seq(r->reorder[i].data);
+                if (seq_less(r->next_seq, s) && seq_less(s, target)) {
+                    target = s;
+                }
+            }
+            reorder_skip_to(r, target);
+            reorder_drain(r);
+            return 0;
+        }
+
         reorder_skip_to(r, seq);
         process_rtp(r, pkt, len);
-        r->next_seq = seq_after(r->next_seq);
-        reorder_drop_old(r, r->next_seq);
+        r->next_seq = seq_after(seq);
         reorder_drain(r);
         return 0;
     }
 
     if (reorder_insert(r, pkt, len) != 0) {
         note_seq_gap(r);
-        return 0;
     }
     return 0;
 }

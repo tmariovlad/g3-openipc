@@ -45,15 +45,15 @@ def write_case(
 
 def main() -> int:
     out_path = sys.argv[1]
-    sps = bytes([0x67, 0x42, 0x00, 0x1F])
-    pps = bytes([0x68, 0xCE, 0x38, 0x80])
     idr = bytes([0x65, 0x88, 0xAA, 0xBB])
     p1 = bytes([0x41, 0x9A, 0x01])
     p2 = bytes([0x41, 0x9A, 0x02])
+    p3 = bytes([0x41, 0x9A, 0x03])
+    idr2 = bytes([0x65, 0x90, 0x91])
 
     with open(out_path, "wb") as fh:
         fh.write(b"ORTP")
-        fh.write(struct.pack(">II", 1, 3))
+        fh.write(struct.pack(">II", 1, 5))
 
         # Case 0: numpy reorder — three fragments of one P-frame, permuted.
         pkts_ordered = [
@@ -72,7 +72,7 @@ def main() -> int:
             ignore_aus=1,
         )
 
-        # Case 1: loss — middle RTP packet of a two-part P-frame missing.
+        # Case 1: loss and gap recovery — drop non-key until next keyframe.
         write_case(
             fh,
             0,
@@ -80,40 +80,61 @@ def main() -> int:
                 rtp_packet(0, 1, True, idr),
                 rtp_packet(1, 2, False, p1),
                 rtp_packet(3, 2, True, p2),
+                rtp_packet(80, 3, True, p3),
+                rtp_packet(81, 4, True, idr2),
             ],
-            None,
+            annexb_au(idr2),
+            keyframe=1,
             ignore_aus=1,
         )
 
-        # Case 2: H.264 FU-A split across three RTP packets (single IDR NAL).
-        body = bytes([0x10, 0x20, 0x30, 0x40, 0x50, 0x60])
-        idr_nal = bytes([0x65]) + body
-        fu = []
-        fu.append(
-            rtp_packet(
-                0,
-                9,
-                False,
-                bytes([0x7C, 0x85]) + body[:2],
-            )
+        # Case 2: H.264 FU-A over 4 KiB.
+        h264_body = bytes((i & 0xFF) for i in range(5000))
+        h264_nal = bytes([0x65]) + h264_body
+        write_case(
+            fh,
+            0,
+            [
+                rtp_packet(0, 9, False, bytes([0x7C, 0x85]) + h264_body[:1700]),
+                rtp_packet(1, 9, False, bytes([0x7C, 0x05]) + h264_body[1700:3400]),
+                rtp_packet(2, 9, True, bytes([0x7C, 0x45]) + h264_body[3400:]),
+            ],
+            annexb_au(h264_nal),
+            keyframe=1,
         )
-        fu.append(
-            rtp_packet(
-                1,
-                9,
-                False,
-                bytes([0x7C, 0x05]) + body[2:5],
-            )
+
+        # Case 3: H.265 FU over 4 KiB.
+        h265_body = bytes(((i * 3) & 0xFF) for i in range(5000))
+        h265_nal = bytes([0x26, 0x01]) + h265_body
+        write_case(
+            fh,
+            1,
+            [
+                rtp_packet(0, 11, False, bytes([0x62, 0x01, 0x93]) + h265_body[:1700]),
+                rtp_packet(1, 11, False, bytes([0x62, 0x01, 0x13]) + h265_body[1700:3400]),
+                rtp_packet(2, 11, True, bytes([0x62, 0x01, 0x53]) + h265_body[3400:]),
+            ],
+            annexb_au(h265_nal),
+            keyframe=1,
         )
-        fu.append(
-            rtp_packet(
-                2,
-                9,
-                True,
-                bytes([0x7C, 0x45]) + body[5:],
-            )
+
+        # Case 4: H.265 depayload error requires waiting for keyframe.
+        h265_idr = bytes([0x26, 0x01, 0x80, 0x10])
+        h265_p = bytes([0x02, 0x01, 0x55, 0x66])
+        bad_ap = bytes([0x60, 0x01, 0x00, 0xFF])
+        write_case(
+            fh,
+            1,
+            [
+                rtp_packet(0, 20, True, h265_idr),
+                rtp_packet(1, 21, True, bad_ap),
+                rtp_packet(2, 22, True, h265_p),
+                rtp_packet(3, 23, True, h265_idr),
+            ],
+            annexb_au(h265_idr),
+            keyframe=1,
+            ignore_aus=1,
         )
-        write_case(fh, 0, fu, annexb_au(idr_nal), keyframe=1)
 
     return 0
 

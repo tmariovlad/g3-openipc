@@ -32,8 +32,10 @@ struct oipc_rtp *oipc_rtp_create(const struct oipc_rtp_cfg *cfg);
 void oipc_rtp_destroy(struct oipc_rtp *rtp);
 
 /*
- * Feed one RTP datagram (typical UDP payload). Malformed packets are ignored
- * and reported with -1; they do not affect picture sync state.
+ * Feed one RTP datagram (typical UDP payload). Returns -1 only for malformed
+ * RTP datagrams (bad header/layout). Payload depacketisation errors are
+ * treated as picture damage and reported via normal 0 return while sync state
+ * is updated to wait for the next keyframe.
  */
 int oipc_rtp_input(struct oipc_rtp *rtp, const uint8_t *pkt, size_t len);
 

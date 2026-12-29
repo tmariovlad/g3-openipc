@@ -25,3 +25,13 @@ cc "${CFLAGS[@]}" \
 
 python3 test/oipc_rtp_vectors.py "$work/vectors.bin"
 "$work/oipc_rtp_test" --vectors "$work/vectors.bin"
+
+if cc "${CFLAGS[@]}" -fno-omit-frame-pointer -fsanitize=address,undefined \
+  service/oipc_rtp.c \
+  test/oipc_rtp_test.c \
+  -o "$work/oipc_rtp_test_asan"; then
+  ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 \
+    "$work/oipc_rtp_test_asan"
+  ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 \
+    "$work/oipc_rtp_test_asan" --vectors "$work/vectors.bin"
+fi

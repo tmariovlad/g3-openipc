@@ -2,6 +2,7 @@
 #include "oipc_rtp.h"
 
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -35,9 +36,30 @@ static size_t make_rtp(uint8_t *out, uint16_t seq, uint32_t ts, int marker, cons
     return 12u + pay_len;
 }
 
+static size_t make_rtp_padded(uint8_t *out, uint16_t seq, uint32_t ts, int marker, const uint8_t *pay,
+                              size_t pay_len, uint8_t pad_len)
+{
+    out[0] = 0xa0;
+    out[1] = (uint8_t)((marker ? 0x80 : 0) | 96);
+    out[2] = (uint8_t)(seq >> 8);
+    out[3] = (uint8_t)(seq);
+    out[4] = (uint8_t)(ts >> 24);
+    out[5] = (uint8_t)(ts >> 16);
+    out[6] = (uint8_t)(ts >> 8);
+    out[7] = (uint8_t)(ts);
+    memset(out + 8, 0x22, 4);
+    memcpy(out + 12, pay, pay_len);
+    if (pad_len > 1u) {
+        memset(out + 12 + pay_len, 0, (size_t)pad_len - 1u);
+    }
+    out[12 + pay_len + (size_t)pad_len - 1u] = pad_len;
+    return 12u + pay_len + pad_len;
+}
+
 typedef struct {
-    const uint8_t *data;
+    uint8_t *data;
     size_t len;
+    size_t cap;
     int keyframe;
     int got;
     int au_count;
@@ -53,15 +75,35 @@ static void on_au(void *ctx, const uint8_t *data, size_t len, int keyframe)
     if ((unsigned)s->au_count <= s->ignore_before) {
         return;
     }
-    if (s->got) {
-        fprintf(stderr, "unexpected extra AU\n");
-        failures++;
-        return;
+    if (len > s->cap) {
+        uint8_t *p = realloc(s->data, len);
+        if (!p) {
+            failures++;
+            return;
+        }
+        s->data = p;
+        s->cap = len;
     }
-    s->data = data;
+    memcpy(s->data, data, len);
     s->len = len;
     s->keyframe = keyframe;
     s->got = 1;
+}
+
+static void sink_reset_capture(au_sink *sink)
+{
+    sink->got = 0;
+    sink->len = 0;
+    sink->keyframe = 0;
+}
+
+static void sink_free(au_sink *sink)
+{
+    free(sink->data);
+    sink->data = NULL;
+    sink->len = 0;
+    sink->cap = 0;
+    sink->got = 0;
 }
 
 static int nal_has(const uint8_t *au, size_t au_len, const uint8_t *nal, size_t nal_len)
@@ -94,6 +136,7 @@ static void test_h264_single_idr(void)
     expect(sink.len == 4u + sizeof idr, "idr len");
     expect(memcmp(sink.data, annexb, 4) == 0, "idr annexb");
     oipc_rtp_destroy(r);
+    sink_free(&sink);
 }
 
 static void test_h264_ps_before_idr(void)
@@ -128,6 +171,7 @@ static void test_h264_ps_before_idr(void)
     expect(nal_has(sink.data, sink.len, pps, sizeof pps), "idr has pps");
     expect(nal_has(sink.data, sink.len, idr, sizeof idr), "idr has slice");
     oipc_rtp_destroy(r);
+    sink_free(&sink);
 }
 
 static void test_h264_stap_a(void)
@@ -163,6 +207,7 @@ static void test_h264_stap_a(void)
     expect(sink.got && sink.keyframe, "stap idr");
     expect(nal_has(sink.data, sink.len, idr, sizeof idr), "stap idr nal");
     oipc_rtp_destroy(r);
+    sink_free(&sink);
 }
 
 static void test_h264_fu_a(void)
@@ -195,13 +240,15 @@ static void test_h264_fu_a(void)
     expect(sink.got && sink.keyframe, "fu idr");
     expect(nal_has(sink.data, sink.len, idr, sizeof idr), "fu payload");
     oipc_rtp_destroy(r);
+    sink_free(&sink);
 }
 
-static void test_h264_loss_then_key(void)
+static void test_h264_loss_waits_for_key(void)
 {
     static const uint8_t idr[] = {0x65, 0x01, 0x02};
     static const uint8_t p1[] = {0x41, 0x9a, 0x10};
     static const uint8_t p2[] = {0x41, 0x9a, 0x20};
+    static const uint8_t p3[] = {0x41, 0x9a, 0x30};
     static const uint8_t idr2[] = {0x65, 0xaa, 0xbb};
     uint8_t rtp[64];
     au_sink sink = {0};
@@ -209,25 +256,29 @@ static void test_h264_loss_then_key(void)
         .codec = OIPC_RTP_H264,
         .on_access_unit = on_au,
         .on_ctx = &sink,
+        .reorder_depth = 1,
     });
 
     size_t n = make_rtp(rtp, 0, 1, 1, idr, sizeof idr);
     expect(oipc_rtp_input(r, rtp, n) == 0, "k0");
     expect(sink.got, "first key");
 
-    sink.got = 0;
+    sink_reset_capture(&sink);
     n = make_rtp(rtp, 1, 2, 0, p1, sizeof p1);
     expect(oipc_rtp_input(r, rtp, n) == 0, "p part1");
     /* skip seq 2 (lost) */
     n = make_rtp(rtp, 3, 2, 1, p2, sizeof p2);
     expect(oipc_rtp_input(r, rtp, n) == 0, "p part2 gap");
-    expect(!sink.got, "damaged p dropped");
+    n = make_rtp(rtp, 4, 3, 1, p3, sizeof p3);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "next p");
+    expect(!sink.got, "drop non-key after damage");
 
-    sink.got = 0;
-    n = make_rtp(rtp, 4, 3, 1, idr2, sizeof idr2);
+    sink_reset_capture(&sink);
+    n = make_rtp(rtp, 5, 4, 1, idr2, sizeof idr2);
     expect(oipc_rtp_input(r, rtp, n) == 0, "k1");
     expect(sink.got && sink.keyframe, "resync key");
     oipc_rtp_destroy(r);
+    sink_free(&sink);
 }
 
 static void test_h264_reorder(void)
@@ -257,6 +308,7 @@ static void test_h264_reorder(void)
     expect(oipc_rtp_input(r, rtp, n) == 0, "p1 late");
     expect(sink.got && !sink.keyframe, "p frame ok");
     oipc_rtp_destroy(r);
+    sink_free(&sink);
 }
 
 static void test_malformed(void)
@@ -273,8 +325,9 @@ static void test_malformed(void)
     expect(oipc_rtp_input(r, rtp, n) == 0, "good");
     expect(sink.got, "good au");
 
-    sink.got = 0;
+    sink_reset_capture(&sink);
     expect(oipc_rtp_input(r, rtp, 3) == -1, "short rtp");
+    expect(oipc_rtp_input(r, rtp, 0) == -1, "zero len");
     expect(oipc_rtp_input(r, NULL, 10) == -1, "null");
     rtp[0] = 0x00;
     expect(oipc_rtp_input(r, rtp, n) == -1, "bad version");
@@ -284,11 +337,12 @@ static void test_malformed(void)
     expect(oipc_rtp_input(r, rtp, n) == 0, "bad stap accepted rtp");
     expect(!sink.got, "bad stap no au");
 
-    sink.got = 0;
+    sink_reset_capture(&sink);
     n = make_rtp(rtp, 2, 3, 1, idr, sizeof idr);
     expect(oipc_rtp_input(r, rtp, n) == 0, "recover idr");
     expect(sink.got, "recover after bad");
     oipc_rtp_destroy(r);
+    sink_free(&sink);
 }
 
 static void test_h265_ap(void)
@@ -322,6 +376,7 @@ static void test_h265_ap(void)
     expect(nal_has(sink.data, sink.len, vps, sizeof vps), "h265 vps");
     expect(nal_has(sink.data, sink.len, idr, sizeof idr), "h265 idr");
     oipc_rtp_destroy(r);
+    sink_free(&sink);
 }
 
 static void test_h265_fu(void)
@@ -354,6 +409,296 @@ static void test_h265_fu(void)
     expect(sink.got && sink.keyframe, "265 fu key");
     expect(nal_has(sink.data, sink.len, idr, sizeof idr), "265 fu nal");
     oipc_rtp_destroy(r);
+    sink_free(&sink);
+}
+
+static void test_h265_loss_waits_for_key(void)
+{
+    static const uint8_t idr[] = {0x26, 0x01, 0x80, 0x10};
+    static const uint8_t nonkey[] = {0x02, 0x01, 0x55, 0x66};
+    uint8_t rtp[128];
+    au_sink sink = {0};
+    struct oipc_rtp *r = oipc_rtp_create(&(struct oipc_rtp_cfg){
+        .codec = OIPC_RTP_H265,
+        .on_access_unit = on_au,
+        .on_ctx = &sink,
+    });
+
+    size_t n = make_rtp(rtp, 0, 1, 1, idr, sizeof idr);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "h265 key");
+    expect(sink.got && sink.keyframe, "h265 key out");
+
+    sink_reset_capture(&sink);
+    /* Malformed AP damages sync state. */
+    static const uint8_t bad_ap[] = {0x60, 0x01, 0x00, 0xff};
+    n = make_rtp(rtp, 1, 2, 1, bad_ap, sizeof bad_ap);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "h265 bad ap");
+    expect(!sink.got, "h265 damaged dropped");
+
+    n = make_rtp(rtp, 2, 3, 1, nonkey, sizeof nonkey);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "h265 nonkey after loss");
+    expect(!sink.got, "h265 wait key");
+
+    n = make_rtp(rtp, 3, 4, 1, idr, sizeof idr);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "h265 key resync");
+    expect(sink.got && sink.keyframe, "h265 key recovers");
+    oipc_rtp_destroy(r);
+    sink_free(&sink);
+}
+
+static void test_h264_large_fu(void)
+{
+    const size_t body_len = 5000u;
+    uint8_t *body = malloc(body_len);
+    uint8_t *nal = malloc(body_len + 1u);
+    uint8_t *exp = malloc(body_len + 5u);
+    uint8_t *rtp = malloc(12u + 2u + 2000u);
+    expect(body && nal && exp && rtp, "alloc h264 large fu");
+    if (!body || !nal || !exp || !rtp) {
+        free(body);
+        free(nal);
+        free(exp);
+        free(rtp);
+        return;
+    }
+    for (size_t i = 0; i < body_len; i++) {
+        body[i] = (uint8_t)(i & 0xffu);
+    }
+    nal[0] = 0x65;
+    memcpy(nal + 1, body, body_len);
+    memcpy(exp, annexb, 4);
+    memcpy(exp + 4, nal, body_len + 1u);
+
+    au_sink sink = {0};
+    struct oipc_rtp *r = oipc_rtp_create(&(struct oipc_rtp_cfg){
+        .codec = OIPC_RTP_H264,
+        .on_access_unit = on_au,
+        .on_ctx = &sink,
+    });
+
+    size_t chunks[3] = {1700u, 1700u, 1600u};
+    size_t offset = 0;
+    for (size_t i = 0; i < 3u; i++) {
+        uint8_t pay[2002];
+        pay[0] = 0x7c;
+        pay[1] = 0x05;
+        if (i == 0u) {
+            pay[1] |= 0x80;
+        }
+        if (i == 2u) {
+            pay[1] |= 0x40;
+        }
+        memcpy(pay + 2, body + offset, chunks[i]);
+        size_t n = make_rtp(rtp, (uint16_t)i, 99, i == 2u, pay, chunks[i] + 2u);
+        expect(oipc_rtp_input(r, rtp, n) == 0, "h264 large fu input");
+        offset += chunks[i];
+    }
+
+    expect(sink.got && sink.keyframe, "h264 large fu got");
+    expect(sink.len == body_len + 5u, "h264 large fu len");
+    expect(memcmp(sink.data, exp, body_len + 5u) == 0, "h264 large fu bytes");
+    oipc_rtp_destroy(r);
+    sink_free(&sink);
+    free(body);
+    free(nal);
+    free(exp);
+    free(rtp);
+}
+
+static void test_h265_large_fu(void)
+{
+    const size_t body_len = 5000u;
+    uint8_t *body = malloc(body_len);
+    uint8_t *nal = malloc(body_len + 2u);
+    uint8_t *exp = malloc(body_len + 6u);
+    uint8_t *rtp = malloc(12u + 3u + 2000u);
+    expect(body && nal && exp && rtp, "alloc h265 large fu");
+    if (!body || !nal || !exp || !rtp) {
+        free(body);
+        free(nal);
+        free(exp);
+        free(rtp);
+        return;
+    }
+    for (size_t i = 0; i < body_len; i++) {
+        body[i] = (uint8_t)((i * 3u) & 0xffu);
+    }
+    nal[0] = 0x26;
+    nal[1] = 0x01;
+    memcpy(nal + 2, body, body_len);
+    memcpy(exp, annexb, 4);
+    memcpy(exp + 4, nal, body_len + 2u);
+
+    au_sink sink = {0};
+    struct oipc_rtp *r = oipc_rtp_create(&(struct oipc_rtp_cfg){
+        .codec = OIPC_RTP_H265,
+        .on_access_unit = on_au,
+        .on_ctx = &sink,
+    });
+
+    size_t chunks[3] = {1700u, 1700u, 1600u};
+    size_t offset = 0;
+    for (size_t i = 0; i < 3u; i++) {
+        uint8_t pay[2003];
+        pay[0] = 0x62;
+        pay[1] = 0x01;
+        pay[2] = 0x13;
+        if (i == 0u) {
+            pay[2] |= 0x80;
+        }
+        if (i == 2u) {
+            pay[2] |= 0x40;
+        }
+        memcpy(pay + 3, body + offset, chunks[i]);
+        size_t n = make_rtp(rtp, (uint16_t)i, 88, i == 2u, pay, chunks[i] + 3u);
+        expect(oipc_rtp_input(r, rtp, n) == 0, "h265 large fu input");
+        offset += chunks[i];
+    }
+
+    expect(sink.got && sink.keyframe, "h265 large fu got");
+    expect(sink.len == body_len + 6u, "h265 large fu len");
+    expect(memcmp(sink.data, exp, body_len + 6u) == 0, "h265 large fu bytes");
+    oipc_rtp_destroy(r);
+    sink_free(&sink);
+    free(body);
+    free(nal);
+    free(exp);
+    free(rtp);
+}
+
+static void test_flush_completes_frame(void)
+{
+    static const uint8_t idr[] = {0x65, 0xaa, 0xbb};
+    static const uint8_t p[] = {0x41, 0x77, 0x88};
+    uint8_t rtp[64];
+    au_sink sink = {0};
+    struct oipc_rtp *r = oipc_rtp_create(&(struct oipc_rtp_cfg){
+        .codec = OIPC_RTP_H264,
+        .on_access_unit = on_au,
+        .on_ctx = &sink,
+    });
+    size_t n = make_rtp(rtp, 0, 1, 1, idr, sizeof idr);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "flush key");
+    expect(sink.got, "flush key out");
+
+    sink_reset_capture(&sink);
+    n = make_rtp(rtp, 1, 2, 0, p, sizeof p);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "flush p");
+    oipc_rtp_flush(r);
+    expect(sink.got && !sink.keyframe, "flush emits frame");
+    expect(nal_has(sink.data, sink.len, p, sizeof p), "flush p bytes");
+    oipc_rtp_destroy(r);
+    sink_free(&sink);
+}
+
+static void test_padding_ignored(void)
+{
+    static const uint8_t idr[] = {0x65, 0x11, 0x22};
+    uint8_t rtp[128];
+    au_sink sink = {0};
+    struct oipc_rtp *r = oipc_rtp_create(&(struct oipc_rtp_cfg){
+        .codec = OIPC_RTP_H264,
+        .on_access_unit = on_au,
+        .on_ctx = &sink,
+    });
+    size_t n = make_rtp_padded(rtp, 0, 1, 1, idr, sizeof idr, 4);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "padding input");
+    expect(sink.got && sink.keyframe, "padding output");
+    expect(sink.len == 4u + sizeof idr, "padding stripped");
+    expect(nal_has(sink.data, sink.len, idr, sizeof idr), "padding payload");
+    oipc_rtp_destroy(r);
+    sink_free(&sink);
+}
+
+static void test_reorder_across_timestamps(void)
+{
+    static const uint8_t idr[] = {0x65, 0x90, 0x90};
+    static const uint8_t a1[] = {0x41, 0x01, 0x01};
+    static const uint8_t a2[] = {0x41, 0x01, 0x02};
+    static const uint8_t b1[] = {0x41, 0x02, 0x01};
+    uint8_t rtp[64];
+    au_sink sink = {0};
+    struct oipc_rtp *r = oipc_rtp_create(&(struct oipc_rtp_cfg){
+        .codec = OIPC_RTP_H264,
+        .on_access_unit = on_au,
+        .on_ctx = &sink,
+        .reorder_depth = 8,
+    });
+
+    size_t n = make_rtp(rtp, 0, 1, 1, idr, sizeof idr);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "x-ts key");
+    expect(sink.au_count == 1, "x-ts key count");
+
+    n = make_rtp(rtp, 2, 2, 1, a2, sizeof a2);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "x-ts a2");
+    n = make_rtp(rtp, 3, 3, 1, b1, sizeof b1);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "x-ts b1");
+    expect(sink.au_count == 1, "x-ts hold reorder");
+    n = make_rtp(rtp, 1, 2, 0, a1, sizeof a1);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "x-ts a1 late");
+    expect(sink.au_count == 3, "x-ts release both frames");
+    expect(nal_has(sink.data, sink.len, b1, sizeof b1), "x-ts latest frame");
+    oipc_rtp_destroy(r);
+    sink_free(&sink);
+}
+
+static void test_sender_restart(void)
+{
+    static const uint8_t idr[] = {0x65, 0x33, 0x44};
+    static const uint8_t p[] = {0x41, 0x55, 0x66};
+    uint8_t rtp[64];
+    au_sink sink = {0};
+    struct oipc_rtp *r = oipc_rtp_create(&(struct oipc_rtp_cfg){
+        .codec = OIPC_RTP_H264,
+        .on_access_unit = on_au,
+        .on_ctx = &sink,
+        .reorder_depth = 8,
+    });
+
+    size_t n = make_rtp(rtp, 1000, 1, 1, idr, sizeof idr);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "restart key0");
+    expect(sink.got, "restart key0 out");
+
+    sink_reset_capture(&sink);
+    n = make_rtp(rtp, 100, 2, 1, p, sizeof p);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "restart nonkey");
+    expect(!sink.got, "restart waits key");
+    n = make_rtp(rtp, 101, 3, 1, idr, sizeof idr);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "restart key1");
+    expect(sink.got && sink.keyframe, "restart recovered");
+    oipc_rtp_destroy(r);
+    sink_free(&sink);
+}
+
+static void test_large_single_packet(void)
+{
+    const size_t nal_len = 3000u;
+    uint8_t *nal = malloc(nal_len);
+    uint8_t *rtp = malloc(12u + nal_len);
+    expect(nal && rtp, "alloc large single");
+    if (!nal || !rtp) {
+        free(nal);
+        free(rtp);
+        return;
+    }
+    nal[0] = 0x65;
+    for (size_t i = 1; i < nal_len; i++) {
+        nal[i] = (uint8_t)(i & 0xffu);
+    }
+    au_sink sink = {0};
+    struct oipc_rtp *r = oipc_rtp_create(&(struct oipc_rtp_cfg){
+        .codec = OIPC_RTP_H264,
+        .on_access_unit = on_au,
+        .on_ctx = &sink,
+    });
+    size_t n = make_rtp(rtp, 0, 1, 1, nal, nal_len);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "large single input");
+    expect(sink.got && sink.keyframe, "large single output");
+    expect(sink.len == 4u + nal_len, "large single len");
+    oipc_rtp_destroy(r);
+    sink_free(&sink);
+    free(nal);
+    free(rtp);
 }
 
 static int read_u32(FILE *f, uint32_t *v)
@@ -503,12 +848,15 @@ static int run_vectors(const char *path)
             expect(sink.got, tag);
             expect(sink.keyframe == (int)key, "vector keyflag");
             expect(sink.len == au_len, "vector au len");
-            expect(memcmp(sink.data, exp, au_len) == 0, "vector au bytes");
+            if (sink.got && sink.len == au_len) {
+                expect(memcmp(sink.data, exp, au_len) == 0, "vector au bytes");
+            }
             free(exp);
         } else {
             expect(!sink.got, "vector no au");
         }
         oipc_rtp_destroy(r);
+        sink_free(&sink);
     }
     fclose(f);
     return 0;
@@ -520,11 +868,19 @@ int main(int argc, char **argv)
     test_h264_ps_before_idr();
     test_h264_stap_a();
     test_h264_fu_a();
-    test_h264_loss_then_key();
+    test_h264_loss_waits_for_key();
     test_h264_reorder();
     test_malformed();
     test_h265_ap();
     test_h265_fu();
+    test_h265_loss_waits_for_key();
+    test_h264_large_fu();
+    test_h265_large_fu();
+    test_flush_completes_frame();
+    test_padding_ignored();
+    test_reorder_across_timestamps();
+    test_sender_restart();
+    test_large_single_packet();
 
     if (argc == 3 && strcmp(argv[1], "--vectors") == 0) {
         expect(run_vectors(argv[2]) == 0, "vector file read");
