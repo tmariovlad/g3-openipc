@@ -110,12 +110,13 @@ cp "$work/build/synth_ht10_mcs3.iq" "$work/build/synth_corrupt.iq"
 python3 - "$work/build/synth_corrupt.iq" <<'PY'
 import sys
 path = sys.argv[1]
+hdr_size = 64
 with open(path, "r+b") as f:
-    f.seek(128)
-    chunk = bytearray(f.read(4096))
-    for i in range(0, len(chunk), 97):
-        chunk[i] ^= 0x55
-    f.seek(128)
+    f.seek(hdr_size)
+    chunk = bytearray(f.read())
+    for i, b in enumerate(chunk):
+        chunk[i] = b ^ (0x55 ^ (i & 0xFF))
+    f.seek(hdr_size)
     f.write(chunk)
 PY
 out=$("$work/onboard_ofdm_bench_san" "$work/build/synth_corrupt.iq" --phy auto --ant best --threads 1)
