@@ -38,9 +38,11 @@ tinkerglass-mod-fpvos (derived C sources)
 Tinkerglass-Mod-Falcon (copied sources)
   https://github.com/djedenn/Tinkerglass-Mod-Falcon at commit
   6511e516c225375950d3e0d9d5ceb6f2df4fd497, AGPL-3.0-or-later, Copyright (c)
-  2026 Falcon Project Contributors. The radio capture and OFDM decoder in
-  service/onboard/ and test/onboard/test_ofdm.c. Its NOTICE and third party
-  notices are kept beside them. Its third_party/falcon-link (GPL-2.0, from
+  2026 Falcon Project Contributors. Copied/adapted files include the radio
+  capture and OFDM decoder in service/onboard/, test/onboard/test_ofdm.c,
+  test/onboard/test_iq_cap.c, and tools/onboard_ofdm_forensics.py.
+  service/onboard/NOTICE.falcon and service/onboard/THIRD_PARTY_NOTICES.falcon.md
+  are kept beside those sources. Its third_party/falcon-link (GPL-2.0, from
   Falcon-FPV) is not copied.
 
 Referenced, not bundled:

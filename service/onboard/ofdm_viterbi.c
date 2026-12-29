@@ -106,43 +106,6 @@ static void viterbi_traceback(size_t n_info_bits, const uint8_t final_pm[64],
     }
 }
 
-static int descramble_prefix_check(const uint8_t *info_bits, uint8_t hdr_out[24], int *out_svc_err)
-{
-    uint8_t b[7];
-    for (int i = 0; i < 7; i++) b[i] = (uint8_t)(info_bits[i] & 1u);
-    uint8_t reg = 0;
-    for (int i = 0; i < 7; i++) reg = (uint8_t)(((reg << 1) | b[i]) & 0x7Fu);
-
-    uint8_t x2 = (uint8_t)(b[4] ^ b[0]);
-    uint8_t x1 = (uint8_t)(b[5] ^ b[1]);
-    uint8_t x0 = (uint8_t)(b[6] ^ b[2]);
-    uint8_t x3 = (uint8_t)(b[3] ^ x0);
-    uint8_t x4 = (uint8_t)(b[2] ^ x1);
-    uint8_t x5 = (uint8_t)(b[1] ^ x2);
-    uint8_t x6 = (uint8_t)(b[0] ^ x3);
-    uint8_t s0 = (uint8_t)((x6 << 6) | (x5 << 5) | (x4 << 4) | (x3 << 3) | (x2 << 2) | (x1 << 1) | x0);
-    if (s0 == 0) return -1;
-
-    int svc_err = 0;
-    for (size_t i = 7; i < 16; i++) {
-        uint8_t fb = (uint8_t)(((reg >> 6) ^ (reg >> 3)) & 1u);
-        reg = (uint8_t)(((reg << 1) | fb) & 0x7Fu);
-        if (((info_bits[i] & 1u) ^ fb) != 0) svc_err++;
-    }
-    if (out_svc_err) *out_svc_err = svc_err;
-    if (svc_err > 1) return -1;
-
-    memset(hdr_out, 0, 24u);
-    for (size_t i = 0; i < 192u; i++) {
-        uint8_t fb = (uint8_t)(((reg >> 6) ^ (reg >> 3)) & 1u);
-        reg = (uint8_t)(((reg << 1) | fb) & 0x7Fu);
-        if ((info_bits[16u + i] & 1u) ^ fb) {
-            hdr_out[i >> 3] |= (uint8_t)(1u << (i & 7u));
-        }
-    }
-    return 0;
-}
-
 #if defined(__ARM_NEON)
 /* Karn 32-butterfly NEON ACS: ZERO tbl shuffles, 1-cycle vzip1/vzip2 butterflies. */
 #define NEON_ACS_KARN(bm0, bm1, vmax, dec_ptr) do {                            \
@@ -204,38 +167,14 @@ static int descramble_prefix_check(const uint8_t *info_bits, uint8_t hdr_out[24]
 } while (0)
 #endif
 
-static int early_mac_abort(const uint64_t *dec_buf, uint8_t *out_bits,
-                           const uint8_t final_pm[64])
-{
-    viterbi_traceback(252u, final_pm, dec_buf, out_bits, 0);
-    uint8_t mac_hdr[24];
-    int svc_err = 0;
-    if (descramble_prefix_check(out_bits, mac_hdr, &svc_err) != 0) return -1;
-    if (!ofdm_check_falcon_mac_hdr(mac_hdr, 24u)) {
-        /* Allow salvage past bit 252 when SERVICE is clean and either SA or BSSID
-         * still matches Falcon's 48-bit identity (single bit error in the other copy
-         * or FC byte); non-Falcon Wi-Fi frames still abort immediately. */
-        if (svc_err == 0 &&
-            (memcmp(mac_hdr + 10, g_ofdm_falcon_sa, 6u) == 0 ||
-             memcmp(mac_hdr + 16, g_ofdm_falcon_sa, 6u) == 0)) {
-            return 0;
-        }
-        return (svc_err == 0 && mac_hdr[0] != OFDM_FALCON_FC0) ? -2 : -3;
-    }
-    return 0;
-}
-
 /* Soft-decision Rate-1/2 Viterbi decoder (MCS1 / L-SIG / HT-SIG).
  * llrs: 2 * n_info_bits signed values in [-7..+7] (+ favors bit 1, - favors bit 0).
- * Returns: 0 = full decode complete; -1 = early SERVICE fail; -2 = clean non-Data FC mismatch;
- *          -3 = early MAC mismatch (caller may retry other equalizer paths). */
+ * Returns: 0 = full decode complete; -1 = invalid args or early SERVICE fail. */
 int ofdm_viterbi_decode_r12_ex(const int8_t *llrs, size_t n_info_bits,
-                               uint64_t *dec_buf, uint8_t *out_bits,
-                               int tail_zero, int early_mac_check)
+                               uint64_t *dec_buf, uint8_t *out_bits, int tail_zero)
 {
     pthread_once(&s_vit_once, init_branch_table);
     if (!llrs || !dec_buf || !out_bits || n_info_bits == 0) return -1;
-    const int do_early = (early_mac_check && n_info_bits >= 300u);
 
 #if defined(__ARM_NEON)
     static const uint8_t s_k_even[16] = {1,4,16,64, 1,4,16,64, 1,4,16,64, 1,4,16,64};
@@ -262,15 +201,6 @@ int ofdm_viterbi_decode_r12_ex(const int8_t *llrs, size_t n_info_bits,
         NEON_ACS_2LLR(llrs[(t + 4u) * 2u], llrs[(t + 4u) * 2u + 1u], &dec_buf[t + 4u]);
         NEON_ACS_2LLR(llrs[(t + 5u) * 2u], llrs[(t + 5u) * 2u + 1u], &dec_buf[t + 5u]);
         NEON_NORM_PM();
-        if (do_early && t + 6u == 252u) {
-            uint8_t cur_pm[64];
-            vst1q_u8(cur_pm + 0,  pm0);
-            vst1q_u8(cur_pm + 16, pm1);
-            vst1q_u8(cur_pm + 32, pm2);
-            vst1q_u8(cur_pm + 48, pm3);
-            int erc = early_mac_abort(dec_buf, out_bits, cur_pm);
-            if (erc != 0) return erc;
-        }
     }
     for (; t + 3u <= n_info_bits; t += 3u) {
         NEON_ACS_2LLR(llrs[(t + 0u) * 2u], llrs[(t + 0u) * 2u + 1u], &dec_buf[t + 0u]);
@@ -318,10 +248,6 @@ int ofdm_viterbi_decode_r12_ex(const int8_t *llrs, size_t n_info_bits,
         for (unsigned s = 0; s < 64u; s++) {
             pm[s] = (uint8_t)(n_pm[s] - mn);
         }
-        if (do_early && t + 1u == 252u) {
-            int erc = early_mac_abort(dec_buf, out_bits, pm);
-            if (erc != 0) return erc;
-        }
     }
     uint8_t final_pm[64];
     memcpy(final_pm, pm, 64u);
@@ -334,21 +260,18 @@ int ofdm_viterbi_decode_r12_ex(const int8_t *llrs, size_t n_info_bits,
 void ofdm_viterbi_decode_r12(const int8_t *llrs, size_t n_info_bits,
                              uint64_t *dec_buf, uint8_t *out_bits, int tail_zero)
 {
-    (void)ofdm_viterbi_decode_r12_ex(llrs, n_info_bits, dec_buf, out_bits,
-                                     tail_zero, 0);
+    (void)ofdm_viterbi_decode_r12_ex(llrs, n_info_bits, dec_buf, out_bits, tail_zero);
 }
 
 /* Direct IEEE 802.11 Fig. 18-9 Rate-3/4 Viterbi decoder (no intermediate depunc buffer).
  * Every 3 info bits consume 4 coded LLRs [r0, r1, r2, r3] -> (r0, r1), (r2, --), (--, r3).
- * Returns: 0 = full decode complete; -1 = early SERVICE fail; -2 = clean non-Data FC mismatch;
- *          -3 = early MAC mismatch (caller may retry H_dd). */
+ * Returns: 0 = full decode complete; -1 = invalid args or early SERVICE fail. */
 int ofdm_viterbi_decode_r34_ex(const int8_t *llrs, size_t n_coded_bits,
                                size_t n_info_bits, uint64_t *dec_buf,
-                               uint8_t *out_bits, int early_mac_check)
+                               uint8_t *out_bits)
 {
     pthread_once(&s_vit_once, init_branch_table);
     if (!llrs || !dec_buf || !out_bits || n_info_bits == 0) return -1;
-    const int do_early = (early_mac_check && n_info_bits >= 300u);
 
 #if defined(__ARM_NEON)
     static const uint8_t s_k_even[16] = {1,4,16,64, 1,4,16,64, 1,4,16,64, 1,4,16,64};
@@ -384,16 +307,6 @@ int ofdm_viterbi_decode_r34_ex(const int8_t *llrs, size_t n_coded_bits,
         NEON_NORM_PM();
         t += 6u;
         ci += 8u;
-
-        if (do_early && t == 252u) {
-            uint8_t cur_pm[64];
-            vst1q_u8(cur_pm + 0,  pm0);
-            vst1q_u8(cur_pm + 16, pm1);
-            vst1q_u8(cur_pm + 32, pm2);
-            vst1q_u8(cur_pm + 48, pm3);
-            int erc = early_mac_abort(dec_buf, out_bits, cur_pm);
-            if (erc != 0) return erc;
-        }
     }
     while (t < n_info_bits) {
         unsigned phase = (unsigned)(t % 3u);
@@ -471,10 +384,6 @@ int ofdm_viterbi_decode_r34_ex(const int8_t *llrs, size_t n_coded_bits,
             uint8_t mn = 255;
             for (unsigned s = 0; s < 64u; s++) if (n_pm[s] < mn) mn = n_pm[s];
             for (unsigned s = 0; s < 64u; s++) pm[s] = (uint8_t)(n_pm[s] - mn);
-            if (do_early && t == 252u) {
-                int erc = early_mac_abort(dec_buf, out_bits, pm);
-                if (erc != 0) return erc;
-            }
         } else {
             memcpy(pm, n_pm, 64u);
         }
@@ -492,7 +401,7 @@ void ofdm_viterbi_decode_r34(const int8_t *llrs, size_t n_coded_bits,
                              uint64_t *dec_buf, uint8_t *out_bits)
 {
     (void)depunc_buf;
-    (void)ofdm_viterbi_decode_r34_ex(llrs, n_coded_bits, n_info_bits, dec_buf, out_bits, 0);
+    (void)ofdm_viterbi_decode_r34_ex(llrs, n_coded_bits, n_info_bits, dec_buf, out_bits);
 }
 
 /* Descramble IEEE 802.11 DATA field using x^7 + x^4 + 1.

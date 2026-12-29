@@ -5,6 +5,7 @@
 #include "oipc_session.h"
 
 #include "oipc_crypto.h"
+#include "oipc_settings.h"
 #include "oipc_wire.h"
 #include "tg_contract.h"
 
@@ -27,24 +28,18 @@
 #ifdef __linux__
 #include <sys/prctl.h>
 #endif
+#include <sys/file.h>
 
 #define OIPC_SESSION_KEY_NAME "gs.key"
 #define OIPC_SESSION_LOG_NAME "openipc.log"
 #define OIPC_SESSION_AGG_PORT_DEFAULT 5602
 #define OIPC_SESSION_CLIENT_PORT_DEFAULT 5600
-#define OIPC_SESSION_WIFI_CH_DEFAULT 36
-#define OIPC_SESSION_WIDTH_DEFAULT 20
-#define OIPC_SESSION_LINK_ID_DEFAULT 0u
 #define OIPC_SESSION_RADIO_PORT_DEFAULT 0u
+#define OIPC_SESSION_STATE_REL "openipc/session.state"
 
 #define OIPC_VID_DEFAULT 0x0bdau
 #define OIPC_PID_DEFAULT 0xa81au
 #define OIPC_SESSION_CONFIG_MAX 4096
-
-typedef enum {
-    OIPC_SESSION_SRC_USB = 0,
-    OIPC_SESSION_SRC_ONBOARD = 1
-} oipc_session_source;
 
 typedef struct {
     uint64_t poll_loops;
@@ -85,8 +80,11 @@ typedef struct {
     char device_path[128];
     char key_path[PATH_MAX];
     char codec[8];
-    oipc_session_source source;
-    oipc_session_source radio_source;
+    oipc_settings_source source;
+    oipc_settings_source radio_source;
+    int channel;
+    int width_mhz;
+    uint32_t link_id;
     int have_key;
 } oipc_session_children;
 
@@ -96,6 +94,18 @@ static void on_signal(int sig)
 {
     (void)sig;
     g_stop = 1;
+}
+
+static void install_stop_handlers(void)
+{
+    struct sigaction sa;
+
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    (void)sigaction(SIGTERM, &sa, NULL);
+    (void)sigaction(SIGINT, &sa, NULL);
 }
 
 static int64_t mono_ms(void)
@@ -174,33 +184,6 @@ static int mod_config_path(char *out, size_t cap)
     return snprintf(out, cap, "%s/%s.conf", TG_PATH_CONFIG, id) > 0 ? 0 : -1;
 }
 
-static int cfg_value(const char *text, const char *key, char *out, size_t cap)
-{
-    size_t kl;
-
-    if (text == NULL || key == NULL || out == NULL || cap == 0) {
-        return 0;
-    }
-    kl = strlen(key);
-    for (const char *line = text; *line != '\0';) {
-        if (strncmp(line, key, kl) == 0 && line[kl] == '=') {
-            size_t len = strcspn(line + kl + 1, "\r\n");
-            if (len >= cap) {
-                len = cap - 1;
-            }
-            memcpy(out, line + kl + 1, len);
-            out[len] = '\0';
-            return 1;
-        }
-        const char *nl = strchr(line, '\n');
-        if (nl == NULL) {
-            break;
-        }
-        line = nl + 1;
-    }
-    return 0;
-}
-
 static int load_config_text(char *text, size_t cap)
 {
     char path[PATH_MAX];
@@ -227,55 +210,437 @@ static int load_config_text(char *text, size_t cap)
     return 0;
 }
 
-static oipc_session_source parse_source_name(const char *s)
-{
-    if (s != NULL && strcmp(s, "onboard") == 0) {
-        return OIPC_SESSION_SRC_ONBOARD;
-    }
-    return OIPC_SESSION_SRC_USB;
-}
-
-static void parse_codec_name(const char *s, char *out, size_t cap)
-{
-    if (cap == 0) {
-        return;
-    }
-    if (s != NULL && strcmp(s, "h264") == 0) {
-        (void)snprintf(out, cap, "h264");
-        return;
-    }
-    (void)snprintf(out, cap, "h265");
-}
-
-static void read_session_settings(oipc_session_children *ch)
+static void read_session_settings(oipc_session_children *ch, oipc_settings *cfg)
 {
     char text[OIPC_SESSION_CONFIG_MAX];
-    char v[64];
-    const char *env_src;
-    const char *env_codec;
+    oipc_settings_env env = {
+        .source = getenv("OIPC_SESSION_SOURCE"),
+        .codec = getenv("OIPC_SESSION_CODEC"),
+        .channel = getenv("OIPC_SESSION_WIFI_CHANNEL"),
+        .width_mhz = getenv("OIPC_SESSION_WIDTH_MHZ"),
+        .link_id = getenv("OIPC_SESSION_LINK_ID"),
+    };
 
-    ch->source = OIPC_SESSION_SRC_USB;
-    (void)snprintf(ch->codec, sizeof ch->codec, "h265");
-    env_src = getenv("OIPC_SESSION_SOURCE");
-    if (env_src != NULL && *env_src != '\0') {
-        ch->source = parse_source_name(env_src);
-    }
-    env_codec = getenv("OIPC_SESSION_CODEC");
-    if (env_codec != NULL && *env_codec != '\0') {
-        parse_codec_name(env_codec, ch->codec, sizeof ch->codec);
-    }
     if (load_config_text(text, sizeof text) != 0) {
-        return;
+        text[0] = '\0';
     }
-    if (env_src == NULL || *env_src == '\0') {
-        if (cfg_value(text, "source", v, sizeof v)) {
-            ch->source = parse_source_name(v);
+    oipc_settings_load(cfg, text, &env);
+    ch->source = cfg->source;
+    ch->channel = cfg->channel;
+    ch->width_mhz = cfg->width_mhz;
+    ch->link_id = cfg->link_id;
+    (void)snprintf(ch->codec, sizeof ch->codec, "%s", cfg->codec);
+}
+
+static int session_loop(void);
+
+static int g_state_lock_fd = -1;
+
+static int mkdir_one(const char *path)
+{
+    if (mkdir(path, 0755) == 0 || errno == EEXIST) {
+        return 0;
+    }
+    return -1;
+}
+
+static int ensure_parent_dir(const char *file_path)
+{
+    char buf[PATH_MAX];
+    size_t len;
+    char *slash;
+
+    if (snprintf(buf, sizeof buf, "%s", file_path) <= 0) {
+        return -1;
+    }
+    slash = strrchr(buf, '/');
+    if (slash == NULL || slash == buf) {
+        return 0;
+    }
+    *slash = '\0';
+    len = strlen(buf);
+    for (size_t i = 1; i < len; i++) {
+        if (buf[i] != '/') {
+            continue;
+        }
+        buf[i] = '\0';
+        if (mkdir_one(buf) != 0) {
+            return -1;
+        }
+        buf[i] = '/';
+    }
+    return mkdir_one(buf);
+}
+
+#ifdef __linux__
+static int pid_comm_is_oipc_session(pid_t pid)
+{
+    char proc_path[64];
+    char comm[32];
+    FILE *f;
+
+    if (snprintf(proc_path, sizeof proc_path, "/proc/%d/comm", (int)pid) <= 0) {
+        return 0;
+    }
+    f = fopen(proc_path, "r");
+    if (f == NULL) {
+        return 0;
+    }
+    if (fgets(comm, sizeof comm, f) == NULL) {
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    return strcmp(comm, "oipc_session\n") == 0;
+}
+
+static int pid_is_session_supervisor(pid_t pid)
+{
+    char proc_path[64];
+    char buf[512];
+    ssize_t n;
+    int fd;
+
+    if (pid <= 0) {
+        return 0;
+    }
+    if (pid_comm_is_oipc_session(pid)) {
+        return 1;
+    }
+    if (snprintf(proc_path, sizeof proc_path, "/proc/%d/cmdline", (int)pid) <= 0) {
+        return 0;
+    }
+    fd = open(proc_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return 0;
+    }
+    n = read(fd, buf, sizeof buf - 1u);
+    close(fd);
+    if (n <= 0) {
+        return 0;
+    }
+    {
+        ssize_t arg0_len = 0;
+        const char *base = buf;
+
+        while (arg0_len < n && buf[arg0_len] != '\0') {
+            arg0_len++;
+        }
+        for (ssize_t i = 0; i < arg0_len; i++) {
+            if (buf[i] == '/') {
+                base = &buf[i + 1];
+            }
+        }
+        return strcmp(base, "oipc_session") == 0;
+    }
+}
+#else
+static int pid_is_session_supervisor(pid_t pid)
+{
+    (void)pid;
+    return 0;
+}
+#endif
+
+#ifdef OIPC_SESSION_TEST_BUILD
+int oipc_session_pid_is_supervisor(pid_t pid)
+{
+    return pid_is_session_supervisor(pid);
+}
+#endif
+
+static void release_state_lock(const char *path)
+{
+    (void)path;
+    if (g_state_lock_fd >= 0) {
+        (void)flock(g_state_lock_fd, LOCK_UN);
+        close(g_state_lock_fd);
+        g_state_lock_fd = -1;
+    }
+}
+
+static int state_file_path(char *out, size_t cap)
+{
+    const char *root = getenv("TG_RUN_ROOT");
+    const char *rel = getenv("OIPC_SESSION_STATE_REL");
+
+    if (rel == NULL || *rel == '\0') {
+        rel = OIPC_SESSION_STATE_REL;
+    }
+    if (root == NULL || *root == '\0') {
+        root = TG_PATH_RUN;
+    }
+    return snprintf(out, cap, "%s/%s", root, rel) > 0 ? 0 : -1;
+}
+
+static pid_t read_state_pid(const char *path)
+{
+    FILE *f;
+    long pid = 0;
+
+    f = fopen(path, "r");
+    if (f == NULL) {
+        return 0;
+    }
+    if (fscanf(f, "pid=%ld", &pid) != 1) {
+        (void)fscanf(f, "%ld", &pid);
+    }
+    fclose(f);
+    return (pid_t)pid;
+}
+
+static int write_state_pid(const char *path, pid_t pid)
+{
+    FILE *f;
+
+    if (ensure_parent_dir(path) != 0) {
+        return -1;
+    }
+    f = fopen(path, "w");
+    if (f == NULL) {
+        return -1;
+    }
+    fprintf(f, "pid=%d\n", (int)pid);
+    return fclose(f) == 0 ? 0 : -1;
+}
+
+static void remove_state_file(const char *path)
+{
+    (void)unlink(path);
+}
+
+static int pid_running(pid_t pid)
+{
+    if (pid <= 0 || kill(pid, 0) != 0) {
+        return 0;
+    }
+#ifdef __linux__
+    {
+        char proc_path[64];
+        char state = 0;
+        FILE *f;
+
+        if (snprintf(proc_path, sizeof proc_path, "/proc/%d/stat", (int)pid) > 0) {
+            f = fopen(proc_path, "r");
+            if (f != NULL) {
+                if (fscanf(f, "%*d %*s %c", &state) == 1 && state == 'Z') {
+                    fclose(f);
+                    return 0;
+                }
+                fclose(f);
+            }
         }
     }
-    if (env_codec == NULL || *env_codec == '\0') {
-        if (cfg_value(text, "codec", v, sizeof v)) {
-            parse_codec_name(v, ch->codec, sizeof ch->codec);
+#endif
+    return 1;
+}
+
+static int session_toggle(void)
+{
+    char state_path[PATH_MAX];
+    pid_t old_pid = 0;
+
+    if (state_file_path(state_path, sizeof state_path) != 0) {
+        return 1;
+    }
+    {
+        int sfd = open(state_path, O_RDWR | O_CLOEXEC);
+        int stop_running = 0;
+        pid_t listed_pid = 0;
+
+        if (access(state_path, F_OK) == 0) {
+            listed_pid = read_state_pid(state_path);
         }
+        if (listed_pid > 0 && pid_running(listed_pid) && pid_is_session_supervisor(listed_pid)) {
+            stop_running = 1;
+            old_pid = listed_pid;
+        }
+
+        if (sfd >= 0) {
+            if (flock(sfd, LOCK_EX | LOCK_NB) != 0) {
+                if (errno == EWOULDBLOCK) {
+                    stop_running = 1;
+                    if (old_pid <= 0) {
+                        old_pid = read_state_pid(state_path);
+                    }
+                } else {
+                    close(sfd);
+                    sfd = -1;
+                }
+            } else if (!stop_running) {
+                (void)flock(sfd, LOCK_UN);
+                close(sfd);
+                remove_state_file(state_path);
+                sfd = -1;
+            }
+        }
+        if (stop_running) {
+            int may_kill = 0;
+
+            if (old_pid <= 0) {
+                old_pid = read_state_pid(state_path);
+            }
+            if (pid_running(old_pid)) {
+                may_kill = pid_is_session_supervisor(old_pid);
+            }
+            if (may_kill) {
+                const int stop_wait_ms = env_ms("OIPC_SESSION_TOGGLE_STOP_MS", 800, 100);
+
+                kill(old_pid, SIGTERM);
+                for (int waited = 0; waited < stop_wait_ms; waited += 10) {
+                    if (waitpid(old_pid, NULL, WNOHANG) == old_pid) {
+                        break;
+                    }
+                    if (!pid_running(old_pid)) {
+                        (void)waitpid(old_pid, NULL, WNOHANG);
+                        break;
+                    }
+                    usleep(10000);
+                }
+                if (waitpid(old_pid, NULL, WNOHANG) != old_pid && pid_running(old_pid)) {
+                    kill(old_pid, SIGKILL);
+                    for (int waited = 0; waited < 200; waited += 10) {
+                        if (waitpid(old_pid, NULL, WNOHANG) == old_pid) {
+                            break;
+                        }
+                        usleep(10000);
+                    }
+                }
+            }
+            if (!may_kill) {
+                if (sfd >= 0) {
+                    close(sfd);
+                }
+                return 1;
+            }
+            if (sfd >= 0) {
+                (void)flock(sfd, LOCK_UN);
+            }
+            for (int i = 0; i < 40; i++) {
+                int tfd = open(state_path, O_RDWR | O_CLOEXEC);
+
+                if (tfd >= 0 && flock(tfd, LOCK_EX | LOCK_NB) == 0) {
+                    (void)flock(tfd, LOCK_UN);
+                    close(tfd);
+                    remove_state_file(state_path);
+                    break;
+                }
+                if (tfd >= 0) {
+                    close(tfd);
+                }
+                usleep(25000);
+            }
+            if (sfd >= 0) {
+                close(sfd);
+            }
+            return 0;
+        }
+        if (sfd >= 0) {
+            close(sfd);
+        }
+    }
+
+    {
+        int ready_pipe[2] = {-1, -1};
+        pid_t child;
+
+        if (pipe(ready_pipe) != 0) {
+            return 1;
+        }
+        child = fork();
+        if (child < 0) {
+            close(ready_pipe[0]);
+            close(ready_pipe[1]);
+            return 1;
+        }
+        if (child > 0) {
+            char ready = 0;
+
+            close(ready_pipe[1]);
+            for (int i = 0; i < 500; i++) {
+                ssize_t n = read(ready_pipe[0], &ready, 1);
+
+                if (n == 1) {
+                    break;
+                }
+                if (n < 0 && errno != EINTR) {
+                    break;
+                }
+                usleep(10000);
+            }
+            close(ready_pipe[0]);
+            if (ready != 1) {
+                kill(child, SIGKILL);
+                (void)waitpid(child, NULL, 0);
+                return 1;
+            }
+            if (write_state_pid(state_path, child) != 0) {
+                kill(child, SIGKILL);
+                (void)waitpid(child, NULL, 0);
+                return 1;
+            }
+            return 0;
+        }
+        close(ready_pipe[0]);
+        if (setsid() < 0) {
+            close(ready_pipe[1]);
+            _exit(1);
+        }
+#ifdef __linux__
+        (void)prctl(PR_SET_NAME, "oipc_session", 0, 0, 0);
+#endif
+        install_stop_handlers();
+        {
+            int nullfd = open("/dev/null", O_RDWR | O_CLOEXEC);
+
+            if (nullfd >= 0) {
+                (void)dup2(nullfd, STDIN_FILENO);
+                (void)dup2(nullfd, STDOUT_FILENO);
+                (void)dup2(nullfd, STDERR_FILENO);
+                if (nullfd > STDERR_FILENO) {
+                    close(nullfd);
+                }
+            }
+        }
+        {
+            char msg[64];
+            int lfd;
+            char ready = 1;
+
+            if (ensure_parent_dir(state_path) != 0) {
+                close(ready_pipe[1]);
+                _exit(1);
+            }
+            lfd = open(state_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+            if (lfd < 0) {
+                close(ready_pipe[1]);
+                _exit(1);
+            }
+            if (flock(lfd, LOCK_EX) != 0) {
+                close(lfd);
+                close(ready_pipe[1]);
+                _exit(1);
+            }
+            g_state_lock_fd = lfd;
+            (void)snprintf(msg, sizeof msg, "pid=%d\n", (int)getpid());
+            if (ftruncate(lfd, 0) != 0) {
+                release_state_lock(state_path);
+                close(ready_pipe[1]);
+                _exit(1);
+            }
+            if (write(lfd, msg, strlen(msg)) < 0) {
+                release_state_lock(state_path);
+                close(ready_pipe[1]);
+                _exit(1);
+            }
+            if (write(ready_pipe[1], &ready, 1) != 1) {
+                release_state_lock(state_path);
+                close(ready_pipe[1]);
+                _exit(1);
+            }
+            close(ready_pipe[1]);
+        }
+        _exit(session_loop());
     }
 }
 
@@ -574,19 +939,20 @@ static void stop_child_sync(pid_t *pid, uint64_t *exit_counter, int term_wait_ms
     *pid = 0;
 }
 
-static uint64_t *radio_exit_counter(oipc_session_counters *ctr, oipc_session_source src)
+static uint64_t *radio_exit_counter(oipc_session_counters *ctr, oipc_settings_source src)
 {
-    return src == OIPC_SESSION_SRC_ONBOARD ? &ctr->onboard_exits : &ctr->usb_exits;
+    return src == OIPC_SETTINGS_SRC_ONBOARD ? &ctr->onboard_exits : &ctr->usb_exits;
 }
 
 static void stop_children(oipc_session_children *ch, oipc_session_counters *ctr)
 {
     uint64_t *radio_exits = radio_exit_counter(ctr, ch->radio_source);
+    const int term_loops = g_stop ? 15 : 50;
 
     kill_child(&ch->radio_pid, SIGTERM);
     kill_child(&ch->rx_pid, SIGTERM);
     kill_child(&ch->view_pid, SIGTERM);
-    for (int i = 0; i < 50; i++) {
+    for (int i = 0; i < term_loops; i++) {
         reap_child(&ch->radio_pid, radio_exits, NULL);
         reap_child(&ch->rx_pid, &ctr->rx_exits, NULL);
         reap_child(&ch->view_pid, &ctr->view_exits, NULL);
@@ -797,41 +1163,41 @@ static int session_loop(void)
     const int poll_ms = env_ms("OIPC_SESSION_POLL_MS", 250, 10);
     const int backoff_base = env_ms("OIPC_SESSION_BACKOFF_BASE_MS", 500, 1);
     const int backoff_max = env_ms("OIPC_SESSION_BACKOFF_MAX_MS", 30000, 1);
-    const int wifi_channel = env_ms("OIPC_SESSION_WIFI_CHANNEL", OIPC_SESSION_WIFI_CH_DEFAULT, 1);
-    int width_mhz = env_ms("OIPC_SESSION_WIDTH_MHZ", OIPC_SESSION_WIDTH_DEFAULT, 1);
     const int agg_port = env_ms("OIPC_SESSION_AGG_PORT", OIPC_SESSION_AGG_PORT_DEFAULT, 1);
     const int client_port = env_ms("OIPC_SESSION_CLIENT_PORT", OIPC_SESSION_CLIENT_PORT_DEFAULT, 1);
-    const uint32_t link_id = (uint32_t)strtoul(env_str("OIPC_SESSION_LINK_ID", "0"), NULL, 10);
     const uint8_t radio_port = (uint8_t)strtoul(env_str("OIPC_SESSION_RADIO_PORT", "0"), NULL, 10);
-    const uint32_t channel_id = oipc_channel_id(link_id, radio_port);
     const int counter_every = env_ms("OIPC_SESSION_COUNT_EVERY", 20, 1);
     const int min_uptime_ms = env_ms("OIPC_SESSION_MIN_UPTIME_MS", 2000, 1);
+    char state_path[PATH_MAX];
 
     oipc_session_counters ctr = {0};
     oipc_session_children ch = {0};
+    oipc_settings cfg;
     char adapter_path[PATH_MAX];
     int adapter_attached = 0;
-    oipc_session_source last_source = OIPC_SESSION_SRC_USB;
+    oipc_settings_source last_source = OIPC_SETTINGS_SRC_USB;
+    int last_channel = OIPC_SETTINGS_CHANNEL_DEFAULT;
+    int last_width_mhz = OIPC_SETTINGS_WIDTH_DEFAULT;
+    uint32_t last_link_id = OIPC_SETTINGS_LINK_ID_DEFAULT;
     char last_codec[sizeof ch.codec];
 
-    if (width_mhz != 10 && width_mhz != 20 && width_mhz != 40) {
-        width_mhz = OIPC_SESSION_WIDTH_DEFAULT;
-    }
-
-    signal(SIGTERM, on_signal);
-    signal(SIGINT, on_signal);
+    install_stop_handlers();
 
     if (mod_data_path(ch.key_path, sizeof ch.key_path, OIPC_SESSION_KEY_NAME) != 0) {
         log_msg("cannot form key path");
         return 1;
     }
     ch.have_key = key_usable(ch.key_path);
-    read_session_settings(&ch);
+    read_session_settings(&ch, &cfg);
     last_source = ch.source;
+    last_channel = ch.channel;
+    last_width_mhz = ch.width_mhz;
+    last_link_id = ch.link_id;
     (void)snprintf(last_codec, sizeof last_codec, "%s", ch.codec);
 
-    log_msg("oipc_session start source=%s codec=%s key_present=%d",
-            ch.source == OIPC_SESSION_SRC_ONBOARD ? "onboard" : "usb", ch.codec, ch.have_key);
+    log_msg("oipc_session start source=%s channel=%d width=%d link_id=%u codec=%s key_present=%d",
+            ch.source == OIPC_SETTINGS_SRC_ONBOARD ? "onboard" : "usb", ch.channel, ch.width_mhz,
+            (unsigned)ch.link_id, ch.codec, ch.have_key);
     log_counters(&ctr);
 
     while (!g_stop) {
@@ -840,10 +1206,14 @@ static int session_loop(void)
         char id[64];
         int present = 0;
         int session_ready;
+        uint32_t channel_id;
+        int radio_width_mhz;
         ctr.poll_loops++;
-        read_session_settings(&ch);
+        read_session_settings(&ch, &cfg);
+        channel_id = oipc_channel_id(ch.link_id & OIPC_WFB_LINK_ID_MASK, radio_port);
+        radio_width_mhz = oipc_settings_radio_width_mhz(ch.source, ch.width_mhz);
         if (ch.source != last_source) {
-            log_msg("source changed to %s", ch.source == OIPC_SESSION_SRC_ONBOARD ? "onboard" : "usb");
+            log_msg("source changed to %s", ch.source == OIPC_SETTINGS_SRC_ONBOARD ? "onboard" : "usb");
             stop_children(&ch, &ctr);
             ch.radio_failures = 0;
             ch.rx_failures = 0;
@@ -858,6 +1228,21 @@ static int session_loop(void)
             ch.adapter_id[0] = '\0';
             ch.device_path[0] = '\0';
             last_source = ch.source;
+            last_channel = ch.channel;
+            last_width_mhz = ch.width_mhz;
+            last_link_id = ch.link_id;
+        } else if (ch.channel != last_channel || ch.width_mhz != last_width_mhz || ch.link_id != last_link_id) {
+            log_msg("radio settings changed channel=%d width=%d link_id=%u", ch.channel, ch.width_mhz,
+                    (unsigned)ch.link_id);
+            stop_child_sync(&ch.radio_pid, radio_exit_counter(&ctr, ch.radio_source), 500);
+            stop_child_sync(&ch.rx_pid, &ctr.rx_exits, 500);
+            ch.radio_failures = 0;
+            ch.rx_failures = 0;
+            ch.radio_backoff_until_ms = 0;
+            ch.rx_backoff_until_ms = 0;
+            last_channel = ch.channel;
+            last_width_mhz = ch.width_mhz;
+            last_link_id = ch.link_id;
         }
         if (strcmp(ch.codec, last_codec) != 0) {
             log_msg("codec changed to %s", ch.codec);
@@ -893,7 +1278,7 @@ static int session_loop(void)
             }
         }
 
-        if (ch.source == OIPC_SESSION_SRC_USB) {
+        if (ch.source == OIPC_SETTINGS_SRC_USB) {
             present = find_adapter(dev, sizeof dev, id, sizeof id) == 0;
             if (present) {
                 (void)snprintf(adapter_path, sizeof adapter_path, "%s/%s",
@@ -968,7 +1353,7 @@ static int session_loop(void)
         ch.have_key = 1;
 
         session_ready = 1;
-        if (ch.source == OIPC_SESSION_SRC_USB) {
+        if (ch.source == OIPC_SETTINGS_SRC_USB) {
             session_ready = present && adapter_attached && access(adapter_path, F_OK) == 0;
         }
 
@@ -984,15 +1369,13 @@ static int session_loop(void)
         if (ch.radio_pid <= 0 && now >= ch.radio_backoff_until_ms) {
             int pid;
 
-            if (ch.source == OIPC_SESSION_SRC_USB) {
-                int usb_width_mhz = width_mhz == 10 ? 20 : width_mhz;
-
-                pid = spawn_usb(&ch, channel_id, wifi_channel, usb_width_mhz, agg_port);
+            if (ch.source == OIPC_SETTINGS_SRC_USB) {
+                pid = spawn_usb(&ch, channel_id, ch.channel, radio_width_mhz, agg_port);
             } else {
-                pid = spawn_onboard(channel_id, wifi_channel, width_mhz, agg_port);
+                pid = spawn_onboard(channel_id, ch.channel, radio_width_mhz, agg_port);
             }
             if (pid > 0) {
-                if (ch.source == OIPC_SESSION_SRC_USB) {
+                if (ch.source == OIPC_SETTINGS_SRC_USB) {
                     ctr.usb_starts++;
                 } else {
                     ctr.onboard_starts++;
@@ -1010,7 +1393,7 @@ static int session_loop(void)
         }
 
         if (ch.rx_pid <= 0 && now >= ch.rx_backoff_until_ms) {
-            int pid = spawn_rx(&ch, agg_port, client_port, link_id, radio_port);
+            int pid = spawn_rx(&ch, agg_port, client_port, ch.link_id & OIPC_WFB_LINK_ID_MASK, radio_port);
 
             if (pid > 0) {
                 ctr.rx_starts++;
@@ -1050,13 +1433,22 @@ static int session_loop(void)
     stop_children(&ch, &ctr);
     log_msg("oipc_session stop");
     log_counters(&ctr);
+    if (state_file_path(state_path, sizeof state_path) == 0) {
+        release_state_lock(state_path);
+        remove_state_file(state_path);
+    }
     return 0;
 }
 
 int oipc_session_main(int argc, char **argv)
 {
-    (void)argc;
-    (void)argv;
+    int i;
+
+    for (i = 1; i < argc; i++) {
+        if (argv[i] != NULL && strcmp(argv[i], "toggle") == 0) {
+            return session_toggle();
+        }
+    }
     return session_loop();
 }
 

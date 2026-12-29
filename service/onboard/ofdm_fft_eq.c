@@ -1187,7 +1187,7 @@ static size_t eq_llr_deint_pass(ofdm_rx_t *rx, size_t actual_syms,
 }
 
 /* Decode the Viterbi payload for HT MCS1/MCS3 (R=1/2) or MCS2/MCS4/11a (R=3/4) and
- * descramble. Returns the Viterbi status (0/-1/-2/-3) and, on success, the descramble
+ * descramble. Returns the Viterbi status (0 or -1) and, on success, the descramble
  * result in *out_drc. */
 static int viterbi_and_descramble(ofdm_rx_t *rx, size_t llr_pos, size_t total_info_bits,
                                   int is_ht, uint8_t mcs_or_rate, uint16_t psdu_len,
@@ -1203,12 +1203,10 @@ static int viterbi_and_descramble(ofdm_rx_t *rx, size_t llr_pos, size_t total_in
             memset(rx->llrs + llr_pos, 0, need - llr_pos);
         }
         vrc = ofdm_viterbi_decode_r12_ex(rx->llrs, total_info_bits,
-                                         rx->vit_dec, rx->info_bits, 1,
-                                         rx->cfg.mac_filter);
+                                         rx->vit_dec, rx->info_bits, 1);
     } else {
         vrc = ofdm_viterbi_decode_r34_ex(rx->llrs, llr_pos, total_info_bits,
-                                         rx->vit_dec, rx->info_bits,
-                                         rx->cfg.mac_filter);
+                                         rx->vit_dec, rx->info_bits);
     }
     if (vrc == 0) {
         *out_drc = ofdm_descramble_and_pack(rx->info_bits, psdu_len, rx->psdu, out_seed);
@@ -1221,7 +1219,6 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
     if (!rx || n_10m < 560u) return -1;
     rx->last_sync_valid = 0;
     rx->last_snr_db_x10 = 0;
-    rx->last_mac_reject = 0;
     const uint64_t t_start = ofdm_now_ns();
     memset(meta, 0, sizeof(*meta));
 
@@ -1491,6 +1488,12 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
         }
     }
 
+    if (!is_ht && lsig_rate != OFDM_LSIG_RATE_QPSK_34) {
+        rx->stats.sync_fail++;
+        rx->stats.ns_fft_eq += ofdm_now_ns() - t_start;
+        return -1;
+    }
+
     /* Post-equalization SNR estimate from the final channel and L-LTF noise residual. */
     double snr_acc_1 = 0.0;
     for (size_t i = 0; i < n_data_tones; i++) {
@@ -1740,7 +1743,7 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
      * high-SNR clean non-Falcon Wi-Fi frame. Reuses derotated sym_re/im.
      * defer_hdd: 0 = always (single-antenna / standalone), 1 = never (diversity secondary),
      * 2 = adaptive (diversity primary: run H_dd only on high-SNR bursts; weak links go MRC). */
-    const int high_snr_nonfalcon = (rx->last_snr_db_x10 >= 190) && (vrc == -2 || vrc == -3);
+    const int high_snr_nonfalcon = 0;
     int hdd_allowed = (rx->defer_hdd == 0) ||
                       (rx->defer_hdd == 2 && rx->last_snr_db_x10 >= 190);
     if (!fcs_ok && actual_syms >= 8u && !high_snr_nonfalcon && hdd_allowed) {
@@ -1790,17 +1793,7 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
     }
 
     if (drc != 0) {
-        if (vrc == -2 || vrc == -3) {
-            rx->stats.pkts_mac_drop++;
-            /* Only hard-reject (skip MRC/diversity retry) on high-SNR clean non-Falcon frames.
-             * Weak bursts (< 19 dB) frequently suffer MAC-header bit flips on Attempt 1 and
-             * MUST proceed to coherent MRC. */
-            if (rx->last_snr_db_x10 >= 190) {
-                rx->last_mac_reject = 1;
-            }
-        } else {
-            rx->stats.service_bad++;
-        }
+        rx->stats.service_bad++;
         return -1;
     }
 
@@ -1808,6 +1801,7 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
     meta->mcs_or_rate = mcs_or_rate;
     meta->psdu_len = psdu_len;
     meta->scrambler_seed = seed;
+    meta->snr_db_x10 = rx->last_snr_db_x10;
     if (is_ht) rx->stats.pkts_ht10++; else rx->stats.pkts_11a10++;
     rx->stats.pkts_decoded++;
     return 0;
@@ -2429,7 +2423,6 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
 {
     if (!rx || !sigs || !meta || sigs->n_ants < 1u ||
         sigs->n_ants > OFDM_MRC_MAX_ANTS) return -2;
-    rx->last_mac_reject = 0;
     const uint64_t t_start = ofdm_now_ns();
     memset(meta, 0, sizeof(*meta));
 
@@ -2730,6 +2723,12 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
         }
     }
 
+    if (!is_ht && lsig_rate != OFDM_LSIG_RATE_QPSK_34) {
+        rx->stats.sync_fail++;
+        rx->stats.ns_fft_eq += ofdm_now_ns() - t_start;
+        return -1;
+    }
+
     size_t n_dbps = is_ht ? (mcs_or_rate == 1u ? 52u : mcs_or_rate == 2u ? 78u :
                              mcs_or_rate == 3u ? 104u : 156u) : 72u;
     const int qam16 = is_ht && (mcs_or_rate == 3u || mcs_or_rate == 4u);
@@ -2939,7 +2938,7 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
     int fcs_ok = (vrc == 0 && drc == 0) ? ofdm_check_fcs32(rx->psdu, psdu_len) : 0;
 
     /* 9. Attempt 2 (retry-only): per-antenna decision-directed H_dd from combined decisions. */
-    const int mrc_high_snr_nonfalcon = (meta->snr_db_x10 >= 190) && (vrc == -2 || vrc == -3);
+    const int mrc_high_snr_nonfalcon = 0;
     if (!fcs_ok && allow_hdd && actual_syms >= 8u && !mrc_high_snr_nonfalcon) {
         if (rx->retry_budget_disabled || rx->hdd_budget_disabled) {
             rx->stats.hdd_skipped++;
@@ -2991,14 +2990,7 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
     }
 
     if (drc != 0) {
-        if (vrc == -2 || vrc == -3) {
-            rx->stats.pkts_mac_drop++;
-            if (meta->snr_db_x10 >= 190) {
-                rx->last_mac_reject = 1;
-            }
-        } else {
-            rx->stats.service_bad++;
-        }
+        rx->stats.service_bad++;
         return -1;
     }
 

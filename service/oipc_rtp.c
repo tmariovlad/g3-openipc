@@ -5,6 +5,7 @@
  * Annex-B access units for the hardware decoder.
  */
 #include "oipc_rtp.h"
+#include "oipc_fuzz.h"
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -19,6 +20,12 @@
 
 #define OIPC_ANNEXB_LEN 4u
 static const uint8_t oipc_annexb[OIPC_ANNEXB_LEN] = {0, 0, 0, 1};
+
+#ifdef OIPC_FUZZ_COUNTERS
+#define RTP_HIT(F) (oipc_rtp_fuzz_mut()->F++)
+#else
+#define RTP_HIT(F) ((void)0)
+#endif
 
 struct oipc_rtp_pkt {
     uint8_t data[OIPC_RTP_MAX_PKT];
@@ -387,6 +394,7 @@ static int depayload_h264(struct oipc_rtp *r, const uint8_t *pay, size_t pay_len
     *key_out = 0;
 
     if (nal_type >= 1 && nal_type <= 23) {
+        RTP_HIT(h264_single);
         if (h264_is_key_nal(nal_type)) {
             *key_out = 1;
         }
@@ -398,6 +406,7 @@ static int depayload_h264(struct oipc_rtp *r, const uint8_t *pay, size_t pay_len
         return append_annexb_nal(r, pay, pay_len);
     }
     if (nal_type == 24) {
+        RTP_HIT(h264_stap);
         /* STAP-A */
         size_t off = 1u;
         while (off + 2u <= pay_len) {
@@ -461,6 +470,7 @@ static int depayload_h264(struct oipc_rtp *r, const uint8_t *pay, size_t pay_len
                 store_ps(r, r->au + nal_off, r->au_len - nal_off, 0) != 0) {
                 return -1;
             }
+            RTP_HIT(h264_fu);
             return 0;
         }
         if (!r->fu_active) {
@@ -479,6 +489,7 @@ static int depayload_h264(struct oipc_rtp *r, const uint8_t *pay, size_t pay_len
                 store_ps(r, r->au + r->fu_nal_off, r->au_len - r->fu_nal_off, 0) != 0) {
                 return -1;
             }
+            RTP_HIT(h264_fu);
         }
         return 0;
     }
@@ -494,6 +505,7 @@ static int depayload_h265(struct oipc_rtp *r, const uint8_t *pay, size_t pay_len
     *key_out = 0;
 
     if (nal_type >= 0 && nal_type <= 47) {
+        RTP_HIT(h265_single);
         if (h265_is_key_nal(nal_type)) {
             *key_out = 1;
         }
@@ -505,6 +517,7 @@ static int depayload_h265(struct oipc_rtp *r, const uint8_t *pay, size_t pay_len
         return append_annexb_nal(r, pay, pay_len);
     }
     if (nal_type == 48) {
+        RTP_HIT(h265_ap);
         /* AP */
         size_t off = 2u;
         while (off + 2u <= pay_len) {
@@ -571,6 +584,7 @@ static int depayload_h265(struct oipc_rtp *r, const uint8_t *pay, size_t pay_len
                 store_ps(r, r->au + nal_off, r->au_len - nal_off, 1) != 0) {
                 return -1;
             }
+            RTP_HIT(h265_fu);
             return 0;
         }
         if (!r->fu_active) {
@@ -589,6 +603,7 @@ static int depayload_h265(struct oipc_rtp *r, const uint8_t *pay, size_t pay_len
                 store_ps(r, r->au + r->fu_nal_off, r->au_len - r->fu_nal_off, 1) != 0) {
                 return -1;
             }
+            RTP_HIT(h265_fu);
         }
         return 0;
     }
@@ -609,6 +624,7 @@ static void emit_au(struct oipc_rtp *r, int keyframe, int damaged)
 {
     if (damaged) {
         r->wait_keyframe = 1;
+        RTP_HIT(emit_damaged);
         return;
     }
     if (r->au_len == 0u) {
@@ -665,6 +681,7 @@ static void emit_au(struct oipc_rtp *r, int keyframe, int damaged)
     if (r->on_access_unit) {
         r->on_access_unit(r->on_ctx, out, out_len, keyframe);
     }
+    RTP_HIT(emit_au);
     free(prefixed);
 }
 
@@ -684,6 +701,7 @@ static void finish_frame(struct oipc_rtp *r)
 
 static void note_seq_gap(struct oipc_rtp *r)
 {
+    RTP_HIT(seq_gap);
     if (r->frame_active) {
         r->frame_gap = 1;
         r->ts_span_gap = 1;
@@ -776,6 +794,7 @@ static int reorder_insert(struct oipc_rtp *r, const uint8_t *pkt, size_t len)
     struct oipc_rtp_pkt *slot = &r->reorder[r->reorder_count++];
     memcpy(slot->data, pkt, len);
     slot->len = len;
+    RTP_HIT(reorder_hold);
     return 0;
 }
 
@@ -794,11 +813,13 @@ static void reorder_drop_old(struct oipc_rtp *r, uint16_t limit)
 
 static void reorder_drain(struct oipc_rtp *r)
 {
+    int drained = 0;
     for (;;) {
         struct oipc_rtp_pkt *slot = find_reorder(r, r->next_seq);
         if (!slot) {
             break;
         }
+        drained = 1;
         uint8_t buf[OIPC_RTP_MAX_PKT];
         size_t len = slot->len;
         memcpy(buf, slot->data, len);
@@ -806,17 +827,28 @@ static void reorder_drain(struct oipc_rtp *r)
         process_rtp(r, buf, len);
         r->next_seq = seq_after(r->next_seq);
     }
+    if (drained) {
+        RTP_HIT(reorder_drain);
+    }
     reorder_drop_old(r, r->next_seq);
 }
 
 static void reorder_skip_to(struct oipc_rtp *r, uint16_t seq)
 {
+    unsigned guard = 0;
+
     if (!seq_less(r->next_seq, seq)) {
         return;
     }
     while (r->next_seq != seq) {
+        if (++guard > 8192u) {
+            break;
+        }
         note_seq_gap(r);
         r->next_seq = seq_after(r->next_seq);
+    }
+    if (r->next_seq != seq) {
+        r->next_seq = seq;
     }
     reorder_drop_old(r, r->next_seq);
 }
@@ -848,11 +880,13 @@ static int restart_probe_store(struct oipc_rtp *r, const uint8_t *pkt, size_t le
     r->restart_probe_pkt.len = len;
     r->restart_probe_seq = rtp_seq(pkt);
     r->restart_probe_valid = 1;
+    RTP_HIT(restart_probe);
     return 0;
 }
 
 static void restart_resync_at(struct oipc_rtp *r, const uint8_t *pkt, size_t len)
 {
+    RTP_HIT(restart_resync);
     clear_frame(r);
     r->reorder_count = 0;
     r->ts_span_gap = 0;
@@ -962,6 +996,7 @@ void oipc_rtp_reset(struct oipc_rtp *rtp)
     if (!rtp) {
         return;
     }
+    RTP_HIT(reset_path);
     clear_frame(rtp);
     rtp->reorder_count = 0;
     rtp->have_seq = 0;
@@ -975,8 +1010,14 @@ void oipc_rtp_reset(struct oipc_rtp *rtp)
 
 static void reorder_flush(struct oipc_rtp *r)
 {
+    unsigned guard = 0;
+
     for (;;) {
         if (r->reorder_count == 0u) {
+            return;
+        }
+        if (++guard > 65536u) {
+            r->reorder_count = 0;
             return;
         }
         reorder_drain(r);
@@ -996,6 +1037,7 @@ void oipc_rtp_flush(struct oipc_rtp *rtp)
     if (!rtp) {
         return;
     }
+    RTP_HIT(flush_path);
     int had_reorder = rtp->reorder_count > 0u;
     reorder_flush(rtp);
     if (rtp->frame_active) {
@@ -1009,16 +1051,20 @@ void oipc_rtp_flush(struct oipc_rtp *rtp)
 int oipc_rtp_input(struct oipc_rtp *r, const uint8_t *pkt, size_t len)
 {
     if (!r || !pkt) {
+        RTP_HIT(input_malformed);
         return -1;
     }
     if (len < OIPC_RTP_HDR_MIN || len > OIPC_RTP_MAX_PKT) {
+        RTP_HIT(input_malformed);
         return -1;
     }
     if ((pkt[0] >> 6) != 2u) {
+        RTP_HIT(input_malformed);
         return -1;
     }
     size_t pay_len;
     if (rtp_payload_off(pkt, len, &pay_len) == 0u || pay_len == 0u) {
+        RTP_HIT(input_malformed);
         return -1;
     }
 
@@ -1037,6 +1083,7 @@ int oipc_rtp_input(struct oipc_rtp *r, const uint8_t *pkt, size_t len)
         process_rtp(r, pkt, len);
         r->next_seq = seq_after(r->next_seq);
         reorder_drain(r);
+        RTP_HIT(input_ok);
         return 0;
     }
 
@@ -1058,6 +1105,7 @@ int oipc_rtp_input(struct oipc_rtp *r, const uint8_t *pkt, size_t len)
                 restart_probe_store(r, pkt, len);
             }
         }
+        RTP_HIT(input_ok);
         return 0;
     }
 
@@ -1070,11 +1118,14 @@ int oipc_rtp_input(struct oipc_rtp *r, const uint8_t *pkt, size_t len)
             }
             reorder_skip_to(r, target);
             reorder_drain(r);
+            RTP_HIT(input_ok);
             return 0;
         }
         reorder_yield_oldest(r);
+        RTP_HIT(input_ok);
         return reorder_take_or_process(r, pkt, len);
     }
 
+    RTP_HIT(input_ok);
     return reorder_take_or_process(r, pkt, len);
 }
