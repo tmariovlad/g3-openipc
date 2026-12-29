@@ -42,13 +42,20 @@ def _check_interleaver_inv(m, perm: np.ndarray) -> None:
         raise AssertionError("interleaver round-trip failed")
 
 
-def _expected_interleaver(ncbps: int, ncol: int, s: int) -> np.ndarray:
-    nrow = ncbps // ncol
-    out = np.zeros(ncbps, dtype=np.int64)
-    for k in range(ncbps):
-        i = nrow * (k % ncol) + (k // ncol)
-        out[k] = s * (i // s) + ((i + ncbps - (ncol * i) // ncbps) % s)
-    return out
+# IEEE 802.11 interleaver destination indices (Table 17-14 / 17-15); literals, not the tool formula.
+_INT_48_ANCHORS = {0: 0, 1: 3, 16: 1, 31: 46, 47: 47}
+_INT_104_ANCHORS = {0: 0, 1: 8, 13: 1, 52: 4, 103: 103}
+_INT_208_ANCHORS = {0: 0, 1: 17, 13: 1, 26: 2, 52: 4, 207: 207}
+
+# Legacy/HT data subcarrier FFT bins (k=-26..26 / -28..28 excluding DC and pilots at ±21, ±7).
+_EXPECT_DATA_IDX_48 = [
+    38, 39, 40, 41, 42, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 58, 59, 60, 61, 62, 63,
+    1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25, 26,
+]
+_EXPECT_DATA_IDX_52 = [
+    36, 37, 38, 39, 40, 41, 42, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 58, 59, 60, 61, 62, 63,
+    1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25, 26, 27, 28,
+]
 
 
 def _iq8_to_complex(body: bytes) -> np.ndarray:
@@ -70,10 +77,25 @@ def test_phy_tables(m) -> None:
     _check_interleaver_inv(m, m.INT_96)
     _check_interleaver_inv(m, m.INT_104)
     _check_interleaver_inv(m, m.INT_208)
-    assert np.array_equal(m.INT_48, _expected_interleaver(48, 16, 1))
-    assert np.array_equal(m.INT_96, _expected_interleaver(96, 16, 1))
-    assert np.array_equal(m.INT_104, _expected_interleaver(104, 13, 1))
-    assert np.array_equal(m.INT_208, _expected_interleaver(208, 13, 2))
+    for k, v in _INT_48_ANCHORS.items():
+        assert int(m.INT_48[k]) == v, f"INT_48[{k}]"
+    for k, v in _INT_104_ANCHORS.items():
+        assert int(m.INT_104[k]) == v, f"INT_104[{k}]"
+    for k, v in _INT_208_ANCHORS.items():
+        assert int(m.INT_208[k]) == v, f"INT_208[{k}]"
+    assert list(int(x) for x in m.DATA_IDX_48) == _EXPECT_DATA_IDX_48
+    assert list(int(x) for x in m.DATA_IDX_52) == _EXPECT_DATA_IDX_52
+    assert float(m.LLTF_FREQ[38]) == 1.0 and float(m.LLTF_FREQ[40]) == -1.0
+    assert float(m.HTLTF_FREQ[36]) == 1.0 and float(m.HTLTF_FREQ[28]) == -1.0
+    sq10 = 1.0 / math.sqrt(10.0)
+    for bits, re, im in (
+        ((0, 0, 0, 0), -3 * sq10, -3 * sq10),
+        ((1, 1, 1, 1), sq10, sq10),
+        ((0, 1, 0, 1), -sq10, -sq10),
+        ((1, 0, 1, 0), 3 * sq10, 3 * sq10),
+    ):
+        pt = next(c for c, b in m._CONSTELLATION_16QAM if b == bits)
+        assert abs(pt.real - re) < 1e-9 and abs(pt.imag - im) < 1e-9
     assert list(int(x) for x in m.PILOT_IDX) == [43, 57, 7, 21]
     assert m.PILOT_POL[:16] == [1, 1, 1, 1, -1, -1, -1, 1, -1, -1, -1, -1, 1, 1, -1, 1]
     assert np.array_equal(
@@ -113,6 +135,12 @@ def test_waveform_oracle(m) -> None:
     psdu = m.build_psdu(air, m.channel_id(0xA1, 0x0B), seq_num=4)
     lstf, lltf = m.build_lstf_lltf()
     assert len(lstf) == m.LSTF_LEN and len(lltf) == m.LLTF_LEN
+    # IEEE 802.11 time-domain anchors (not repetition-only checks).
+    assert abs(lstf[0].real - 0.0459985) < 1e-5 and abs(lstf[0].imag - 0.0459985) < 1e-5
+    assert abs(lstf[1].real - (-0.1324437)) < 1e-5
+    assert abs(lltf[0].real - (-0.15625)) < 1e-6 and abs(lltf[0].imag) < 1e-12
+    assert abs(lltf[32].real - 0.15625) < 1e-6
+    assert abs(lltf[96].real - 0.15625) < 1e-6
     for i in range(1, 10):
         assert np.allclose(lstf[0:16], lstf[i * 16 : (i + 1) * 16], atol=1e-10)
     assert np.allclose(lltf[32:96], lltf[96:160], atol=1e-10)
@@ -123,6 +151,11 @@ def test_waveform_oracle(m) -> None:
         assert rms > 0.05, f"MCS{mcs} RMS too small"
         if m.reference_demod_ht10_psdu(sig, mcs, 0x5D) != psdu:
             raise AssertionError(f"MCS{mcs} oracle demod failed")
+    large_psdu = m.build_psdu(bytes(1100), m.channel_id(0xA1, 0x0B), 0)
+    assert len(large_psdu) >= 1024
+    large_sig = m.modulate_ht10_psdu(large_psdu, 2, scrambler_seed=0x5D)
+    if m.reference_demod_ht10_psdu(large_sig, 2, 0x5D) != large_psdu:
+        raise AssertionError("large PSDU oracle demod failed")
     rate, _ = m._decode_lsig_fields(
         m._equalize_symbol(
             sig[m.LSTF_LEN + m.LLTF_LEN : m.LSTF_LEN + m.LLTF_LEN + m.OFDM_SYM_SAMPLES],

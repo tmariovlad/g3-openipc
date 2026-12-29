@@ -308,8 +308,9 @@ _UPSAMPLE_POLY = build_upsample_poly192()
 
 
 def resample_10_to_1536(sig: np.ndarray) -> np.ndarray:
-    pad_l = RESAMPLE_TAPS // 2
-    pad_r = RESAMPLE_TAPS - pad_l
+    # Align padding with the polyphase centre at (TAPS-1)/2 (11.5 for 24 taps).
+    pad_l = (RESAMPLE_TAPS - 1) // 2
+    pad_r = RESAMPLE_TAPS - 1 - pad_l
     padded = np.concatenate((np.zeros(pad_l, dtype=np.complex128), sig, np.zeros(pad_r, dtype=np.complex128)))
     n_out = math.ceil(len(sig) * RESAMPLE_UP / float(RESAMPLE_DOWN))
     out: list[complex] = []
@@ -600,6 +601,17 @@ def process_wfb_dir(
                 continue
             air = pkt[WRXFWD_SIZE:]
             psdu = build_psdu(air, cid, seq)
+            if len(psdu) > 2048:
+                skipped_meta.append(
+                    {
+                        "case": case_name,
+                        "packet_index": pkt_idx,
+                        "reason": "psdu_exceeds_onboard_limit",
+                        "psdu_len": len(psdu),
+                    }
+                )
+                seq += 16
+                continue
             seq += 16
             seed = (args.scrambler_seed + pkt_idx) & 0x7F or 0x5D
             iq, total, p0, p1 = synthesize_capture(
@@ -681,7 +693,7 @@ def _viterbi_r12_hard(llrs: Sequence[int], n_info: int, *, tail_zero: bool = Tru
     return out
 
 
-def _viterbi_r34_hard(punc: Sequence[int], n_info: int) -> list[int]:
+def _viterbi_r34_hard(punc: Sequence[int], n_info: int, *, tail_zero: bool = True) -> list[int]:
     flat: list[int] = []
     pi = 0
     for i in range(n_info):
@@ -698,7 +710,7 @@ def _viterbi_r34_hard(punc: Sequence[int], n_info: int) -> list[int]:
             flat.append(0)
             flat.append(6 if punc[pi] else -6)
             pi += 1
-    return _viterbi_r12_hard(flat, n_info)
+    return _viterbi_r12_hard(flat, n_info, tail_zero=tail_zero)
 
 
 def _preamble_data_start() -> int:
@@ -779,12 +791,12 @@ def _decode_lsig_fields(Y: np.ndarray) -> tuple[int, int]:
 
 
 def _decode_htsig_fields(Y1: np.ndarray, Y2: np.ndarray) -> tuple[int, int]:
-    ht_bits: list[int] = []
+    coded: list[int] = []
     for i, Y in enumerate((Y1, Y2), start=1):
         _assert_legacy_pilots(Y, i, "HT-SIG")
         rx = [1 if Y[idx].imag > 0 else 0 for idx in DATA_IDX_48]
-        deint = deinterleave_bits(rx, INT_48)
-        ht_bits.extend(_viterbi_r12_hard([6 if b else -6 for b in deint], 24, tail_zero=False))
+        coded.extend(deinterleave_bits(rx, INT_48))
+    ht_bits = _viterbi_r12_hard([6 if b else -6 for b in coded], 48, tail_zero=True)
     ht = ht_bits[:42]
     mcs = sum((ht[i] & 1) << i for i in range(7))
     psdu_len = sum((ht[8 + i] & 1) << i for i in range(16))
@@ -839,12 +851,14 @@ def reference_demod_ht10_psdu(sig: np.ndarray, mcs: int, scrambler_seed: int) ->
         coded_chunk = deinterleave_bits(sbits, int_tbl)
         coded_all.extend(coded_chunk)
 
-    total_info = n_syms * ndbps
+    n_payload_info = 16 + psdu_len * 8 + 6
     if mcs in (1, 3):
-        dec = _viterbi_r12_hard([6 if b else -6 for b in coded_all[: total_info * 2]], total_info)
+        dec = _viterbi_r12_hard(
+            [6 if b else -6 for b in coded_all[: n_payload_info * 2]], n_payload_info
+        )
     else:
-        punc_len = sum(2 if i % 3 == 0 else 1 for i in range(total_info))
-        dec = _viterbi_r34_hard(coded_all[:punc_len], total_info)
+        punc_len = sum(2 if i % 3 == 0 else 1 for i in range(n_payload_info))
+        dec = _viterbi_r34_hard(coded_all[:punc_len], n_payload_info)
     descram = scramble_bits(dec, seed=scrambler_seed)
     payload_bits = descram[16 : 16 + psdu_len * 8]
     out = bytearray()
@@ -932,16 +946,17 @@ def run_self_tests() -> None:
         raise AssertionError("INT_48 anchor mismatch")
     if int(INT_104[1]) != 8 or int(INT_104[13]) != 1:
         raise AssertionError("INT_104 anchor mismatch")
-    # HT-SIG CRC-8 anchor for MCS 127 and PSDU length 100.
-    ht = [0] * 34
-    for i in range(7):
-        ht[i] = 1
-    ht[24] = ht[25] = ht[26] = 1
-    for i in range(16):
-        ht[8 + i] = (100 >> i) & 1
-    ht_crc = htsig_crc8(ht)
-    if ht_crc != 0xE9:
-        raise AssertionError(f"HT-SIG CRC anchor 0xE9 != 0x{ht_crc:02x}")
+    if int(INT_208[1]) != 17 or int(INT_208[26]) != 2 or int(INT_208[207]) != 207:
+        raise AssertionError("INT_208 anchor mismatch")
+    # IEEE 802.11 HT-SIG CRC (20.3.9.4.4): worked example m0..m33 -> c7..c0 = 10101000.
+    ht_crc_bits = [
+        1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    ht_crc = htsig_crc8(ht_crc_bits)
+    expect_crc_bits = [1, 0, 1, 0, 1, 0, 0, 0]
+    got_crc_bits = [(ht_crc >> (7 - i)) & 1 for i in range(8)]
+    if got_crc_bits != expect_crc_bits:
+        raise AssertionError("HT-SIG CRC IEEE 802.11 example mismatch")
     msg = bytes([0x11, 0x22, 0x33, 0x44, 0xAA, 0x55, 0x0F, 0xF0])
     psdu = build_psdu(msg, channel_id(0, 0), 0)
     body = psdu[:-4]
@@ -967,6 +982,14 @@ def run_self_tests() -> None:
         recovered = reference_demod_ht10_psdu(sig, mcs, 0x5D)
         if recovered != psdu:
             raise AssertionError(f"MCS{mcs} waveform demod mismatch")
+    # HT-SIG spans two continuous R=1/2 codewords; regression for length >= 1024 B MPDUs.
+    large_air = bytes(1100)
+    large_psdu = build_psdu(large_air, channel_id(0, 0), 0)
+    if len(large_psdu) < 1024:
+        raise AssertionError("large PSDU test vector too short")
+    large_sig = modulate_ht10_psdu(large_psdu, 2, scrambler_seed=0x5D)
+    if reference_demod_ht10_psdu(large_sig, 2, 0x5D) != large_psdu:
+        raise AssertionError("large PSDU waveform demod mismatch")
     print("make_ofdm_vectors self-tests passed", flush=True)
 
 

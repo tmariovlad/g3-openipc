@@ -31,8 +31,11 @@ OUT_DIR/
 ```
 
 `skipped_packets` lists datagrams that were not modulated (unknown type, truncated
-length field, or declared lengths that run past EOF). Session and data packets
-produce FIQ1 files.
+length field, declared lengths that run past EOF, or assembled PSDU longer than
+`OFDM_MAX_PSDU_BYTES` (2048) which `service/onboard` cannot decode). WFB captures
+such as `k8_n12_s1448` / `k4_n8_s3993` exceed that limit and are skipped with
+`psdu_exceeds_onboard_limit`. Session and data packets within the limit produce
+FIQ1 files.
 
 ## `capture.fiq1` (FIQ1)
 
@@ -60,6 +63,11 @@ upsampled to 15.36 MS/s with an independently designed 192/125 polyphase
 windowed-sinc interpolator (24 taps, 4.75 MHz cutoff for 10 MS/s source
 Nyquist/image rejection). Optional AWGN (`--snr-db`) and carrier offset
 (`--cfo-hz`) are applied after upsampling. Default `--amp-scale` is `100`.
+
+`--snr-db` is the ratio of total signal power to noise power across the full
+15.36 MS/s sample rate (both I and Q). Because the HT burst occupies roughly
+5 MHz of that bandwidth, SNR referenced only to the occupied spectrum is about
+2.4 dB higher than `--snr-db` for the same noise variance.
 
 ## 802.11 MAC header (wfb-ng)
 
