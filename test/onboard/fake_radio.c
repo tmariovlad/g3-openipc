@@ -450,14 +450,12 @@ oipc_heat __wrap_oipc_heat_step(oipc_heat_watch *w, int64_t now_ms)
 
 /* ---- the decoder's hand-over ---- */
 
-static struct finder { ofdm_mpdu_cb to; void *user; } g_finders[8];
-static unsigned g_finders_n;
+static ofdm_mpdu_cb g_hand_over; /* the same for all threads that decode */
 
 /* Frames of wfb-ng for channel id 0. The payload starts with the packet's sequence number and the place in the burst. */
 static void several(const uint8_t *psdu, size_t len, const ofdm_pkt_meta_t *meta, void *user)
 {
     static const uint8_t head[22] = { 8, 1, 0, 0, 255, 255, 255, 255, 255, 255, 0x57, 0x42, 0, 0, 0, 0, 0x57, 0x42 };
-    const struct finder *f = (const struct finder *)user;
     if (len < 24u) abort();
     const uint16_t seq = (uint16_t)((psdu[22] | psdu[23] << 8) >> 4);
     if (seq % env_num("OIPC_FAKE_RADIO_EVERY", 1) != 0) return;
@@ -474,7 +472,7 @@ static void several(const uint8_t *psdu, size_t len, const ofdm_pkt_meta_t *meta
         memcpy(one + 22, psdu + 22, 2);
         memcpy(one + 24, &seq, 2);
         memcpy(one + 26, &k, 2);
-        f->to(one, n, meta, f->user);
+        g_hand_over(one, n, meta, user);
         free(one);
     }
 }
@@ -484,11 +482,8 @@ ofdm_rx_t *__wrap_ofdm_rx_create(const ofdm_cfg_t *cfg)
 {
     const char *frames = getenv("OIPC_FAKE_RADIO_FRAMES");
     if (!frames || !cfg->on_mpdu) return __real_ofdm_rx_create(cfg);
-    const unsigned i = __atomic_fetch_add(&g_finders_n, 1u, __ATOMIC_RELAXED);
-    if (i >= sizeof(g_finders) / sizeof(g_finders[0])) abort();
-    g_finders[i] = (struct finder){ cfg->on_mpdu, cfg->user };
+    __atomic_store_n(&g_hand_over, cfg->on_mpdu, __ATOMIC_RELEASE);
     ofdm_cfg_t c = *cfg;
     c.on_mpdu = several;
-    c.user = &g_finders[i];
     return __real_ofdm_rx_create(&c);
 }
