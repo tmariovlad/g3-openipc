@@ -43,7 +43,7 @@ def _check_interleaver_inv(m, perm: np.ndarray) -> None:
         raise AssertionError("interleaver round-trip failed")
 
 
-# HT interleaver destination indices worked out from IEEE 802.11 equations (17.3.5.6); not the tool formula.
+# HT interleaver destination indices worked out from IEEE 802.11 equations (20.3.11.8); not the tool formula.
 _INT_48_ANCHORS = {0: 0, 1: 3, 16: 1, 31: 46, 47: 47}
 _INT_104_ANCHORS = {0: 0, 1: 8, 13: 1, 52: 4, 103: 103}
 _INT_208_ANCHORS = {0: 0, 1: 17, 13: 1, 26: 2, 52: 4, 207: 207}
@@ -72,6 +72,12 @@ _EXPECT_QPSK_WAVE = (
     (37, -_SQRT2_INV, _SQRT2_INV),
     (38, _SQRT2_INV, -_SQRT2_INV),
     (39, -_SQRT2_INV, _SQRT2_INV),
+)
+_SQRT10_INV = 1.0 / math.sqrt(10.0)
+_EXPECT_16QAM_WAVE = (
+    (37, -_SQRT10_INV, 3.0 * _SQRT10_INV),
+    (40, -3.0 * _SQRT10_INV, 3.0 * _SQRT10_INV),
+    (42, _SQRT10_INV, -3.0 * _SQRT10_INV),
 )
 
 
@@ -114,8 +120,9 @@ def test_phy_tables(m) -> None:
     for bits, re, im in (
         ((0, 0, 0, 0), -3 * sq10, -3 * sq10),
         ((1, 1, 1, 1), sq10, sq10),
-        ((0, 1, 0, 1), -sq10, -sq10),
-        ((1, 0, 1, 0), 3 * sq10, 3 * sq10),
+        ((0, 0, 1, 0), -3 * sq10, 3 * sq10),
+        ((0, 1, 1, 0), -sq10, 3 * sq10),
+        ((1, 1, 0, 0), sq10, -3 * sq10),
     ):
         pt = next(c for c, b in m._CONSTELLATION_16QAM if b == bits)
         assert abs(pt.real - re) < 1e-9 and abs(pt.imag - im) < 1e-9
@@ -174,6 +181,15 @@ def test_waveform_oracle(m) -> None:
     y0 = m._equalize_symbol(sig_qpsk[m._preamble_data_start() : m._preamble_data_start() + m.OFDM_SYM_SAMPLES], h_ht)
     for fft_bin, re_e, im_e in _EXPECT_QPSK_WAVE:
         z = y0[fft_bin]
+        assert abs(z.real - re_e) < 1e-5 and abs(z.imag - im_e) < 1e-5
+    sig_16qam = m.modulate_ht10_psdu(psdu, 3, scrambler_seed=0x5D)
+    h16 = m._channel_from_htltf(sig_16qam)
+    y16_0 = m._equalize_symbol(
+        sig_16qam[m._preamble_data_start() : m._preamble_data_start() + m.OFDM_SYM_SAMPLES],
+        h16,
+    )
+    for fft_bin, re_e, im_e in _EXPECT_16QAM_WAVE:
+        z = y16_0[fft_bin]
         assert abs(z.real - re_e) < 1e-5 and abs(z.imag - im_e) < 1e-5
     base = m.LSTF_LEN + m.LLTF_LEN
     h_ll = m._channel_from_lltf(sig_qpsk)

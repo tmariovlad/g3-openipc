@@ -13,8 +13,9 @@ run_py() {
   timeout "${TEST_TIMEOUT_SEC}" python3 -u "$@"
 }
 
-# PHY anchors from 802.11, pilot/scrambler/interleaver checks, and WFB_DIR -> FIQ1
-# pipeline checks including --snr-db, --cfo-hz, and --fmt 4.
+# PHY anchors from 802.11, pilot/scrambler/interleaver checks, literal MCS2 QPSK
+# and MCS3 16-QAM waveform anchors, plus WFB_DIR -> FIQ1 pipeline checks including
+# --snr-db, --cfo-hz, and --fmt 4.
 run_py tools/make_ofdm_vectors.py --self-test
 run_py test/ofdm_vector_check.py
 
