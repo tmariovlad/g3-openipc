@@ -8,7 +8,7 @@ under its own license and copyright.
 
 | Component | Source | License | Notes |
 |---|---|---|---|
-| falcon-link (`third_party/falcon-link/`) | https://github.com/djedenn/falcon-fpv (`libs/falcon-link`) | GPL-2.0 | Pure C11 wire library copied unmodified: `include/falcon_link.h`, `src/falcon_link.c`, `src/crc16.c`, `src/rs_gf256.c`. Pinned commit `098f9bc45fa6ae5b197331b1375a8c94c9531332`; commit date and per-file SHA-256 are in `third_party/falcon-link/FALCON_PIN.txt`. Copyright (C) 2026 Falcon Project Contributors. |
+| Onboard OFDM and capture sources | https://github.com/djedenn/Tinkerglass-Mod-Falcon at `6511e516c225375950d3e0d9d5ceb6f2df4fd497` | AGPL-3.0-or-later | Falcon-copied onboard C sources and headers (excluding `oipc_onboard.h` and `onboard_synth_payload.h`), plus `test/onboard/test_ofdm.c`, `test/onboard/test_iq_cap.c`, and `tools/onboard_ofdm_forensics.py`, kept under AGPL-3.0-or-later with retained attribution. |
 
 ## Adapted patterns
 

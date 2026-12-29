@@ -44,4 +44,12 @@ for t in test/lane-*.sh; do
   bash -e "$t"
 done
 
+# every program in mod.json must compile with only the include directories and flags it declares
+python3 - <<'PY'
+import json, shlex, subprocess
+for name, unit in json.load(open("mod.json"))["build"]["bins"].items():
+    flags = unit.get("cflags", []) + ["-I" + d for d in unit.get("include", [])]
+    print("== manifest build check:", name)
+    subprocess.run(["cc", "-fsyntax-only"] + flags + unit["src"], check=True)
+PY
 echo "host tests passed"

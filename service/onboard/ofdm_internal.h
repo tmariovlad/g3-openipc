@@ -30,10 +30,6 @@ struct ofdm_ant_shared {
 
 #define OFDM_MAX_DATA_SYMS      272u    /* ceil(28000 / 104) = 270 */
 
-/* Falcon 24-byte 802.11 MAC header identity */
-#define OFDM_FALCON_FC0         0x08u
-#define OFDM_FALCON_FC1         0x00u
-
 /* Fixed pre-allocated workspace inside ofdm_rx (zero per-packet malloc/free). */
 struct ofdm_rx {
     ofdm_cfg_t         cfg;
@@ -80,7 +76,6 @@ struct ofdm_rx {
     int32_t  last_cfo_hz;
     int32_t  last_pre_shift_hz;
     int32_t  last_snr_db_x10;   /* post-equalization SNR estimate (tenths of dB) */
-    int      last_mac_reject;   /* last decode ended on clean MAC-filter drop (-2/-3) */
     uint8_t  last_mcs;          /* last decoded HT-SIG MCS (1..4) */
     uint8_t  last_htsig_mcs;    /* HT-SIG MCS decoded in current burst (0 if none) */
     uint8_t  last_pa_compressed;/* 1 if interior burst kurtosis < 1.55 (PA saturation) */
@@ -159,8 +154,6 @@ extern const int8_t  g_ofdm_ht_psi[4][4];
 extern const int8_t  g_ofdm_pilot_idx[4];
 extern const int8_t  g_ofdm_data_idx_48[48];
 extern const int8_t  g_ofdm_data_idx_52[52];
-extern const uint8_t g_ofdm_falcon_sa[6];
-
 void ofdm_tables_init(void);
 const int8_t  *ofdm_tbl_lltf_td_re(void);
 const int8_t  *ofdm_tbl_lltf_td_im(void);
@@ -212,14 +205,13 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
 void ofdm_viterbi_decode_r12(const int8_t *llrs, size_t n_info_bits,
                              uint64_t *dec_buf, uint8_t *out_bits, int tail_zero);
 int  ofdm_viterbi_decode_r12_ex(const int8_t *llrs, size_t n_info_bits,
-                                uint64_t *dec_buf, uint8_t *out_bits,
-                                int tail_zero, int early_mac_check);
+                                uint64_t *dec_buf, uint8_t *out_bits, int tail_zero);
 void ofdm_viterbi_decode_r34(const int8_t *llrs, size_t n_coded_bits,
                              size_t n_info_bits, int8_t *depunc_buf,
                              uint64_t *dec_buf, uint8_t *out_bits);
 int  ofdm_viterbi_decode_r34_ex(const int8_t *llrs, size_t n_coded_bits,
                                 size_t n_info_bits, uint64_t *dec_buf,
-                                uint8_t *out_bits, int early_mac_check);
+                                uint8_t *out_bits);
 int  ofdm_descramble_and_pack(const uint8_t *info_bits, size_t psdu_len,
                               uint8_t *psdu_out, uint8_t *seed_out);
 

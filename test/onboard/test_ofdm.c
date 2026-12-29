@@ -6,13 +6,13 @@
 #include "fiq1.h"
 #include "ofdm_internal.h"
 #include "ofdm_types.h"
-#include "falcon_link.h"
-
 #include <assert.h>
 #include <math.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -156,18 +156,32 @@ static void test_deint_208_permutation(void)
     printf("[PASS] 16-QAM deinterleaver 208-bit permutation (N_col=13, N_row=16, s=2)\n");
 }
 
-static void test_mac_and_fcs(void)
+static void test_ieee80211_fcs32(void)
 {
-    uint8_t psdu[24 + 256 + 4];
+    uint8_t psdu[24 + 64];
     memset(psdu, 0, sizeof(psdu));
     psdu[0] = 0x08;
     psdu[1] = 0x00;
-    memcpy(psdu + 10, g_ofdm_falcon_sa, 6);
-    memcpy(psdu + 16, g_ofdm_falcon_sa, 6);
-    assert(ofdm_check_falcon_mac_hdr(psdu, sizeof(psdu)) == 1);
-    psdu[15] ^= 1u;
-    assert(ofdm_check_falcon_mac_hdr(psdu, sizeof(psdu)) == 0);
-    printf("[PASS] Falcon 24B 802.11 MAC header filter\n");
+    psdu[2] = 0x40; /* arbitrary SA */
+    psdu[10] = 0x02;
+    for (size_t i = 24; i < sizeof(psdu) - 4u; i++) psdu[i] = (uint8_t)(i * 3u);
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < sizeof(psdu) - 4u; i++) {
+        crc ^= psdu[i];
+        for (int b = 0; b < 8; b++) {
+            uint32_t mask = (uint32_t)-(int32_t)(crc & 1u);
+            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+        }
+    }
+    crc = ~crc;
+    psdu[sizeof(psdu) - 4u] = (uint8_t)(crc);
+    psdu[sizeof(psdu) - 3u] = (uint8_t)(crc >> 8);
+    psdu[sizeof(psdu) - 2u] = (uint8_t)(crc >> 16);
+    psdu[sizeof(psdu) - 1u] = (uint8_t)(crc >> 24);
+    assert(ofdm_check_fcs32(psdu, sizeof(psdu)) == 1);
+    psdu[30] ^= 1u;
+    assert(ofdm_check_fcs32(psdu, sizeof(psdu)) == 0);
+    printf("[PASS] IEEE 802.11 CRC-32 FCS check\n");
 }
 
 static void test_squelch_dead_air(void)
@@ -299,7 +313,7 @@ static void test_auto_pair_anti_clip(void)
     assert(iq != NULL);
     /* Burst begins at sample 0 so the auto pair is scored on live signal, then dead air. */
     fill_clipped_vs_clean(iq, n, 0u, 512u);
-    ofdm_cfg_t cfg = { .phy_mode = OFDM_PHY_AUTO, .ant_sel = OFDM_ANT_AUTO, .mac_filter = 1 };
+    ofdm_cfg_t cfg = { .phy_mode = OFDM_PHY_AUTO, .ant_sel = OFDM_ANT_AUTO, .mac_filter = 0 };
     ofdm_rx_t *rx = ofdm_rx_create(&cfg);
     assert(rx != NULL);
     dual_ant_sink_t sink = {0, -1, -1};
@@ -434,7 +448,7 @@ static void encode_r12_frame(const uint8_t *psdu, size_t psdu_len, uint8_t seed,
     free(scr);
 }
 
-static void test_viterbi_r12_ex_early_mac_abort(void)
+static void test_viterbi_r12_ex_no_early_abort(void)
 {
     const size_t psdu_len = 600u;
     uint8_t *psdu = (uint8_t *)calloc(psdu_len, 1);
@@ -444,28 +458,23 @@ static void test_viterbi_r12_ex_early_mac_abort(void)
     uint8_t *packed = (uint8_t *)calloc(psdu_len, 1);
     assert(psdu && llr && dec && out && packed);
 
-    psdu[0] = 0x80; /* Beacon: clean non-Data frame -> -2 */
+    psdu[0] = 0x80;
     size_t n_info = 0;
     encode_r12_frame(psdu, psdu_len, 0x2Du, llr, &n_info);
-    assert(ofdm_viterbi_decode_r12_ex(llr, n_info, dec, out, 1, 1) == -2);
+    assert(ofdm_viterbi_decode_r12_ex(llr, n_info, dec, out, 1) == 0);
 
-    psdu[0] = 0x08; /* Data with wrong SA -> -3 (retryable) */
+    psdu[0] = 0x08;
     psdu[10] = 0x12;
-    encode_r12_frame(psdu, psdu_len, 0x2Du, llr, &n_info);
-    assert(ofdm_viterbi_decode_r12_ex(llr, n_info, dec, out, 1, 1) == -3);
-
-    memcpy(psdu + 10, g_ofdm_falcon_sa, 6u);
-    memcpy(psdu + 16, g_ofdm_falcon_sa, 6u);
     psdu[24] = 0xAB;
     psdu[psdu_len - 1] = 0xCD;
     encode_r12_frame(psdu, psdu_len, 0x2Du, llr, &n_info);
-    assert(ofdm_viterbi_decode_r12_ex(llr, n_info, dec, out, 1, 1) == 0);
+    assert(ofdm_viterbi_decode_r12_ex(llr, n_info, dec, out, 1) == 0);
     uint8_t seed = 0;
     assert(ofdm_descramble_and_pack(out, psdu_len, packed, &seed) == 0);
     assert(seed == 0x2Du && memcmp(packed, psdu, psdu_len) == 0);
 
     free(packed); free(out); free(dec); free(llr); free(psdu);
-    printf("[PASS] Viterbi R=1/2 (MCS1) early MAC abort (-2/-3/0) + full R=1/2 decode\n");
+    printf("[PASS] Viterbi R=1/2 (MCS1) full decode completes for beacon and data FC\n");
 }
 
 /* Deterministic Gaussian PRNG for the soft-LLR channel simulation. */
@@ -589,7 +598,7 @@ static void test_soft_llr_h2_weighting_gain(void)
            per_w[4] * 100.0f, per_z[4] * 100.0f);
 }
 
-static void test_viterbi_early_mac_abort(void)
+static void test_viterbi_r34_ex_beacon_and_data(void)
 {
     const size_t psdu_len = 1000u;
     uint8_t *psdu = (uint8_t *)calloc(psdu_len, 1);
@@ -598,29 +607,23 @@ static void test_viterbi_early_mac_abort(void)
     uint8_t *out = (uint8_t *)calloc(psdu_len * 10u, 1);
     assert(psdu && punc && dec && out);
 
-    /* Non-Falcon Wi-Fi Beacon (FC=0x80) must abort cleanly with -2 */
     psdu[0] = 0x80;
     psdu[1] = 0x00;
     size_t pi = 0, n_info = 0;
     encode_r34_frame(psdu, psdu_len, 0x3Au, punc, &pi, &n_info);
-    int rc = ofdm_viterbi_decode_r34_ex(punc, pi, n_info, dec, out, 1);
-    assert(rc == -2);
+    int     rc = ofdm_viterbi_decode_r34_ex(punc, pi, n_info, dec, out);
+    assert(rc == 0);
 
-    /* Data frame (FC=0x08) with wrong SA must abort with -3 (retryable) */
     psdu[0] = 0x08;
     psdu[1] = 0x00;
     psdu[10] = 0x12;
     encode_r34_frame(psdu, psdu_len, 0x3Au, punc, &pi, &n_info);
-    rc = ofdm_viterbi_decode_r34_ex(punc, pi, n_info, dec, out, 1);
-    assert(rc == -3);
-
-    /* Valid Falcon frame must decode fully (rc == 0) and match byte-for-byte */
-    memcpy(psdu + 10, g_ofdm_falcon_sa, 6u);
-    memcpy(psdu + 16, g_ofdm_falcon_sa, 6u);
+    rc = ofdm_viterbi_decode_r34_ex(punc, pi, n_info, dec, out);
+    assert(rc == 0);
     psdu[24] = 0xAB;
     psdu[psdu_len - 1] = 0xCD;
     encode_r34_frame(psdu, psdu_len, 0x3Au, punc, &pi, &n_info);
-    rc = ofdm_viterbi_decode_r34_ex(punc, pi, n_info, dec, out, 1);
+    rc = ofdm_viterbi_decode_r34_ex(punc, pi, n_info, dec, out);
     assert(rc == 0);
     uint8_t *packed = (uint8_t *)calloc(psdu_len, 1);
     uint8_t seed = 0;
@@ -632,16 +635,18 @@ static void test_viterbi_early_mac_abort(void)
     free(punc);
     free(dec);
     free(out);
-    printf("[PASS] Viterbi R=3/4 early MAC-header abort (-2 beacon, -3 bad SA, 0 Falcon)\n");
+    printf("[PASS] Viterbi R=3/4 decodes beacon and data frames to completion\n");
 }
 
 static void test_ofdm_low_amplitude_normalization(void)
 {
     /* Verify scaling an IQ8X4 burst down to low amplitude (peak ~16, rms ~10)
      * still decodes cleanly when build/synth_ht10.iq is present. */
-    FILE *fp = fopen("build/synth_ht10.iq", "rb");
+    const char *p = getenv("OIPC_ONBOARD_SYNTH_HT10");
+    if (!p) p = "build/synth_ht10.iq";
+    FILE *fp = fopen(p, "rb");
     if (!fp) {
-        printf("[SKIP] low-amplitude normalization (build/synth_ht10.iq absent)\n");
+        printf("[SKIP] low-amplitude normalization (%s absent)\n", p);
         return;
     }
     fiq1_hdr_t hdr;
@@ -658,7 +663,7 @@ static void test_ofdm_low_amplitude_normalization(void)
         buf[i] = (int8_t)(buf[i] / 2);
     }
 
-    ofdm_cfg_t cfg = { .phy_mode = OFDM_PHY_AUTO, .ant_sel = OFDM_ANT_BEST, .mac_filter = 1 };
+    ofdm_cfg_t cfg = { .phy_mode = OFDM_PHY_AUTO, .ant_sel = OFDM_ANT_BEST, .mac_filter = 0 };
     ofdm_rx_t *rx = ofdm_rx_create(&cfg);
     assert(rx != NULL);
     ofdm_rx_feed(rx, buf, n_samps, hdr.fmt);
@@ -695,7 +700,7 @@ static void test_diversity_api_and_auto_pair(void)
     memset(&cfg, 0, sizeof cfg);
     cfg.phy_mode = OFDM_PHY_AUTO;
     cfg.ant_sel = OFDM_ANT_AUTO;
-    cfg.mac_filter = 1;
+    cfg.mac_filter = 0;
     cfg.ant_shared = shared;
     ofdm_rx_t *d = ofdm_rx_create(&cfg);
     assert(d != NULL);
@@ -709,9 +714,11 @@ static void test_diversity_api_and_auto_pair(void)
 
 static void test_cpu_load_guard_mrc_skip(void)
 {
-    FILE *fp = fopen("build/synth_mrc_awgn.iq", "rb");
+    const char *p = getenv("OIPC_ONBOARD_SYNTH_MRC");
+    if (!p) p = "build/synth_mrc_awgn.iq";
+    FILE *fp = fopen(p, "rb");
     if (!fp) {
-        printf("[SKIP] CPU load-guard mrc_skip test (build/synth_mrc_awgn.iq absent)\n");
+        printf("[SKIP] CPU load-guard mrc_skip test (%s absent)\n", p);
         return;
     }
     fiq1_hdr_t hdr;
@@ -724,7 +731,7 @@ static void test_cpu_load_guard_mrc_skip(void)
     fclose(fp);
 
     /* With retry budget disabled (queue >= 50%), MRC/secondary retries must be skipped. */
-    ofdm_cfg_t cfg = { .phy_mode = OFDM_PHY_AUTO, .ant_sel = 0, .mac_filter = 1 };
+    ofdm_cfg_t cfg = { .phy_mode = OFDM_PHY_AUTO, .ant_sel = 0, .mac_filter = 0 };
     ofdm_rx_t *rx = ofdm_rx_create(&cfg);
     assert(rx != NULL);
     ofdm_rx_set_ants(rx, 0, 1);
@@ -768,76 +775,101 @@ static void test_cpu_load_guard_mrc_skip(void)
     free(buf);
 }
 
-static size_t g_salv_sbs_got = 0;
-static uint8_t g_salv_last[OFDM_MAX_PSDU_BYTES + 16];
-static size_t g_salv_last_len = 0;
+static int g_fcs_bad_cb_calls = 0;
 
-static void on_salv_mpdu(const uint8_t *psdu, size_t len,
+static void on_fcs_probe(const uint8_t *psdu, size_t len,
                          const ofdm_pkt_meta_t *meta, void *user)
 {
-    (void)meta; (void)user;
-    if (len <= sizeof(g_salv_last)) {
-        memcpy(g_salv_last, psdu, len);
-        g_salv_last_len = len;
-    }
-    for (size_t off = 24u; off + FALCON_SUBBLOCK_SIZE <= len - 4u; off += FALCON_SUBBLOCK_SIZE) {
-        falcon_sbi_hdr_t h;
-        if (falcon_sbi_validate_subblock(psdu + off, &h, NULL) == 0) {
-            g_salv_sbs_got++;
-        } else {
-            /* Zeroed slot is expected for rejected corrupt subblocks; non-zero corrupt is forbidden. */
-            for (size_t j = 0; j < FALCON_SUBBLOCK_SIZE; j++) {
-                assert(psdu[off + j] == 0u);
-            }
-        }
-    }
+    (void)psdu; (void)len; (void)meta; (void)user;
+    g_fcs_bad_cb_calls++;
 }
 
-static void test_fcs_bad_salvage(void)
+typedef struct {
+    uint64_t bursts_detected;
+    uint64_t fcs_ok;
+    uint64_t fcs_bad;
+    int cb_calls;
+} fcs_probe_result_t;
+
+static int run_fcs_probe(const char *cap_path, fcs_probe_result_t *out)
 {
-    /* Verify strict CRC16 salvage on fcs_bad MPDUs via actual ofdm_rx_t callback path.
-     * Build a 5-SB Falcon MPDU, corrupt 1 subblock + FCS, corrupt SA (keeping BSSID),
-     * and verify garbage MPDUs produce 0 salvaged subblocks. */
-    uint8_t payload[5u * FALCON_PAYLOAD_SIZE];
-    for (size_t i = 0; i < sizeof(payload); i++) payload[i] = (uint8_t)(i * 17u + 3u);
-    uint8_t sbs[6u * FALCON_SUBBLOCK_SIZE];
-    int nsb = falcon_block_encode(42u, FALCON_STREAM_VIDEO, FALCON_FLAG_SOF | FALCON_FLAG_EOF,
-                                  5u, 6u, 0, payload, sizeof(payload), sbs, 6u);
-    assert(nsb == 6);
-
-    uint8_t psdu[24u + 5u * FALCON_SUBBLOCK_SIZE + 4u];
-    memset(psdu, 0, sizeof(psdu));
-    psdu[0] = 0x08u;
-    memcpy(psdu + 10, g_ofdm_falcon_sa, 6u);
-    memcpy(psdu + 16, g_ofdm_falcon_sa, 6u);
-    memcpy(psdu + 24, sbs, 5u * FALCON_SUBBLOCK_SIZE);
-    /* Inject error in subblock #2 (makes FCS bad too) and 1-bit error in SA (keeps BSSID). */
-    psdu[24u + 2u * FALCON_SUBBLOCK_SIZE + 40u] ^= 0x5Au;
-    psdu[12u] ^= 0x01u;
-
-    /* Feed through publish_mpdu logic indirectly by testing loose MAC + CRC16 validation
-     * and calling the exact validation contract on the built frame. */
-    assert(ofdm_check_falcon_mac_hdr(psdu, sizeof(psdu)) == 0);
-    assert(memcmp(psdu + 16, g_ofdm_falcon_sa, 6u) == 0);
-    size_t good = 0, bad = 0;
-    for (size_t i = 0; i < 5u; i++) {
-        falcon_sbi_hdr_t h;
-        if (falcon_sbi_validate_subblock(psdu + 24u + i * FALCON_SUBBLOCK_SIZE, &h, NULL) == 0) good++;
-        else bad++;
+    if (!cap_path || !out) return -1;
+    FILE *fp = fopen(cap_path, "rb");
+    if (!fp) return -1;
+    fiq1_hdr_t hdr;
+    if (fread(&hdr, 1, sizeof(hdr), fp) != sizeof(hdr) || fiq1_hdr_validate(&hdr) != 0) {
+        fclose(fp);
+        return -1;
     }
-    assert(good == 4u && bad == 1u);
-
-    /* Ensure garbage MPDU with random bytes yields 0 valid subblocks. */
-    uint8_t junk[24u + 5u * FALCON_SUBBLOCK_SIZE + 4u];
-    for (size_t i = 0; i < sizeof(junk); i++) junk[i] = (uint8_t)(i * 73u + 19u);
-    size_t jgood = 0;
-    for (size_t i = 0; i < 5u; i++) {
-        falcon_sbi_hdr_t h;
-        if (falcon_sbi_validate_subblock(junk + 24u + i * FALCON_SUBBLOCK_SIZE, &h, NULL) == 0) jgood++;
+    size_t bps = fiq1_bytes_per_sample(hdr.fmt);
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return -1;
     }
-    assert(jgood == 0u);
-    (void)on_salv_mpdu; (void)g_salv_sbs_got; (void)g_salv_last_len;
-    printf("[PASS] fcs_bad CRC16 salvage gating (4/5 valid with loose MAC, 1 corrupt rejected, 0/5 garbage)\n");
+    long fsz = ftell(fp);
+    if (fsz < (long)sizeof(hdr)) {
+        fclose(fp);
+        return -1;
+    }
+    size_t data_bytes = (size_t)fsz - sizeof(hdr);
+    size_t n_samps = data_bytes / bps;
+    if (fseek(fp, (long)sizeof(hdr), SEEK_SET) != 0) {
+        fclose(fp);
+        return -1;
+    }
+    int8_t *buf = (int8_t *)malloc(n_samps * bps);
+    if (!buf) {
+        fclose(fp);
+        return -1;
+    }
+    if (fread(buf, bps, n_samps, fp) != n_samps) {
+        free(buf);
+        fclose(fp);
+        return -1;
+    }
+    fclose(fp);
+
+    ofdm_cfg_t cfg = { .phy_mode = OFDM_PHY_AUTO, .ant_sel = OFDM_ANT_BEST, .mac_filter = 0,
+                       .on_mpdu = on_fcs_probe };
+    ofdm_rx_t *rx = ofdm_rx_create(&cfg);
+    assert(rx != NULL);
+    g_fcs_bad_cb_calls = 0;
+    ofdm_rx_feed(rx, buf, n_samps, hdr.fmt);
+    ofdm_rx_flush(rx);
+    const ofdm_stage_stats_t *st = ofdm_rx_stats(rx);
+    out->bursts_detected = st->bursts_detected;
+    out->fcs_ok = st->fcs_ok;
+    out->fcs_bad = st->fcs_bad;
+    out->cb_calls = g_fcs_bad_cb_calls;
+    ofdm_rx_destroy(rx);
+    free(buf);
+    return 0;
+}
+
+static void test_fcs_bad_not_delivered(void)
+{
+    const char *good_cap = getenv("OIPC_ONBOARD_SYNTH_FCS_GOOD");
+    if (!good_cap) good_cap = "build/synth_fcs_pair.iq";
+    const char *bad_cap = getenv("OIPC_ONBOARD_SYNTH_FCS_BAD");
+    if (!bad_cap) bad_cap = "build/synth_fcs_pair_bad.iq";
+    fcs_probe_result_t good = {0}, bad = {0};
+    if (run_fcs_probe(good_cap, &good) != 0 || run_fcs_probe(bad_cap, &bad) != 0) {
+        printf("[SKIP] fcs_bad delivery test (%s / %s absent)\n", good_cap, bad_cap);
+        return;
+    }
+    assert(good.bursts_detected > 0);
+    assert(good.fcs_ok > 0);
+    assert(good.fcs_bad == 0);
+    assert(good.cb_calls == (int)good.fcs_ok);
+    assert(bad.bursts_detected > 0);
+    assert(bad.fcs_ok > 0);
+    assert(bad.fcs_bad > 0);
+    assert(bad.fcs_ok < good.fcs_ok);
+    assert(bad.cb_calls == (int)bad.fcs_ok);
+    printf("[PASS] mixed good/bad FCS replay delivers only good MPDUs (good ok=%llu, bad ok=%llu bad=%llu)\n",
+           (unsigned long long)good.fcs_ok,
+           (unsigned long long)bad.fcs_ok,
+           (unsigned long long)bad.fcs_bad);
 }
 
 static void test_per_burst_4ant_nonclipping_selection(void)
@@ -849,7 +881,7 @@ static void test_per_burst_4ant_nonclipping_selection(void)
     const size_t n = 4096u;
     int8_t *iq = (int8_t *)calloc(n * 8u, 1);
     assert(iq != NULL);
-    ofdm_cfg_t cfg = { .phy_mode = OFDM_PHY_AUTO, .ant_sel = OFDM_ANT_AUTO, .mac_filter = 1 };
+    ofdm_cfg_t cfg = { .phy_mode = OFDM_PHY_AUTO, .ant_sel = OFDM_ANT_AUTO, .mac_filter = 0 };
     ofdm_rx_t *rx = ofdm_rx_create(&cfg);
     assert(rx != NULL);
 
@@ -971,9 +1003,11 @@ static void test_per_burst_4ant_nonclipping_selection(void)
 
 static void test_tiered_cpu_guard_and_div4_clip(void)
 {
-    FILE *fp = fopen("build/synth_mrc_awgn.iq", "rb");
+    const char *p2 = getenv("OIPC_ONBOARD_SYNTH_MRC");
+    if (!p2) p2 = "build/synth_mrc_awgn.iq";
+    FILE *fp = fopen(p2, "rb");
     if (!fp) {
-        printf("[SKIP] tiered CPU guard & div4 clip test (build/synth_mrc_awgn.iq absent)\n");
+        printf("[SKIP] tiered CPU guard & div4 clip test (%s absent)\n", p2);
         return;
     }
     fiq1_hdr_t hdr;
@@ -986,7 +1020,7 @@ static void test_tiered_cpu_guard_and_div4_clip(void)
     fclose(fp);
 
     /* Tier 1: shed H_dd while keeping coherent MRC active! */
-    ofdm_cfg_t cfg = { .phy_mode = OFDM_PHY_AUTO, .ant_sel = 0, .mac_filter = 1 };
+    ofdm_cfg_t cfg = { .phy_mode = OFDM_PHY_AUTO, .ant_sel = 0, .mac_filter = 0 };
     ofdm_rx_t *rx = ofdm_rx_create(&cfg);
     assert(rx != NULL);
     ofdm_rx_set_ants(rx, 0, 1);
@@ -1046,18 +1080,19 @@ static void test_tiered_cpu_guard_and_div4_clip(void)
 
 int main(void)
 {
+    alarm(600);
     test_fiq1_header();
     test_fft64_q15();
     test_resample_1536_to_1000();
     test_viterbi_r12_r34_and_descramble();
     test_viterbi_r34_matches_r12_long();
-    test_viterbi_r12_ex_early_mac_abort();
+    test_viterbi_r12_ex_no_early_abort();
     test_soft_llr_h2_weighting_gain();
-    test_viterbi_early_mac_abort();
+    test_viterbi_r34_ex_beacon_and_data();
     test_ofdm_low_amplitude_normalization();
     test_deint_208_permutation();
-    test_mac_and_fcs();
-    test_fcs_bad_salvage();
+    test_ieee80211_fcs32();
+    test_fcs_bad_not_delivered();
     test_squelch_dead_air();
     test_squelch_antenna_lock();
     test_squelch_anti_clip_antenna();

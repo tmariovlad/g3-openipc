@@ -6,8 +6,15 @@
  * third_party/wfb-ng/src/wifibroadcast.hpp, rx.hpp and rx.cpp.
  */
 #include "oipc_wire.h"
+#include "oipc_fuzz.h"
 
 #include <string.h>
+
+#ifdef OIPC_FUZZ_COUNTERS
+#define WIRE_HIT(F) (oipc_wire_fuzz_mut()->F++)
+#else
+#define WIRE_HIT(F) ((void)0)
+#endif
 
 enum {
     WRXFWD_WIRE_SIZE = 1u + OIPC_RX_ANT_MAX + OIPC_RX_ANT_MAX + OIPC_RX_ANT_MAX + 2u + 1u + 1u,
@@ -43,28 +50,34 @@ uint32_t oipc_channel_id(uint32_t link_id, uint8_t radio_port)
 oipc_wire_status oipc_ieee80211_read_channel_id(const uint8_t *buf, size_t len, uint32_t *channel_id)
 {
     if (len < OIPC_IEEE80211_CHANNEL_ID_OFF + 4u) {
+        WIRE_HIT(ieee_truncated);
         return OIPC_WIRE_TRUNCATED;
     }
     if (channel_id != NULL) {
         *channel_id = read_be32(buf + OIPC_IEEE80211_CHANNEL_ID_OFF);
     }
+    WIRE_HIT(ieee_read_ch);
     return OIPC_WIRE_OK;
 }
 
 static oipc_wire_status ieee80211_check_layout(const uint8_t *buf, size_t len)
 {
     if (len < OIPC_IEEE80211_HDR_LEN) {
+        WIRE_HIT(ieee_truncated);
         return OIPC_WIRE_TRUNCATED;
     }
     if ((buf[0] != OIPC_IEEE80211_FC0_DATA && buf[0] != OIPC_IEEE80211_FC0_RTS) ||
         buf[1] != OIPC_IEEE80211_FC1_TODS) {
+        WIRE_HIT(ieee_bad_frame);
         return OIPC_WIRE_BAD_FRAME;
     }
     if (memcmp(buf + 4, ieee80211_broadcast, sizeof(ieee80211_broadcast)) != 0) {
+        WIRE_HIT(ieee_bad_frame);
         return OIPC_WIRE_BAD_FRAME;
     }
     if (buf[OIPC_IEEE80211_SRC_MAC_PREFIX_OFF] != OIPC_IEEE80211_MAC_PREFIX_0 ||
         buf[OIPC_IEEE80211_SRC_MAC_PREFIX_OFF + 1u] != OIPC_IEEE80211_MAC_PREFIX_1) {
+        WIRE_HIT(ieee_bad_mac);
         return OIPC_WIRE_BAD_MAC;
     }
     return OIPC_WIRE_OK;
@@ -77,11 +90,14 @@ oipc_wire_status oipc_ieee80211_match(const uint8_t *buf, size_t len, uint32_t c
         return st;
     }
     if (read_be32(buf + OIPC_IEEE80211_CHANNEL_ID_OFF) != channel_id) {
+        WIRE_HIT(ieee_bad_channel);
         return OIPC_WIRE_BAD_CHANNEL;
     }
     if (read_be32(buf + OIPC_IEEE80211_BSSID_CHANNEL_ID_OFF) != channel_id) {
+        WIRE_HIT(ieee_bad_channel);
         return OIPC_WIRE_BAD_CHANNEL;
     }
+    WIRE_HIT(ieee_ok);
     return OIPC_WIRE_OK;
 }
 
@@ -93,6 +109,7 @@ oipc_wire_status oipc_ieee80211_payload(const uint8_t *buf, size_t len, uint32_t
         return st;
     }
     if (len <= OIPC_IEEE80211_HDR_LEN) {
+        WIRE_HIT(ieee_payload_bad);
         return OIPC_WIRE_BAD_FRAME;
     }
     if (payload != NULL) {
@@ -101,6 +118,7 @@ oipc_wire_status oipc_ieee80211_payload(const uint8_t *buf, size_t len, uint32_t
     if (payload_len != NULL) {
         *payload_len = len - OIPC_IEEE80211_HDR_LEN;
     }
+    WIRE_HIT(ieee_payload_ok);
     return OIPC_WIRE_OK;
 }
 
@@ -112,6 +130,7 @@ size_t oipc_wrxfwd_wire_size(void)
 oipc_wire_status oipc_wrxfwd_decode(const uint8_t *buf, size_t len, oipc_wrxfwd *out)
 {
     if (len < WRXFWD_WIRE_SIZE) {
+        WIRE_HIT(wrxfwd_trunc);
         return OIPC_WIRE_TRUNCATED;
     }
     if (out == NULL) {
@@ -124,6 +143,7 @@ oipc_wire_status oipc_wrxfwd_decode(const uint8_t *buf, size_t len, oipc_wrxfwd 
     out->freq_mhz = read_be16(buf + 1u + 3u * OIPC_RX_ANT_MAX);
     out->mcs_index = buf[1u + 3u * OIPC_RX_ANT_MAX + 2u];
     out->bandwidth = buf[1u + 3u * OIPC_RX_ANT_MAX + 3u];
+    WIRE_HIT(wrxfwd_ok);
     return OIPC_WIRE_OK;
 }
 
@@ -140,6 +160,7 @@ oipc_wire_status oipc_fwd_datagram(const uint8_t *buf, size_t len, oipc_wrxfwd *
     if (payload_len != NULL) {
         *payload_len = len - WRXFWD_WIRE_SIZE;
     }
+    WIRE_HIT(fwd_datagram);
     return OIPC_WIRE_OK;
 }
 
@@ -151,6 +172,7 @@ size_t oipc_wsession_hdr_wire_size(void)
 oipc_wire_status oipc_wsession_hdr_decode(const uint8_t *buf, size_t len, oipc_wsession_hdr *out)
 {
     if (len < WSESSION_HDR_WIRE_SIZE) {
+        WIRE_HIT(wsession_hdr_trunc);
         return OIPC_WIRE_TRUNCATED;
     }
     if (out == NULL) {
@@ -158,6 +180,7 @@ oipc_wire_status oipc_wsession_hdr_decode(const uint8_t *buf, size_t len, oipc_w
     }
     out->packet_type = buf[0];
     memcpy(out->session_nonce, buf + 1, OIPC_CRYPTO_BOX_NONCEBYTES);
+    WIRE_HIT(wsession_hdr_ok);
     return OIPC_WIRE_OK;
 }
 
@@ -170,6 +193,7 @@ oipc_wire_status oipc_wsession_data_decode(const uint8_t *buf, size_t len, oipc_
                                            size_t *tags_len)
 {
     if (len < WSESSION_DATA_WIRE_SIZE) {
+        WIRE_HIT(wsession_data_trunc);
         return OIPC_WIRE_TRUNCATED;
     }
     if (out != NULL) {
@@ -183,6 +207,7 @@ oipc_wire_status oipc_wsession_data_decode(const uint8_t *buf, size_t len, oipc_
     if (tags_len != NULL) {
         *tags_len = len - WSESSION_DATA_WIRE_SIZE;
     }
+    WIRE_HIT(wsession_data_ok);
     return OIPC_WIRE_OK;
 }
 
@@ -194,12 +219,14 @@ size_t oipc_wblock_hdr_wire_size(void)
 oipc_wire_status oipc_wblock_hdr_decode(const uint8_t *buf, size_t len, oipc_wblock_hdr *out)
 {
     if (len < WBLOCK_HDR_WIRE_SIZE) {
+        WIRE_HIT(wblock_trunc);
         return OIPC_WIRE_TRUNCATED;
     }
     if (out != NULL) {
         out->packet_type = buf[0];
         out->data_nonce = read_be64(buf + 1);
     }
+    WIRE_HIT(wblock_ok);
     return OIPC_WIRE_OK;
 }
 
@@ -211,11 +238,13 @@ size_t oipc_wpacket_hdr_wire_size(void)
 oipc_wire_status oipc_wpacket_hdr_decode(const uint8_t *buf, size_t len, oipc_wpacket_hdr *out)
 {
     if (len < WPACKET_HDR_WIRE_SIZE) {
+        WIRE_HIT(wpacket_trunc);
         return OIPC_WIRE_TRUNCATED;
     }
     if (out != NULL) {
         out->flags = buf[0];
         out->packet_size = read_be16(buf + 1);
     }
+    WIRE_HIT(wpacket_ok);
     return OIPC_WIRE_OK;
 }
