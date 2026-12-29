@@ -286,6 +286,9 @@ watchdog_start() {
 		if [ -n "$wd_main_start" ] && [ "$wd_now_start" = "$wd_main_start" ]; then
 			wd_still_main=1
 		fi
+		if [ "$wd_still_main" -eq 1 ]; then
+			kill -KILL "$MAIN_PID" 2>/dev/null || true
+		fi
 		if [ -n "$HOLDER_PID_FILE" ] && [ -r "$HOLDER_PID_FILE" ]; then
 			_wd_hp=$(read_sf "$HOLDER_PID_FILE")
 			case "$_wd_hp" in
@@ -305,9 +308,6 @@ watchdog_start() {
 			else
 				log_msg "watchdog: forced restore otg_state peripheral (write 1) failed"
 			fi
-		fi
-		if [ "$wd_still_main" -eq 1 ]; then
-			kill -KILL "$MAIN_PID" 2>/dev/null || true
 		fi
 		exit 0
 	) &

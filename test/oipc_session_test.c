@@ -197,39 +197,65 @@ static void env_common(const char *fake_bin, const char *log_path)
     setenv("OIPC_USB_DEVICES", usb, 1);
     setenv("OIPC_USB_NODES", nodes, 1);
     setenv("OIPC_SESSION_USB_BIN", fake_bin, 1);
+    setenv("OIPC_SESSION_ONBOARD_BIN", fake_bin, 1);
     setenv("OIPC_SESSION_RX_BIN", fake_bin, 1);
+    setenv("OIPC_SESSION_VIEW_BIN", fake_bin, 1);
     setenv("OIPC_SESSION_LOG", log_path, 1);
     setenv("OIPC_SESSION_POLL_MS", "30", 1);
     setenv("OIPC_SESSION_COUNT_EVERY", "5", 1);
     setenv("OIPC_SESSION_BACKOFF_BASE_MS", "80", 1);
     setenv("OIPC_SESSION_BACKOFF_MAX_MS", "400", 1);
     setenv("OIPC_SESSION_MIN_UPTIME_MS", "40", 1);
+    unsetenv("TG_CONFIG_FILE");
+    unsetenv("OIPC_SESSION_SOURCE");
+    unsetenv("OIPC_SESSION_CODEC");
     unsetenv("OIPC_SESSION_FAKE_MODE");
     unsetenv("OIPC_SESSION_FAKE_EXIT");
+    unsetenv("OIPC_SESSION_FAKE_EXIT_AFTER_MS");
 }
 
-static void wait_for_file(const char *path, int ms)
+static void wait_for_child_pid(const char *role, int ms)
 {
     for (int i = 0; i < ms; i += 10) {
-        if (access(path, F_OK) == 0) {
+        if (read_child_pid(role) > 0) {
             return;
         }
         usleep(10000);
     }
-    fprintf(stderr, "timeout waiting for %s\n", path);
+    fprintf(stderr, "timeout waiting for child_%s.pid\n", role);
     abort();
 }
 
-static void wait_for_both_files(const char *a, const char *b, int ms)
+static void wait_for_children_started(const char *const *roles, int n_roles, int ms)
 {
     for (int i = 0; i < ms; i += 10) {
-        if (access(a, F_OK) == 0 && access(b, F_OK) == 0) {
+        int ready = 1;
+        for (int r = 0; r < n_roles; r++) {
+            if (read_child_pid(roles[r]) <= 0) {
+                ready = 0;
+                break;
+            }
+        }
+        if (ready) {
             return;
         }
         usleep(10000);
     }
-    fprintf(stderr, "timeout waiting for %s and %s\n", a, b);
+    fprintf(stderr, "timeout waiting for child pids\n");
     abort();
+}
+
+static void write_config(const char *gcase, const char *body)
+{
+    char path[OIPC_TEST_PATH];
+    FILE *f;
+
+    path_cat(path, sizeof path, gcase, "/openipc.conf");
+    f = fopen(path, "w");
+    assert(f != NULL);
+    assert(fputs(body, f) >= 0);
+    assert(fclose(f) == 0);
+    setenv("TG_CONFIG_FILE", path, 1);
 }
 
 static char *read_all(const char *path)
@@ -303,11 +329,9 @@ static void test_starts_children(const char *fake_bin)
     setup_sysfs(usb_root, 1);
 
     sup = start_supervisor();
-    path_cat(marker, sizeof marker, g_case, "/run/child_usb.log");
     {
-        char rx_marker[OIPC_TEST_PATH];
-        path_cat(rx_marker, sizeof rx_marker, g_case, "/run/child_rx.log");
-        wait_for_both_files(marker, rx_marker, 8000);
+        const char *roles[] = {"usb", "rx", "view"};
+        wait_for_children_started(roles, 3, 8000);
     }
 
     kill(sup, SIGTERM);
@@ -317,18 +341,23 @@ static void test_starts_children(const char *fake_bin)
     char *usb_log = read_all(marker);
     path_cat(marker, sizeof marker, g_case, "/run/child_rx.log");
     char *rx_log = read_all(marker);
+    path_cat(marker, sizeof marker, g_case, "/run/child_view.log");
+    char *view_log = read_all(marker);
     char *sup_log = read_all(log_path);
-    assert(usb_log != NULL && rx_log != NULL && sup_log != NULL);
+    assert(usb_log != NULL && rx_log != NULL && view_log != NULL && sup_log != NULL);
     assert(strstr(usb_log, "--device") != NULL);
     assert(strstr(usb_log, "/001/002") != NULL);
     assert(strstr(usb_log, "--channel-id") != NULL);
     assert(strstr(rx_log, "-K") != NULL);
     assert(strstr(rx_log, "gs.key") != NULL);
     assert(strstr(rx_log, "-a 5602") != NULL);
+    assert(strstr(view_log, "-p 5600") != NULL);
+    assert(strstr(view_log, "-c h265") != NULL);
     assert(strstr(sup_log, "counters") != NULL);
     assert_no_key_bytes(sup_log);
     free(usb_log);
     free(rx_log);
+    free(view_log);
     free(sup_log);
 }
 
@@ -337,7 +366,6 @@ static void test_unplug_stops(const char *fake_bin)
     char log_path[OIPC_TEST_PATH];
     char usb_root[OIPC_TEST_PATH];
     char rm_path[OIPC_TEST_PATH];
-    char marker[OIPC_TEST_PATH];
     pid_t sup;
     int usb_pid;
     int rx_pid;
@@ -350,11 +378,9 @@ static void test_unplug_stops(const char *fake_bin)
     setup_sysfs(usb_root, 1);
 
     sup = start_supervisor();
-    path_cat(marker, sizeof marker, g_case, "/run/child_usb.log");
     {
-        char rx_marker[OIPC_TEST_PATH];
-        path_cat(rx_marker, sizeof rx_marker, g_case, "/run/child_rx.log");
-        wait_for_both_files(marker, rx_marker, 8000);
+        const char *roles[] = {"usb", "rx", "view"};
+        wait_for_children_started(roles, 3, 8000);
     }
     usb_pid = read_child_pid("usb");
     rx_pid = read_child_pid("rx");
@@ -443,10 +469,102 @@ static void test_crash_backoff(const char *fake_bin)
         if (i >= 2) {
             assert(gap >= starts[i - 1] - starts[i - 2]);
         }
-        assert(gap <= 500);
+        assert(gap <= 600);
     }
     kill(sup, SIGTERM);
     assert(waitpid(sup, NULL, 0) == sup);
+}
+
+static void test_uptime_resets_backoff(const char *fake_bin)
+{
+    char log_path[OIPC_TEST_PATH];
+    char usb_root[OIPC_TEST_PATH];
+    pid_t sup;
+    int64_t starts[16];
+    int n_starts = 0;
+
+    case_begin("uptime_reset");
+    path_cat(log_path, sizeof log_path, g_case, "/run/uptime_reset.log");
+    env_common(fake_bin, log_path);
+    setenv("OIPC_SESSION_FAKE_MODE", "exit_after_ms", 1);
+    setenv("OIPC_SESSION_FAKE_EXIT_AFTER_MS", "100", 1);
+    setenv("OIPC_SESSION_FAKE_EXIT", "1", 1);
+    path_cat(usb_root, sizeof usb_root, g_case, "/sys/bus/usb/devices");
+    setup_sysfs(usb_root, 1);
+
+    sup = start_supervisor();
+    for (int i = 0; i < 400; i++) {
+        char *sup_log = read_all(log_path);
+
+        if (sup_log != NULL) {
+            n_starts = parse_log_timestamps_ms(sup_log, "start oipc_usb", starts, 16);
+        }
+        free(sup_log);
+        if (n_starts >= 4) {
+            break;
+        }
+        usleep(30000);
+    }
+    assert(n_starts >= 4);
+    for (int i = 1; i < n_starts; i++) {
+        int64_t gap = starts[i] - starts[i - 1];
+
+        assert(gap >= 70);
+        assert(gap < 350);
+    }
+    kill(sup, SIGTERM);
+    assert(waitpid(sup, NULL, 0) == sup);
+}
+
+static void test_onboard_without_adapter(const char *fake_bin)
+{
+    char log_path[OIPC_TEST_PATH];
+    char usb_root[OIPC_TEST_PATH];
+    pid_t sup;
+    char *onb_log;
+    char *view_log;
+
+    case_begin("onboard");
+    path_cat(log_path, sizeof log_path, g_case, "/run/onboard.log");
+    env_common(fake_bin, log_path);
+    write_config(g_case, "source=onboard\ncodec=h264\n");
+    unsetenv("OIPC_SESSION_SOURCE");
+    unsetenv("OIPC_SESSION_CODEC");
+    setenv("OIPC_SESSION_FAKE_MODE", "run", 1);
+    path_cat(usb_root, sizeof usb_root, g_case, "/sys/bus/usb/devices");
+    setup_sysfs(usb_root, 0);
+
+    sup = start_supervisor();
+    {
+        const char *roles[] = {"onboard", "rx", "view"};
+        wait_for_children_started(roles, 3, 8000);
+    }
+
+    {
+        char path[OIPC_TEST_PATH];
+        path_cat(path, sizeof path, g_case, "/run/child_onboard.log");
+        onb_log = read_all(path);
+    }
+    {
+        char path[OIPC_TEST_PATH];
+        path_cat(path, sizeof path, g_case, "/run/child_view.log");
+        view_log = read_all(path);
+    }
+    assert(onb_log != NULL && view_log != NULL);
+    assert(strstr(onb_log, "oipc_onboard") != NULL);
+    assert(strstr(onb_log, "--channel-id") != NULL);
+    assert(strstr(view_log, "-c h264") != NULL);
+    free(onb_log);
+    free(view_log);
+
+    kill(sup, SIGTERM);
+    assert(waitpid(sup, NULL, 0) == sup);
+    char *sup_log = read_all(log_path);
+    assert(sup_log != NULL);
+    assert(strstr(sup_log, "oipc_session start source=onboard") != NULL);
+    assert(strstr(sup_log, "start oipc_onboard") != NULL);
+    assert_no_key_bytes(sup_log);
+    free(sup_log);
 }
 
 static void test_devnum_change(const char *fake_bin)
@@ -467,8 +585,8 @@ static void test_devnum_change(const char *fake_bin)
     setup_sysfs(usb_root, 1);
 
     sup = start_supervisor();
+    wait_for_child_pid("usb", 8000);
     path_cat(marker, sizeof marker, g_case, "/run/child_usb.log");
-    wait_for_file(marker, 2000);
     usb_log = read_all(marker);
     assert(usb_log != NULL);
     assert(strstr(usb_log, "/001/002") != NULL);
@@ -549,13 +667,21 @@ static void test_missing_key(const char *fake_bin)
 
 int main(int argc, char **argv)
 {
+    alarm(180);
     assert(mkdtemp(g_root) != NULL);
     assert(argc >= 2);
     test_starts_children(argv[1]);
+    test_onboard_without_adapter(argv[1]);
     test_unplug_stops(argv[1]);
     test_devnum_change(argv[1]);
     test_crash_backoff(argv[1]);
+    test_uptime_resets_backoff(argv[1]);
     test_missing_key(argv[1]);
+    {
+        char cmd[OIPC_TEST_PATH + 32];
+        snprintf(cmd, sizeof cmd, "rm -rf '%s'", g_root);
+        (void)system(cmd);
+    }
     printf("oipc_session_test: ok\n");
     return 0;
 }

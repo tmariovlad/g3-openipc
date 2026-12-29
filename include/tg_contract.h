@@ -9,6 +9,7 @@
 
 #define TG_PATH_RUN "/data/tinkerglass/run"
 #define TG_PATH_DATA "/data/tinkerglass/data"
+#define TG_PATH_CONFIG "/data/tinkerglass/config"
 #define TG_PATH_USB_SYSFS "/sys/bus/usb/devices"
 #define TG_PATH_USB_NODES "/dev/bus/usb"
 #define TG_FILE_GUI_HIDE "display/gui_hide"

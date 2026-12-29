@@ -52,13 +52,18 @@ int main(int argc, char **argv)
     const char *mode;
     const char *role;
 
+    alarm(180);
     if (argc < 1 || argv[0] == NULL) {
         return 2;
     }
     role = getenv("OIPC_SESSION_FAKE_ROLE");
     if (role == NULL || *role == '\0') {
-        if (strstr(argv[0], "usb") != NULL) {
+        if (strstr(argv[0], "oipc_usb") != NULL) {
             role = "usb";
+        } else if (strstr(argv[0], "oipc_onboard") != NULL) {
+            role = "onboard";
+        } else if (strstr(argv[0], "oipc_view") != NULL) {
+            role = "view";
         } else {
             role = "rx";
         }
@@ -71,6 +76,15 @@ int main(int argc, char **argv)
     (void)log_argv(role, argv);
 
     if (strcmp(mode, "exit") == 0) {
+        return atoi(getenv("OIPC_SESSION_FAKE_EXIT") ? getenv("OIPC_SESSION_FAKE_EXIT") : "1");
+    }
+    if (strcmp(mode, "exit_after_ms") == 0) {
+        const char *ms_env = getenv("OIPC_SESSION_FAKE_EXIT_AFTER_MS");
+        int ms = ms_env != NULL ? atoi(ms_env) : 100;
+
+        if (ms > 0) {
+            usleep((useconds_t)ms * 1000u);
+        }
         return atoi(getenv("OIPC_SESSION_FAKE_EXIT") ? getenv("OIPC_SESSION_FAKE_EXIT") : "1");
     }
     if (strcmp(mode, "exit_once") == 0) {

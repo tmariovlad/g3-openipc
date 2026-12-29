@@ -39,6 +39,12 @@
 
 #define OIPC_VID_DEFAULT 0x0bdau
 #define OIPC_PID_DEFAULT 0xa81au
+#define OIPC_SESSION_CONFIG_MAX 4096
+
+typedef enum {
+    OIPC_SESSION_SRC_USB = 0,
+    OIPC_SESSION_SRC_ONBOARD = 1
+} oipc_session_source;
 
 typedef struct {
     uint64_t poll_loops;
@@ -46,24 +52,41 @@ typedef struct {
     uint64_t adapter_gone;
     uint64_t usb_starts;
     uint64_t usb_exits;
+    uint64_t onboard_starts;
+    uint64_t onboard_exits;
     uint64_t rx_starts;
     uint64_t rx_exits;
+    uint64_t view_starts;
+    uint64_t view_exits;
     uint64_t key_missing;
     uint64_t restarts_after_backoff;
 } oipc_session_counters;
 
+typedef enum {
+    OIPC_CHILD_RADIO = 0,
+    OIPC_CHILD_RX = 1,
+    OIPC_CHILD_VIEW = 2
+} oipc_session_child_kind;
+
 typedef struct {
-    pid_t usb_pid;
+    pid_t radio_pid;
     pid_t rx_pid;
-    int usb_failures;
+    pid_t view_pid;
+    int radio_failures;
     int rx_failures;
-    int64_t usb_backoff_until_ms;
+    int view_failures;
+    int64_t radio_backoff_until_ms;
     int64_t rx_backoff_until_ms;
-    int64_t usb_spawn_ms;
+    int64_t view_backoff_until_ms;
+    int64_t radio_spawn_ms;
     int64_t rx_spawn_ms;
+    int64_t view_spawn_ms;
     char adapter_id[64];
     char device_path[128];
     char key_path[PATH_MAX];
+    char codec[8];
+    oipc_session_source source;
+    oipc_session_source radio_source;
     int have_key;
 } oipc_session_children;
 
@@ -134,6 +157,126 @@ static int mod_data_path(char *out, size_t cap, const char *leaf)
         return snprintf(out, cap, "%s/%s/%s", TG_PATH_DATA, id, leaf) > 0 ? 0 : -1;
     }
     return snprintf(out, cap, "%s/%s", dir, leaf) > 0 ? 0 : -1;
+}
+
+static int mod_config_path(char *out, size_t cap)
+{
+    const char *env = getenv("TG_CONFIG_FILE");
+    const char *id;
+
+    if (env != NULL && *env != '\0') {
+        return snprintf(out, cap, "%s", env) > 0 ? 0 : -1;
+    }
+    id = getenv("TG_MOD_ID");
+    if (id == NULL || *id == '\0') {
+        id = "openipc";
+    }
+    return snprintf(out, cap, "%s/%s.conf", TG_PATH_CONFIG, id) > 0 ? 0 : -1;
+}
+
+static int cfg_value(const char *text, const char *key, char *out, size_t cap)
+{
+    size_t kl;
+
+    if (text == NULL || key == NULL || out == NULL || cap == 0) {
+        return 0;
+    }
+    kl = strlen(key);
+    for (const char *line = text; *line != '\0';) {
+        if (strncmp(line, key, kl) == 0 && line[kl] == '=') {
+            size_t len = strcspn(line + kl + 1, "\r\n");
+            if (len >= cap) {
+                len = cap - 1;
+            }
+            memcpy(out, line + kl + 1, len);
+            out[len] = '\0';
+            return 1;
+        }
+        const char *nl = strchr(line, '\n');
+        if (nl == NULL) {
+            break;
+        }
+        line = nl + 1;
+    }
+    return 0;
+}
+
+static int load_config_text(char *text, size_t cap)
+{
+    char path[PATH_MAX];
+    ssize_t n;
+    int fd;
+
+    if (text == NULL || cap == 0) {
+        return -1;
+    }
+    text[0] = '\0';
+    if (mod_config_path(path, sizeof path) != 0) {
+        return -1;
+    }
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return errno == ENOENT ? 0 : -1;
+    }
+    n = read(fd, text, cap - 1u);
+    close(fd);
+    if (n < 0) {
+        return -1;
+    }
+    text[n] = '\0';
+    return 0;
+}
+
+static oipc_session_source parse_source_name(const char *s)
+{
+    if (s != NULL && strcmp(s, "onboard") == 0) {
+        return OIPC_SESSION_SRC_ONBOARD;
+    }
+    return OIPC_SESSION_SRC_USB;
+}
+
+static void parse_codec_name(const char *s, char *out, size_t cap)
+{
+    if (cap == 0) {
+        return;
+    }
+    if (s != NULL && strcmp(s, "h264") == 0) {
+        (void)snprintf(out, cap, "h264");
+        return;
+    }
+    (void)snprintf(out, cap, "h265");
+}
+
+static void read_session_settings(oipc_session_children *ch)
+{
+    char text[OIPC_SESSION_CONFIG_MAX];
+    char v[64];
+    const char *env_src;
+    const char *env_codec;
+
+    ch->source = OIPC_SESSION_SRC_USB;
+    (void)snprintf(ch->codec, sizeof ch->codec, "h265");
+    env_src = getenv("OIPC_SESSION_SOURCE");
+    if (env_src != NULL && *env_src != '\0') {
+        ch->source = parse_source_name(env_src);
+    }
+    env_codec = getenv("OIPC_SESSION_CODEC");
+    if (env_codec != NULL && *env_codec != '\0') {
+        parse_codec_name(env_codec, ch->codec, sizeof ch->codec);
+    }
+    if (load_config_text(text, sizeof text) != 0) {
+        return;
+    }
+    if (env_src == NULL || *env_src == '\0') {
+        if (cfg_value(text, "source", v, sizeof v)) {
+            ch->source = parse_source_name(v);
+        }
+    }
+    if (env_codec == NULL || *env_codec == '\0') {
+        if (cfg_value(text, "codec", v, sizeof v)) {
+            parse_codec_name(v, ch->codec, sizeof ch->codec);
+        }
+    }
 }
 
 static int read_sysfs_token(const char *path, char *out, size_t cap)
@@ -326,11 +469,14 @@ static void log_msg(const char *fmt, ...)
 static void log_counters(const oipc_session_counters *c)
 {
     log_msg("counters poll=%llu adapter=%llu gone=%llu usb_start=%llu usb_exit=%llu "
-            "rx_start=%llu rx_exit=%llu key_missing=%llu backoff_restart=%llu",
+            "onb_start=%llu onb_exit=%llu rx_start=%llu rx_exit=%llu view_start=%llu view_exit=%llu "
+            "key_missing=%llu backoff_restart=%llu",
             (unsigned long long)c->poll_loops, (unsigned long long)c->adapter_present,
             (unsigned long long)c->adapter_gone, (unsigned long long)c->usb_starts,
-            (unsigned long long)c->usb_exits, (unsigned long long)c->rx_starts,
-            (unsigned long long)c->rx_exits, (unsigned long long)c->key_missing,
+            (unsigned long long)c->usb_exits, (unsigned long long)c->onboard_starts,
+            (unsigned long long)c->onboard_exits, (unsigned long long)c->rx_starts,
+            (unsigned long long)c->rx_exits, (unsigned long long)c->view_starts,
+            (unsigned long long)c->view_exits, (unsigned long long)c->key_missing,
             (unsigned long long)c->restarts_after_backoff);
 }
 
@@ -371,22 +517,33 @@ static int reap_child(pid_t *pid, uint64_t *exit_counter, int *wait_st)
     return 1;
 }
 
+static uint64_t *radio_exit_counter(oipc_session_counters *ctr, oipc_session_source src)
+{
+    return src == OIPC_SESSION_SRC_ONBOARD ? &ctr->onboard_exits : &ctr->usb_exits;
+}
+
 static void stop_children(oipc_session_children *ch, oipc_session_counters *ctr)
 {
-    kill_child(&ch->usb_pid, SIGTERM);
+    uint64_t *radio_exits = radio_exit_counter(ctr, ch->radio_source);
+
+    kill_child(&ch->radio_pid, SIGTERM);
     kill_child(&ch->rx_pid, SIGTERM);
+    kill_child(&ch->view_pid, SIGTERM);
     for (int i = 0; i < 50; i++) {
-        reap_child(&ch->usb_pid, &ctr->usb_exits, NULL);
+        reap_child(&ch->radio_pid, radio_exits, NULL);
         reap_child(&ch->rx_pid, &ctr->rx_exits, NULL);
-        if (ch->usb_pid <= 0 && ch->rx_pid <= 0) {
+        reap_child(&ch->view_pid, &ctr->view_exits, NULL);
+        if (ch->radio_pid <= 0 && ch->rx_pid <= 0 && ch->view_pid <= 0) {
             return;
         }
         usleep(10000);
     }
-    kill_child(&ch->usb_pid, SIGKILL);
+    kill_child(&ch->radio_pid, SIGKILL);
     kill_child(&ch->rx_pid, SIGKILL);
-    reap_child(&ch->usb_pid, &ctr->usb_exits, NULL);
+    kill_child(&ch->view_pid, SIGKILL);
+    reap_child(&ch->radio_pid, radio_exits, NULL);
     reap_child(&ch->rx_pid, &ctr->rx_exits, NULL);
+    reap_child(&ch->view_pid, &ctr->view_exits, NULL);
 }
 
 static int spawn_usb(const oipc_session_children *ch, uint32_t channel_id, int wifi_channel, int width_mhz,
@@ -415,6 +572,65 @@ static int spawn_usb(const oipc_session_children *ch, uint32_t channel_id, int w
                         (char *)"--wifi-channel", wifi, (char *)"--width", width, (char *)"--udp-port", port, NULL};
 
         (void)snprintf(device, sizeof device, "%s", ch->device_path);
+#ifdef __linux__
+        (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+#endif
+        execvp(bin, argv);
+        _exit(127);
+    }
+    return (int)pid;
+}
+
+static int spawn_onboard(uint32_t channel_id, int wifi_channel, int width_mhz, int agg_port)
+{
+    const char *bin = env_str("OIPC_SESSION_ONBOARD_BIN", "oipc_onboard");
+    char ch_hex[16];
+    char wifi[8];
+    char width[8];
+    char port[8];
+    pid_t pid;
+
+    (void)snprintf(ch_hex, sizeof ch_hex, "%08x", channel_id);
+    (void)snprintf(wifi, sizeof wifi, "%d", wifi_channel);
+    (void)snprintf(width, sizeof width, "%d", width_mhz);
+    (void)snprintf(port, sizeof port, "%d", agg_port);
+
+    log_msg("start oipc_onboard channel_id=%s", ch_hex);
+    pid = fork();
+    if (pid < 0) {
+        return -1;
+    }
+    if (pid == 0) {
+        char *argv[] = {(char *)"oipc_onboard", (char *)"--channel-id", ch_hex, (char *)"--wifi-channel", wifi,
+                        (char *)"--width", width, (char *)"--udp-port", port, NULL};
+
+#ifdef __linux__
+        (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+#endif
+        execvp(bin, argv);
+        _exit(127);
+    }
+    return (int)pid;
+}
+
+static int spawn_view(int client_port, const char *codec)
+{
+    const char *bin = env_str("OIPC_SESSION_VIEW_BIN", "oipc_view");
+    char port[8];
+    pid_t pid;
+
+    (void)snprintf(port, sizeof port, "%d", client_port);
+
+    log_msg("start oipc_view port=%s codec=%s", port, codec);
+    pid = fork();
+    if (pid < 0) {
+        return -1;
+    }
+    if (pid == 0) {
+        char codec_buf[16];
+        char *argv[] = {(char *)"oipc_view", (char *)"-p", port, (char *)"-c", codec_buf, NULL};
+
+        (void)snprintf(codec_buf, sizeof codec_buf, "%s", codec);
 #ifdef __linux__
         (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
 #endif
@@ -484,11 +700,11 @@ static void apply_backoff(int64_t *until_ms, int64_t now, int base_ms, int max_m
     }
 }
 
-static void note_child_exit(oipc_session_children *ch, int64_t now, int min_uptime_ms, int is_usb, int wait_st)
+static void note_child_exit(oipc_session_children *ch, int64_t now, int min_uptime_ms, oipc_session_child_kind kind,
+                            int wait_st)
 {
     int64_t up;
     int *failures;
-    int64_t *backoff_until;
     int crashed = 0;
 
     if (WIFSIGNALED(wait_st)) {
@@ -497,22 +713,22 @@ static void note_child_exit(oipc_session_children *ch, int64_t now, int min_upti
         crashed = 1;
     }
 
-    if (is_usb) {
-        up = ch->usb_spawn_ms > 0 ? now - ch->usb_spawn_ms : 0;
-        ch->usb_spawn_ms = 0;
-        failures = &ch->usb_failures;
-        backoff_until = &ch->usb_backoff_until_ms;
-    } else {
+    if (kind == OIPC_CHILD_RADIO) {
+        up = ch->radio_spawn_ms > 0 ? now - ch->radio_spawn_ms : 0;
+        ch->radio_spawn_ms = 0;
+        failures = &ch->radio_failures;
+    } else if (kind == OIPC_CHILD_RX) {
         up = ch->rx_spawn_ms > 0 ? now - ch->rx_spawn_ms : 0;
         ch->rx_spawn_ms = 0;
         failures = &ch->rx_failures;
-        backoff_until = &ch->rx_backoff_until_ms;
+    } else {
+        up = ch->view_spawn_ms > 0 ? now - ch->view_spawn_ms : 0;
+        ch->view_spawn_ms = 0;
+        failures = &ch->view_failures;
     }
 
-    if (!crashed && up >= min_uptime_ms) {
+    if (up >= min_uptime_ms) {
         *failures = 0;
-        *backoff_until = 0;
-        return;
     }
     if (crashed || up < min_uptime_ms) {
         (*failures)++;
@@ -538,8 +754,9 @@ static int session_loop(void)
     oipc_session_children ch = {0};
     char adapter_path[PATH_MAX];
     int adapter_attached = 0;
+    oipc_session_source last_source = OIPC_SESSION_SRC_USB;
 
-    if (width_mhz != 20 && width_mhz != 40) {
+    if (width_mhz != 10 && width_mhz != 20 && width_mhz != 40) {
         width_mhz = OIPC_SESSION_WIDTH_DEFAULT;
     }
 
@@ -551,88 +768,119 @@ static int session_loop(void)
         return 1;
     }
     ch.have_key = key_usable(ch.key_path);
+    read_session_settings(&ch);
+    last_source = ch.source;
 
-    log_msg("oipc_session start key_present=%d", ch.have_key);
+    log_msg("oipc_session start source=%s codec=%s key_present=%d",
+            ch.source == OIPC_SESSION_SRC_ONBOARD ? "onboard" : "usb", ch.codec, ch.have_key);
     log_counters(&ctr);
 
     while (!g_stop) {
         int64_t now = mono_ms();
         char dev[128];
         char id[64];
-        int present;
-
+        int present = 0;
+        int session_ready;
         ctr.poll_loops++;
+        read_session_settings(&ch);
+        if (ch.source != last_source) {
+            log_msg("source changed to %s", ch.source == OIPC_SESSION_SRC_ONBOARD ? "onboard" : "usb");
+            stop_children(&ch, &ctr);
+            ch.radio_failures = 0;
+            ch.rx_failures = 0;
+            ch.view_failures = 0;
+            ch.radio_backoff_until_ms = 0;
+            ch.rx_backoff_until_ms = 0;
+            ch.view_backoff_until_ms = 0;
+            ch.radio_spawn_ms = 0;
+            ch.rx_spawn_ms = 0;
+            ch.view_spawn_ms = 0;
+            adapter_attached = 0;
+            ch.adapter_id[0] = '\0';
+            ch.device_path[0] = '\0';
+            last_source = ch.source;
+        }
+
         {
             int wait_st = 0;
 
-            if (reap_child(&ch.usb_pid, &ctr.usb_exits, &wait_st)) {
-                note_child_exit(&ch, now, min_uptime_ms, 1, wait_st);
-                apply_backoff(&ch.usb_backoff_until_ms, now, backoff_base, backoff_max, ch.usb_failures);
+            if (reap_child(&ch.radio_pid, radio_exit_counter(&ctr, ch.radio_source), &wait_st)) {
+                note_child_exit(&ch, now, min_uptime_ms, OIPC_CHILD_RADIO, wait_st);
+                apply_backoff(&ch.radio_backoff_until_ms, now, backoff_base, backoff_max, ch.radio_failures);
             }
         }
         {
             int wait_st = 0;
 
             if (reap_child(&ch.rx_pid, &ctr.rx_exits, &wait_st)) {
-                note_child_exit(&ch, now, min_uptime_ms, 0, wait_st);
+                note_child_exit(&ch, now, min_uptime_ms, OIPC_CHILD_RX, wait_st);
                 apply_backoff(&ch.rx_backoff_until_ms, now, backoff_base, backoff_max, ch.rx_failures);
             }
         }
+        {
+            int wait_st = 0;
 
-        present = find_adapter(dev, sizeof dev, id, sizeof id) == 0;
-        if (present) {
-            (void)snprintf(adapter_path, sizeof adapter_path, "%s/%s", env_str("OIPC_USB_DEVICES", TG_PATH_USB_SYSFS),
-                           id);
+            if (reap_child(&ch.view_pid, &ctr.view_exits, &wait_st)) {
+                note_child_exit(&ch, now, min_uptime_ms, OIPC_CHILD_VIEW, wait_st);
+                apply_backoff(&ch.view_backoff_until_ms, now, backoff_base, backoff_max, ch.view_failures);
+            }
         }
 
-        if (!present && adapter_attached) {
-            ctr.adapter_gone++;
-            log_msg("adapter unplugged id=%s", ch.adapter_id);
-            stop_children(&ch, &ctr);
-            ch.usb_failures = 0;
-            ch.rx_failures = 0;
-            ch.usb_backoff_until_ms = 0;
-            ch.rx_backoff_until_ms = 0;
-            ch.usb_spawn_ms = 0;
-            ch.rx_spawn_ms = 0;
-            adapter_attached = 0;
-            ch.adapter_id[0] = '\0';
-            ch.device_path[0] = '\0';
-            log_counters(&ctr);
-        }
+        if (ch.source == OIPC_SESSION_SRC_USB) {
+            present = find_adapter(dev, sizeof dev, id, sizeof id) == 0;
+            if (present) {
+                (void)snprintf(adapter_path, sizeof adapter_path, "%s/%s",
+                               env_str("OIPC_USB_DEVICES", TG_PATH_USB_SYSFS), id);
+            }
 
-        if (present && !adapter_attached) {
-            ctr.adapter_present++;
-            adapter_attached = 1;
-            (void)snprintf(ch.adapter_id, sizeof ch.adapter_id, "%s", id);
-            (void)snprintf(ch.device_path, sizeof ch.device_path, "%s", dev);
-            ch.usb_backoff_until_ms = 0;
-            ch.rx_backoff_until_ms = 0;
-            log_msg("adapter present id=%s device=%s", ch.adapter_id, ch.device_path);
-        }
-
-        if (present && adapter_attached &&
-            (strcmp(id, ch.adapter_id) != 0 || strcmp(dev, ch.device_path) != 0)) {
-            log_msg("adapter re-enumerated id=%s->%s device=%s->%s", ch.adapter_id, id, ch.device_path, dev);
-            stop_children(&ch, &ctr);
-            ch.usb_failures = 0;
-            ch.rx_failures = 0;
-            ch.usb_backoff_until_ms = 0;
-            ch.rx_backoff_until_ms = 0;
-            ch.usb_spawn_ms = 0;
-            ch.rx_spawn_ms = 0;
-            (void)snprintf(ch.adapter_id, sizeof ch.adapter_id, "%s", id);
-            (void)snprintf(ch.device_path, sizeof ch.device_path, "%s", dev);
-            (void)snprintf(adapter_path, sizeof adapter_path, "%s/%s", env_str("OIPC_USB_DEVICES", TG_PATH_USB_SYSFS),
-                           id);
-        }
-
-        if (!present || !adapter_attached) {
-            if (ctr.poll_loops % (unsigned long long)counter_every == 0) {
+            if (!present && adapter_attached) {
+                ctr.adapter_gone++;
+                log_msg("adapter unplugged id=%s", ch.adapter_id);
+                stop_children(&ch, &ctr);
+                ch.radio_failures = 0;
+                ch.rx_failures = 0;
+                ch.view_failures = 0;
+                ch.radio_backoff_until_ms = 0;
+                ch.rx_backoff_until_ms = 0;
+                ch.view_backoff_until_ms = 0;
+                ch.radio_spawn_ms = 0;
+                ch.rx_spawn_ms = 0;
+                ch.view_spawn_ms = 0;
+                adapter_attached = 0;
+                ch.adapter_id[0] = '\0';
+                ch.device_path[0] = '\0';
                 log_counters(&ctr);
             }
-            usleep((useconds_t)poll_ms * 1000u);
-            continue;
+
+            if (present && !adapter_attached) {
+                ctr.adapter_present++;
+                adapter_attached = 1;
+                (void)snprintf(ch.adapter_id, sizeof ch.adapter_id, "%s", id);
+                (void)snprintf(ch.device_path, sizeof ch.device_path, "%s", dev);
+                ch.radio_backoff_until_ms = 0;
+                ch.rx_backoff_until_ms = 0;
+                ch.view_backoff_until_ms = 0;
+                log_msg("adapter present id=%s device=%s", ch.adapter_id, ch.device_path);
+            }
+
+            if (present && adapter_attached &&
+                (strcmp(id, ch.adapter_id) != 0 || strcmp(dev, ch.device_path) != 0)) {
+                log_msg("adapter re-enumerated id=%s->%s device=%s->%s", ch.adapter_id, id, ch.device_path, dev);
+                stop_children(&ch, &ctr);
+                ch.radio_failures = 0;
+                ch.rx_failures = 0;
+                ch.view_failures = 0;
+                ch.radio_backoff_until_ms = 0;
+                ch.rx_backoff_until_ms = 0;
+                ch.view_backoff_until_ms = 0;
+                ch.radio_spawn_ms = 0;
+                ch.rx_spawn_ms = 0;
+                ch.view_spawn_ms = 0;
+                (void)snprintf(ch.adapter_id, sizeof ch.adapter_id, "%s", id);
+                (void)snprintf(ch.device_path, sizeof ch.device_path, "%s", dev);
+                (void)snprintf(adapter_path, sizeof adapter_path, "%s/%s",
+                               env_str("OIPC_USB_DEVICES", TG_PATH_USB_SYSFS), id);
+            }
         }
 
         if (!key_usable(ch.key_path)) {
@@ -652,26 +900,43 @@ static int session_loop(void)
         }
         ch.have_key = 1;
 
-        if (access(adapter_path, F_OK) != 0) {
-            /* raced unplug */
+        session_ready = 1;
+        if (ch.source == OIPC_SESSION_SRC_USB) {
+            session_ready = present && adapter_attached && access(adapter_path, F_OK) == 0;
+        }
+
+        if (!session_ready) {
+            if (ctr.poll_loops % (unsigned long long)counter_every == 0) {
+                log_counters(&ctr);
+            }
             usleep((useconds_t)poll_ms * 1000u);
             continue;
         }
 
         now = mono_ms();
-        if (ch.usb_pid <= 0 && now >= ch.usb_backoff_until_ms) {
-            int pid = spawn_usb(&ch, channel_id, wifi_channel, width_mhz, agg_port);
+        if (ch.radio_pid <= 0 && now >= ch.radio_backoff_until_ms) {
+            int pid;
 
+            if (ch.source == OIPC_SESSION_SRC_USB) {
+                pid = spawn_usb(&ch, channel_id, wifi_channel, width_mhz, agg_port);
+            } else {
+                pid = spawn_onboard(channel_id, wifi_channel, width_mhz, agg_port);
+            }
             if (pid > 0) {
-                ctr.usb_starts++;
-                if (ch.usb_failures > 0) {
+                if (ch.source == OIPC_SESSION_SRC_USB) {
+                    ctr.usb_starts++;
+                } else {
+                    ctr.onboard_starts++;
+                }
+                if (ch.radio_failures > 0) {
                     ctr.restarts_after_backoff++;
                 }
-                ch.usb_pid = pid;
-                ch.usb_spawn_ms = now;
+                ch.radio_pid = pid;
+                ch.radio_spawn_ms = now;
+                ch.radio_source = ch.source;
             } else {
-                ch.usb_failures++;
-                apply_backoff(&ch.usb_backoff_until_ms, now, backoff_base, backoff_max, ch.usb_failures);
+                ch.radio_failures++;
+                apply_backoff(&ch.radio_backoff_until_ms, now, backoff_base, backoff_max, ch.radio_failures);
             }
         }
 
@@ -688,6 +953,22 @@ static int session_loop(void)
             } else {
                 ch.rx_failures++;
                 apply_backoff(&ch.rx_backoff_until_ms, now, backoff_base, backoff_max, ch.rx_failures);
+            }
+        }
+
+        if (ch.view_pid <= 0 && now >= ch.view_backoff_until_ms) {
+            int pid = spawn_view(client_port, ch.codec);
+
+            if (pid > 0) {
+                ctr.view_starts++;
+                if (ch.view_failures > 0) {
+                    ctr.restarts_after_backoff++;
+                }
+                ch.view_pid = pid;
+                ch.view_spawn_ms = now;
+            } else {
+                ch.view_failures++;
+                apply_backoff(&ch.view_backoff_until_ms, now, backoff_base, backoff_max, ch.view_failures);
             }
         }
 
