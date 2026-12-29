@@ -1,0 +1,124 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/*
+ * WFB-NG on-wire layouts and bounds-checked parsers for the OpenIPC receiver.
+ * Derived from third_party/wfb-ng/src/wifibroadcast.hpp and rx.cpp (GPL-3.0).
+ */
+#ifndef OIPC_WIRE_H
+#define OIPC_WIRE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Sizes matching libsodium names used by wfb-ng (wire-only; no libsodium link required). */
+#define OIPC_CRYPTO_BOX_NONCEBYTES 24u
+#define OIPC_CRYPTO_AEAD_CHACHA20POLY1305_KEYBYTES 32u
+#define OIPC_CRYPTO_AEAD_CHACHA20POLY1305_ABYTES 16u
+
+#define OIPC_WIFI_MTU 4045u
+#define OIPC_RX_ANT_MAX 4u
+
+#define OIPC_WFB_PACKET_DATA 0x1u
+#define OIPC_WFB_PACKET_SESSION 0x2u
+#define OIPC_WFB_PACKET_DEDUP_STATS 0x3u
+
+#define OIPC_WFB_FEC_VDM_RS 0x1u
+#define OIPC_WFB_PACKET_FEC_ONLY 0x1u
+
+#define OIPC_IEEE80211_HDR_LEN 24u
+#define OIPC_IEEE80211_MAC_PREFIX_0 0x57u
+#define OIPC_IEEE80211_MAC_PREFIX_1 0x42u
+#define OIPC_IEEE80211_FC0_DATA 0x08u
+#define OIPC_IEEE80211_FC1_TODS 0x01u
+
+#define OIPC_IEEE80211_SRC_MAC_PREFIX_OFF 10u
+#define OIPC_IEEE80211_CHANNEL_ID_OFF 12u
+#define OIPC_IEEE80211_BSSID_CHANNEL_ID_OFF 18u
+
+#define OIPC_BLOCK_IDX_MASK ((UINT64_C(1) << 56) - UINT64_C(1))
+
+typedef enum {
+    OIPC_WIRE_OK = 0,
+    OIPC_WIRE_TRUNCATED,
+    OIPC_WIRE_BAD_FRAME,
+    OIPC_WIRE_BAD_MAC,
+    OIPC_WIRE_BAD_CHANNEL,
+    OIPC_WIRE_BAD_TYPE,
+} oipc_wire_status;
+
+typedef struct {
+    uint8_t wlan_idx;
+    uint8_t antenna[OIPC_RX_ANT_MAX];
+    int8_t rssi[OIPC_RX_ANT_MAX];
+    int8_t noise[OIPC_RX_ANT_MAX];
+    uint16_t freq_mhz;
+    uint8_t mcs_index;
+    uint8_t bandwidth;
+} oipc_wrxfwd;
+
+typedef struct {
+    uint8_t packet_type;
+    uint8_t session_nonce[OIPC_CRYPTO_BOX_NONCEBYTES];
+} oipc_wsession_hdr;
+
+typedef struct {
+    uint64_t epoch;
+    uint32_t channel_id;
+    uint8_t fec_type;
+    uint8_t fec_k;
+    uint8_t fec_n;
+    uint8_t session_key[OIPC_CRYPTO_AEAD_CHACHA20POLY1305_KEYBYTES];
+} oipc_wsession_data;
+
+typedef struct {
+    uint8_t packet_type;
+    uint64_t data_nonce;
+} oipc_wblock_hdr;
+
+typedef struct {
+    uint8_t flags;
+    uint16_t packet_size;
+} oipc_wpacket_hdr;
+
+typedef struct {
+    uint8_t pkt_hash[8];
+    oipc_wrxfwd rx_info;
+} oipc_wrxfwd_dedup;
+
+uint32_t oipc_channel_id(uint16_t link_id, uint8_t radio_port);
+
+oipc_wire_status oipc_ieee80211_match(const uint8_t *buf, size_t len, uint32_t channel_id);
+
+oipc_wire_status oipc_ieee80211_payload(const uint8_t *buf, size_t len, uint32_t channel_id,
+                                        const uint8_t **payload, size_t *payload_len);
+
+uint32_t oipc_ieee80211_read_channel_id(const uint8_t *ieee_hdr);
+
+oipc_wire_status oipc_wrxfwd_decode(const uint8_t *buf, size_t len, oipc_wrxfwd *out);
+
+oipc_wire_status oipc_fwd_datagram(const uint8_t *buf, size_t len, oipc_wrxfwd *fwd,
+                                     const uint8_t **payload, size_t *payload_len);
+
+oipc_wire_status oipc_wsession_hdr_decode(const uint8_t *buf, size_t len, oipc_wsession_hdr *out);
+
+oipc_wire_status oipc_wsession_data_decode(const uint8_t *buf, size_t len, oipc_wsession_data *out,
+                                           size_t *tags_len);
+
+oipc_wire_status oipc_wblock_hdr_decode(const uint8_t *buf, size_t len, oipc_wblock_hdr *out);
+
+oipc_wire_status oipc_wpacket_hdr_decode(const uint8_t *buf, size_t len, oipc_wpacket_hdr *out);
+
+size_t oipc_wrxfwd_wire_size(void);
+size_t oipc_wsession_hdr_wire_size(void);
+size_t oipc_wsession_data_wire_size(void);
+size_t oipc_wblock_hdr_wire_size(void);
+size_t oipc_wpacket_hdr_wire_size(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* OIPC_WIRE_H */
