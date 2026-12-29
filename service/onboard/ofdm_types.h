@@ -29,8 +29,8 @@ extern "C" {
 #define OFDM_ANT_BEST           (-1)   /* highest-AC-energy antenna, locked per burst */
 #define OFDM_ANT_AUTO           (-2)   /* lock-scored top-2 pair, retry-only coherent 2-ant MRC */
 
-#define OFDM_MAX_BURST_RAW      26624u  /* ~1.73 ms @ 15.36 MS/s (> 1500 B HT/11a frame) */
-#define OFDM_MAX_BURST_10M      18000u  /* ~1.80 ms @ 10.00 MS/s */
+#define OFDM_MAX_BURST_RAW      32768u  /* 2.13 ms @ 15.36 MS/s: a 1500-byte HT frame at MCS 1 needs 1.93 ms and the noise before and after it */
+#define OFDM_MAX_BURST_10M      21504u  /* 2.15 ms @ 10.00 MS/s */
 #define OFDM_PREROLL_RAW        160u    /* ~10.4 us pre-trigger margin */
 #define OFDM_MAX_PSDU_BYTES     2048u
 #define OFDM_MAX_CODED_BITS     34000u

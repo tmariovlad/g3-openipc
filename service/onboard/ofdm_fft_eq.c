@@ -640,7 +640,8 @@ static inline void ltf_dot64(const int16_t *ar, const int16_t *ai,
 }
 
 /* Joint normalized L-LTF1 + L-LTF2 matched-filter search over [lo, hi).
- * Uses O(1) prefix energy sum + step-2 coarse squared metric + exact fine window (+/-3). */
+ * Uses O(1) prefix energy sum + squared metric at every sample + exact fine window (+/-3).
+ * The peak is one sample wide (52 of 64 carriers): with a step of 2 a peak that falls between two tries is missed and the frame is lost. */
 static int find_ltf12_norm(const int16_t *re, const int16_t *im, size_t n,
                            size_t lo, size_t hi,
                            const int16_t *ltf_re, const int16_t *ltf_im,
@@ -652,7 +653,7 @@ static int find_ltf12_norm(const int16_t *re, const int16_t *im, size_t n,
 
     float best_sq = 0.0f;
     size_t coarse_pos = lo;
-    for (size_t pos = lo; pos < hi; pos += 2u) {
+    for (size_t pos = lo; pos < hi; pos++) {
         int64_t e1 = psum[pos + 64u] - psum[pos];
         int64_t e2 = psum[pos + 128u] - psum[pos + 64u];
         if (e1 <= 0 || e2 <= 0) continue;
@@ -694,6 +695,26 @@ static int find_ltf12_norm(const int16_t *re, const int16_t *im, size_t n,
     *out_ltf1 = best_pos;
     *out_corr = best;
     return 0;
+}
+
+/* May the L-LTF channel be averaged with the HT-LTF one? A transmitter with two chains delays the second by 200 ns in the
+ * legacy part and by 400 ns in the HT part, so the two channels differ by more than a common phase. Compares what is left
+ * after that phase with what the noise explains: sigma2 a tone in the HT-LTF, half of it in the mean of the two L-LTFs. */
+static int ltf_same_channel(const int16_t lr[64], const int16_t li[64], const int16_t hr[64], const int16_t hi[64],
+                            int16_t ur, int16_t ui, double sigma2)
+{
+    double left = 0.0, all = 0.0;
+    int n = 0;
+    for (int k = 0; k < 64; k++) {
+        const int32_t hv = g_ofdm_htltf_freq[k];
+        if (!hv || !g_ofdm_lltf_freq[k]) continue;
+        const double dr = (double)(hr[k] * hv) - ((double)lr[k] * ur - (double)li[k] * ui) / 32767.0;
+        const double di = (double)(hi[k] * hv) - ((double)lr[k] * ui + (double)li[k] * ur) / 32767.0;
+        left += dr * dr + di * di;
+        all += (double)hr[k] * hr[k] + (double)hi[k] * hi[k];
+        n++;
+    }
+    return left <= 2.0 * 1.5 * sigma2 * n + 0.01 * all;
 }
 
 /* Linear least-squares fit y(x) = a + b * (x - x_mean) for n points x = 0..n-1. */
@@ -1485,12 +1506,13 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
                 ur = (int16_t)lrintf(((float)cr / cmag) * 32767.0f);
                 ui = (int16_t)lrintf(((float)ci / cmag) * 32767.0f);
             }
+            const int same = ltf_same_channel(rx->h_re, rx->h_im, rx->fft_re, rx->fft_im, ur, ui, sigma2_est);
             for (int k = 0; k < 64; k++) {
                 int8_t hv = g_ofdm_htltf_freq[k];
                 if (!hv) continue;
                 int32_t er = (int32_t)rx->fft_re[k] * hv;
                 int32_t ei = (int32_t)rx->fft_im[k] * hv;
-                if (g_ofdm_lltf_freq[k]) {
+                if (same && g_ofdm_lltf_freq[k]) {
                     int32_t lr = (int32_t)q15_mul(rx->h_re[k], ur) - (int32_t)q15_mul(rx->h_im[k], ui);
                     int32_t li = (int32_t)q15_mul(rx->h_re[k], ui) + (int32_t)q15_mul(rx->h_im[k], ur);
                     rx->h_re[k] = (int16_t)((lr * 2 + er) / 3);
@@ -1898,7 +1920,7 @@ static int find_ltf12_mrc(int16_t *const *re, int16_t *const *im, uint8_t n_ants
 
     float best_sq = 0.0f;
     size_t coarse_pos = lo;
-    for (size_t pos = lo; pos < hi; pos += 2u) {
+    for (size_t pos = lo; pos < hi; pos++) {
         float m_sq = 0.0f;
         for (uint8_t a = 0; a < n_ants; a++) {
             int64_t e1 = psum[a][pos + 64u] - psum[a][pos];
@@ -2709,12 +2731,13 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
                     ur = (int16_t)lrintf(((float)cr / cmag) * 32767.0f);
                     ui = (int16_t)lrintf(((float)ci / cmag) * 32767.0f);
                 }
+                const int same = ltf_same_channel(h_re_a[a], h_im_a[a], ht_r, ht_i, ur, ui, sigma2[a]);
                 for (int k = 0; k < 64; k++) {
                     int8_t hv = g_ofdm_htltf_freq[k];
                     if (!hv) continue;
                     int32_t er = (int32_t)ht_r[k] * hv;
                     int32_t ei = (int32_t)ht_i[k] * hv;
-                    if (g_ofdm_lltf_freq[k]) {
+                    if (same && g_ofdm_lltf_freq[k]) {
                         int32_t lr = (int32_t)q15_mul(h_re_a[a][k], ur) -
                                      (int32_t)q15_mul(h_im_a[a][k], ui);
                         int32_t li = (int32_t)q15_mul(h_re_a[a][k], ui) +
