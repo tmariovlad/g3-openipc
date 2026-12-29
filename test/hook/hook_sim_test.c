@@ -178,6 +178,15 @@ static void ping_and_memory(void)
     r = answer(&at, CMD_READ_MEM);
     CHECK(r.status == 0u && r.len == 4u && word(at - 4u) == 0x12345678u, "read");
     registers_ok();
+
+    radio("ping, USB buffers of another size");
+    const uint32_t last = *sim_ram(USB_POOL + 4u * (USB_POOL_NODES - 1u));
+    *sim_ram(last + 8u) = 0x400u;
+    ask(CMD_PING, 0, 0, 0, 0, NULL, 0);
+    run();
+    at = 0; answer(&at, CMD_PING);
+    const uint32_t first = *sim_ram(USB_POOL);
+    CHECK(word(16u + 4u * OIPC_HOOK_PING_USB_WIDE) == 0u && *sim_ram(first) == first + 0x34u && *sim_ram(first + 8u) == USB_NODE_CAP, "changed, or said to be");
 }
 
 static void writes(void)
@@ -416,6 +425,14 @@ static void refusals(void)
 
     radio("another firmware's filters");
     *sim_ram(L1C_LPF_ANCHOR0_ADDR) = 0u;
+    ask(CMD_IQ_STREAM_PACKED, 2u, 4u, 0u, F20, NULL, 0);
+    run();
+    at = 0; r = answer(&at, CMD_IQ_STREAM_PACKED);
+    CHECK(r.len == 2u * 31744u + 96u && *sim_ram(L1C_CHFIR_ADDR) == L1C_CHFIR_ON && *sim_ram(L1C_LPF_MULT_ADDR) == L1C_LPF_MULT_STOCK, "patched, or no stream");
+
+    radio("a calibration of the filters that is none");  /* so big that the filter's setting would wrap to a sensible one */
+    *sim_ram(L1C_RFIC_RC_CAL & ~3u) = 52435u << 16;
+    *sim_ram((L1C_RFIC_RC_CAL & ~3u) + 4u) = 52435u;
     ask(CMD_IQ_STREAM_PACKED, 2u, 4u, 0u, F20, NULL, 0);
     run();
     at = 0; r = answer(&at, CMD_IQ_STREAM_PACKED);
