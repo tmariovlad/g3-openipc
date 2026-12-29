@@ -13,6 +13,9 @@
 
 void oipc_video_hal_fake_reset(void);
 unsigned oipc_video_hal_fake_submit_count(void);
+int oipc_video_hal_fake_submit_get(unsigned i, const uint8_t **data, size_t *len, uint32_t *codec);
+
+static const uint8_t annexb[4] = {0, 0, 0, 1};
 
 static int failures;
 
@@ -143,6 +146,97 @@ static void test_udp_key_to_decoder(void)
     expect(va.rc == 0, "view exit code");
 }
 
+static size_t build_h265_key_annexb_au(uint8_t *out, const uint8_t *idr_body, size_t idr_len)
+{
+    static const uint8_t vps[] = {0x40, 0x01, 0x0c, 0x01};
+    static const uint8_t sps[] = {0x42, 0x01, 0x01, 0x01};
+    static const uint8_t pps[] = {0x44, 0x01, 0xc0, 0x00};
+    const uint8_t *nals[] = {vps, sps, pps, idr_body};
+    const size_t nlens[] = {sizeof vps, sizeof sps, sizeof pps, idr_len};
+    size_t off = 0;
+
+    for (size_t k = 0; k < 4; k++) {
+        memcpy(out + off, annexb, sizeof annexb);
+        off += sizeof annexb;
+        memcpy(out + off, nals[k], nlens[k]);
+        off += nlens[k];
+    }
+    return off;
+}
+
+static size_t build_h265_key_ap_large(uint8_t *ap, const uint8_t *idr_body, size_t idr_len)
+{
+    static const uint8_t vps[] = {0x40, 0x01, 0x0c, 0x01};
+    static const uint8_t sps[] = {0x42, 0x01, 0x01, 0x01};
+    static const uint8_t pps[] = {0x44, 0x01, 0xc0, 0x00};
+    const uint8_t *nals[] = {vps, sps, pps, idr_body};
+    const size_t nlens[] = {sizeof vps, sizeof sps, sizeof pps, idr_len};
+    size_t off = 2;
+
+    ap[0] = 0x60;
+    ap[1] = 0x01;
+    for (size_t k = 0; k < 4; k++) {
+        ap[off++] = (uint8_t)(nlens[k] >> 8);
+        ap[off++] = (uint8_t)nlens[k];
+        memcpy(ap + off, nals[k], nlens[k]);
+        off += nlens[k];
+    }
+    return off;
+}
+
+static void test_udp_large_idr_packet(void)
+{
+    const int port = 37656;
+    const size_t idr_len = 2966u;
+    char port_s[16];
+    uint8_t idr[3000];
+    uint8_t ap[4100];
+    uint8_t rtp[4100];
+    uint8_t exp[3200];
+    size_t ap_len;
+    size_t rtp_len;
+    size_t exp_len;
+    pthread_t th;
+    struct view_args va;
+    char a0[] = "oipc_view";
+    char a1[] = "-p";
+    char a3[] = "-c";
+    char a4[] = "h265";
+    char *argv[] = {a0, a1, port_s, a3, a4, NULL};
+    const uint8_t *got = NULL;
+    size_t got_len = 0;
+
+    idr[0] = 0x26;
+    memset(idr + 1, 0xa5, idr_len - 1u);
+
+    oipc_video_hal_fake_reset();
+    setenv("OIPC_VIEW_HIDE_GUI", "0", 1);
+    setenv("OIPC_VIEW_SILENCE_MS", "5000", 1);
+
+    ap_len = build_h265_key_ap_large(ap, idr, idr_len);
+    rtp_len = make_rtp(rtp, 1, 100, 1, ap, ap_len);
+    expect(rtp_len > 2048u && rtp_len <= 4096u, "rtp size between 2048 and 4096");
+    exp_len = build_h265_key_annexb_au(exp, idr, idr_len);
+    (void)snprintf(port_s, sizeof port_s, "%d", port);
+
+    va.argc = 5;
+    va.argv = argv;
+    va.rc = -1;
+    expect(pthread_create(&th, NULL, view_thread, &va) == 0, "pthread view large");
+
+    wait_view_ready();
+    expect(udp_send_rtp(port, rtp, rtp_len) == 0, "udp large key rtp");
+    usleep(300000);
+    expect(oipc_video_hal_fake_submit_count() == 1u, "large pkt one decoder submit");
+    expect(oipc_video_hal_fake_submit_get(0, &got, &got_len, NULL) == 0, "large submit readback");
+    expect(got_len == exp_len, "large submit length");
+    expect(got && memcmp(got, exp, exp_len) == 0, "large submit annex-b bytes");
+
+    oipc_view_stop();
+    expect(pthread_join(th, NULL) == 0, "join view large");
+    expect(va.rc == 0, "view exit large");
+}
+
 static void test_silence_reset_requires_key(void)
 {
     const int port = 37655;
@@ -197,6 +291,7 @@ static void test_silence_reset_requires_key(void)
 int main(void)
 {
     test_udp_key_to_decoder();
+    test_udp_large_idr_packet();
     test_silence_reset_requires_key();
     if (failures) {
         fprintf(stderr, "oipc_view_test: %d failure(s)\n", failures);

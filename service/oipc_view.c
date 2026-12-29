@@ -27,6 +27,7 @@
 #define OIPC_VIEW_HEIGHT 1080
 
 #define OIPC_VIEW_POLL_MS 250
+#define OIPC_VIEW_RX_BUF   4096u
 
 static volatile sig_atomic_t g_stop;
 
@@ -126,7 +127,6 @@ static void view_shutdown(struct oipc_video *pipe)
     dec = oipc_video_decoder(pipe);
     if (dec) {
         fpvos_video_show_ui(dec, 1);
-        (void)fpvos_video_panel_reset();
     }
     oipc_video_destroy(pipe);
 }
@@ -200,10 +200,10 @@ static int run_loop(int port, enum oipc_rtp_codec codec)
         }
 
         for (;;) {
-            uint8_t buf[2048];
+            uint8_t buf[OIPC_VIEW_RX_BUF];
             ssize_t n;
 
-            n = recv(fd, buf, sizeof buf, MSG_DONTWAIT);
+            n = recv(fd, buf, sizeof buf, MSG_DONTWAIT | MSG_TRUNC);
             if (n < 0) {
                 if (errno == EAGAIN || errno == EWOULDBLOCK) {
                     break;
@@ -217,6 +217,9 @@ static int run_loop(int port, enum oipc_rtp_codec codec)
             }
             if (n == 0) {
                 break;
+            }
+            if (n > (ssize_t)sizeof buf) {
+                continue;
             }
             (void)oipc_video_rtp_input(pipe, buf, (size_t)n);
             last_rx_us = mono_us();
