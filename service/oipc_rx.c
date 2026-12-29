@@ -158,7 +158,7 @@ static void apply_fec(oipc_rx *rx, int ring_idx)
     int j = rx->fec_k;
     int ob_idx = 0;
     int repaired_count = 0;
-    size_t max_packet_size = 0;
+    size_t max_frag = 0;
     size_t block_sz;
     oipc_rx_ring_item *ring = &rx->rx_ring[ring_idx];
     int i;
@@ -174,8 +174,6 @@ static void apply_fec(oipc_rx *rx, int ring_idx)
             if (j >= rx->fec_n) {
                 return;
             }
-            max_packet_size = max_packet_size > ring->fragment_map[j] ? max_packet_size
-                                                                      : ring->fragment_map[j];
             in_blocks[i] = ring->fragments[j];
             out_blocks[ob_idx++] = ring->fragments[i];
             repaired_idx[repaired_count++] = i;
@@ -183,16 +181,24 @@ static void apply_fec(oipc_rx *rx, int ring_idx)
         }
     }
 
-    if (max_packet_size == 0) {
+    for (i = 0; i < rx->fec_k; i++) {
+        unsigned idx = index[i];
+
+        if (idx < (unsigned)rx->fec_n && ring->fragment_map[idx] > max_frag) {
+            max_frag = ring->fragment_map[idx];
+        }
+    }
+
+    if (max_frag == 0) {
         return;
     }
-    block_sz = ZFEX_ROUND_UP_SIMD(max_packet_size);
+    block_sz = ZFEX_ROUND_UP_SIMD(max_frag);
     if (fec_decode_simd(rx->fec_p, (const gf **)in_blocks, out_blocks, index, block_sz) !=
         ZFEX_SC_OK) {
         return;
     }
     for (i = 0; i < repaired_count; i++) {
-        ring->fragment_map[repaired_idx[i]] = max_packet_size;
+        ring->fragment_map[repaired_idx[i]] = max_frag;
     }
     RX_HIT(data_fec_apply);
 }

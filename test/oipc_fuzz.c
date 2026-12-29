@@ -395,7 +395,11 @@ static size_t pack_data(uint8_t *out, const unsigned char *session_key, uint64_t
                         uint8_t flags, uint16_t claimed_size)
 {
     uint8_t plain[OIPC_FUZZ_MAX_PKT];
+    assert(payload != NULL);
     assert((size_t)payload_size + oipc_wpacket_hdr_wire_size() < sizeof plain);
+    assert(oipc_wblock_hdr_wire_size() + (size_t)payload_size + oipc_wpacket_hdr_wire_size() +
+               OIPC_CRYPTO_AEAD_CHACHA20POLY1305_ABYTES <=
+           OIPC_FUZZ_MAX_PKT);
     const uint16_t claim = claimed_size ? claimed_size : payload_size;
     plain[0] = flags;
     plain[1] = (uint8_t)(claim >> 8);
@@ -502,6 +506,11 @@ static void scenario_rx_fec_loss(const char *keypath, uint32_t channel_id,
         assert(got == 48);
         for (ssize_t j = 0; j < got; j++) {
             assert(paybuf[j] == (uint8_t)(0xa0 + i));
+        }
+        if (i == 3) {
+            for (ssize_t j = 0; j < got; j++) {
+                assert(paybuf[j] == 0xa3);
+            }
         }
     }
     {
@@ -661,8 +670,14 @@ static void fuzz_rx_round(oipc_rx *rx, struct fuzz_rx_ctx *ctx, uint8_t *pkt,
         uint8_t pay[32];
         fill_bytes(pay, sizeof pay);
         uint8_t frag = (uint8_t)(RX_FEC_N + rnd(40u));
-        size_t dlen = pack_data(pkt, session_key, 0, frag, pay, 16u, 0, 0);
+        size_t dlen = pack_data(pkt, session_key, ctx->next_block, frag, pay, 16u, 0, 0);
         rx_feed(rx, pkt, dlen);
+    }
+    if (rnd(64u) == 0u) {
+        int fk = 4 + (int)rnd(4u);
+        size_t slen = pack_session(pkt, pk_rx, sk_tx, ctx->epoch, channel_id, session_key, fk,
+                                   RX_FEC_N, OIPC_WFB_FEC_VDM_RS);
+        rx_feed(rx, pkt, slen);
     }
     if (rnd(64u) == 0u) {
         uint8_t pay[32];
@@ -679,9 +694,9 @@ static void fuzz_rx_round(oipc_rx *rx, struct fuzz_rx_ctx *ctx, uint8_t *pkt,
         rx_feed(rx, pkt, dlen);
     }
     if (rnd(8u) == 0u) {
-        uint8_t pay[32];
+        uint8_t pay[256];
         fill_bytes(pay, sizeof pay);
-        uint16_t ps = (uint16_t)(1u + rnd(200u));
+        uint16_t ps = (uint16_t)(1u + rnd((uint32_t)sizeof pay));
         uint16_t claim = (uint16_t)(ps + 800u + rnd(800u));
         size_t dlen =
             pack_data(pkt, session_key, ctx->next_block, 0, pay, ps, 0, claim);
@@ -702,6 +717,22 @@ static void fuzz_rx_round(oipc_rx *rx, struct fuzz_rx_ctx *ctx, uint8_t *pkt,
         size_t dlen = pack_data(pkt, session_key, ctx->next_block, fi, pay, 24u, 0, 0);
         rx_feed(rx, pkt, dlen);
         rx_feed(rx, pkt, dlen);
+    }
+    if (rnd(36u) == 0u) {
+        uint8_t pay[20];
+        fill_bytes(pay, sizeof pay);
+        size_t dlen = pack_data(pkt, session_key, ctx->next_block, 0, pay, 16u, 0, 0);
+        if (dlen > oipc_wblock_hdr_wire_size() + 4u) {
+            pkt[oipc_wblock_hdr_wire_size() + (size_t)rnd((uint32_t)(dlen - oipc_wblock_hdr_wire_size()))] ^=
+                (uint8_t)(1u + rnd(255u));
+        }
+        rx_feed(rx, pkt, dlen);
+    }
+    if (rnd(48u) == 0u) {
+        size_t n = 16u + (size_t)rnd(80u);
+        fill_bytes(pkt, n);
+        pkt[0] = OIPC_WFB_PACKET_DATA;
+        rx_feed(rx, pkt, n);
     }
     if ((ctx->rounds & 0x3fu) == 0u) {
         oipc_rx_flush(rx);
@@ -747,6 +778,9 @@ static void fuzz_rtp_round(struct oipc_rtp *h264, struct oipc_rtp *h265, unsigne
 
     if (len < 1u) {
         len = 1u;
+    }
+    if (len > OIPC_FUZZ_RTP_MAX) {
+        len = OIPC_FUZZ_RTP_MAX;
     }
     fill_bytes(buf, len);
     fuzz_with_exact(buf, len, fuzz_rtp_round_fn, &ctx);
@@ -1184,8 +1218,8 @@ static void run_fuzz_seed(uint32_t seed, unsigned rounds, const char *keypath, u
 
 int main(int argc, char **argv)
 {
-    signal(SIGALRM, fuzz_alarm_handler);
     alarm(OIPC_FUZZ_ALARM_SEC);
+    signal(SIGALRM, fuzz_alarm_handler);
     setvbuf(stdout, NULL, _IOLBF, 0);
     assert(sodium_init() >= 0);
 
