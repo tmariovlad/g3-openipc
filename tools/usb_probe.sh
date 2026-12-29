@@ -4,7 +4,8 @@
 #
 # Verified (host lane tests with fake sysfs only): read-only sampling and tree
 # stability; --host rewrites otg_state to hold host on a ~1 s cadence against
-# another writer and writes no other sysfs node; restore writes peripheral
+# another writer, logs when readback drifts from the last post-write value,
+# and writes no other sysfs node; restore writes peripheral
 # command 1 on exit/TERM (failed restore is logged while host-active stays set);
 # missing/ambiguous typec_usb roots are refused before detach; detach prints a
 # background PID and the child survives HUP; sampling ends on a wall-clock
@@ -156,6 +157,7 @@ resolve_typec_usb() {
 TYPEC_USB=
 OTG_PREV=
 HOST_ACTIVE=0
+HOLD_LAST_READBACK=
 
 watchdog_stop() {
 	if [ -n "$WATCHDOG_PID" ]; then
@@ -180,13 +182,27 @@ watchdog_start() {
 			fi
 			exit 0
 		}
-		trap 'wd_cleanup' INT TERM HUP
+		trap 'wd_cleanup' INT TERM
+		trap '' HUP
+		wd_main_start=
+		if [ -r "/proc/$MAIN_PID/stat" ]; then
+			wd_main_start=$(awk '{print $22}' "/proc/$MAIN_PID/stat" 2>/dev/null)
+		fi
 		sleep "$wd_limit" &
 		wd_timer_pid=$!
 		wait "$wd_timer_pid" || true
 		wd_timer_pid=
-		kill -TERM "$MAIN_PID" 2>/dev/null || true
-		kill -KILL "$MAIN_PID" 2>/dev/null || true
+		wd_still_main=0
+		if [ -r "/proc/$MAIN_PID/stat" ]; then
+			wd_now_start=$(awk '{print $22}' "/proc/$MAIN_PID/stat" 2>/dev/null)
+			if [ -n "$wd_main_start" ] && [ "$wd_now_start" = "$wd_main_start" ]; then
+				wd_still_main=1
+			fi
+		fi
+		if [ "$wd_still_main" -eq 1 ]; then
+			kill -TERM "$MAIN_PID" 2>/dev/null || true
+			kill -KILL "$MAIN_PID" 2>/dev/null || true
+		fi
 		if [ "$HOST_MODE" -eq 1 ] && [ -n "$TYPEC_USB" ]; then
 			if echo 1 >"$TYPEC_USB/otg_state" 2>/dev/null; then
 				log_msg "watchdog: forced restore otg_state peripheral (write 1)"
@@ -263,20 +279,49 @@ iw_scratch() {
 	printf '%s.iwtmp\n' "$LOG"
 }
 
+run_until_deadline() {
+	_deadline=$1
+	shift
+	"$@" &
+	_run_pid=$!
+	_run_rc=0
+	while kill -0 "$_run_pid" 2>/dev/null; do
+		if [ "$(uptime_sec)" -ge "$_deadline" ]; then
+			kill -TERM "$_run_pid" 2>/dev/null || true
+			kill -KILL "$_run_pid" 2>/dev/null || true
+			wait "$_run_pid" 2>/dev/null || true
+			return 124
+		fi
+		sleep 0.1 || true
+	done
+	wait "$_run_pid" || _run_rc=$?
+	return "$_run_rc"
+}
+
 log_wifi_iw() {
 	if ! command -v iw >/dev/null 2>&1; then
 		log_wifi_sysfs
 		return
 	fi
 	tmp=$(iw_scratch)
+	_iw_dead=$PROBE_END
 	if [ "$IW_LIST_DONE" -eq 0 ]; then
 		IW_LIST_DONE=1
-		if iw list >"$tmp" 2>/dev/null; then
+		if run_until_deadline "$_iw_dead" iw list >"$tmp" 2>/dev/null; then
 			log_msg "iw list begin"
 			while IFS= read -r line; do
+				if [ "$(uptime_sec)" -ge "$_iw_dead" ]; then
+					log_msg "iw list end (probe deadline)"
+					rm -f "$tmp"
+					return
+				fi
 				log_msg "iw-list: $line"
 			done <"$tmp"
 			log_msg "iw list end"
+		elif [ "$(uptime_sec)" -ge "$_iw_dead" ]; then
+			log_msg "iw list: skipped (probe deadline)"
+			rm -f "$tmp"
+			return
 		else
 			log_msg "iw list: failed"
 			rm -f "$tmp"
@@ -284,12 +329,21 @@ log_wifi_iw() {
 			return
 		fi
 	fi
-	if iw dev >"$tmp" 2>/dev/null; then
+	if run_until_deadline "$_iw_dead" iw dev >"$tmp" 2>/dev/null; then
 		log_msg "iw dev begin"
 		while IFS= read -r line; do
+			if [ "$(uptime_sec)" -ge "$_iw_dead" ]; then
+				log_msg "iw dev end (probe deadline)"
+				rm -f "$tmp"
+				return
+			fi
 			log_msg "iw-dev: $line"
 		done <"$tmp"
 		log_msg "iw dev end"
+	elif [ "$(uptime_sec)" -ge "$_iw_dead" ]; then
+		log_msg "iw dev: skipped (probe deadline)"
+		rm -f "$tmp"
+		return
 	else
 		log_msg "iw dev: failed"
 		log_wifi_sysfs
@@ -300,38 +354,42 @@ log_wifi_iw() {
 hold_host() {
 	if [ "$HOST_MODE" -eq 1 ] && [ -n "$TYPEC_USB" ]; then
 		before=$(read_sf "$TYPEC_USB/otg_state")
+		if [ -n "$HOLD_LAST_READBACK" ] && [ "$before" != "$HOLD_LAST_READBACK" ]; then
+			log_msg "host hold: otg_state was $before, rewrote 2"
+		fi
 		if ! echo 2 >"$TYPEC_USB/otg_state" 2>/dev/null; then
 			log_msg "error: hold host rewrite to otg_state (2) failed"
 			return
 		fi
-		if [ "$before" != "2" ]; then
-			log_msg "host hold: otg_state was $before, rewrote 2"
-		fi
+		HOLD_LAST_READBACK=$(read_sf "$TYPEC_USB/otg_state")
 	fi
 }
 
 probe_loop() {
 	now=$(uptime_sec)
 	PROBE_END=$((now + DURATION))
-	last_log_at=$now
-
-	log_typec
-	log_usb_devices
-	log_wifi_iw
-	hold_host
-	last_hold_at=$now
+	last_log_at=$((now - INTERVAL))
+	last_hold_at=$((now - HOLD_INTERVAL))
 
 	while [ "$(uptime_sec)" -lt "$PROBE_END" ]; do
 		now=$(uptime_sec)
+		if [ "$now" -ge "$PROBE_END" ]; then
+			break
+		fi
 		if [ $((now - last_hold_at)) -ge "$HOLD_INTERVAL" ]; then
 			hold_host
 			last_hold_at=$now
+			now=$(uptime_sec)
 		fi
 		if [ $((now - last_log_at)) -ge "$INTERVAL" ]; then
 			log_typec
 			log_usb_devices
 			log_wifi_iw
-			last_log_at=$now
+			last_log_at=$(uptime_sec)
+		fi
+		now=$(uptime_sec)
+		if [ "$now" -ge "$PROBE_END" ]; then
+			break
 		fi
 		sl=$HOLD_INTERVAL
 		rem=$((PROBE_END - now))
@@ -340,6 +398,9 @@ probe_loop() {
 		fi
 		[ "$sl" -gt 0 ] || break
 		sleep "$sl" || break
+		if [ "$(uptime_sec)" -ge "$PROBE_END" ]; then
+			break
+		fi
 	done
 }
 
@@ -356,16 +417,30 @@ if [ -z "${OIPC_PROBE_FOREGROUND:-}" ] && [ -z "${OIPC_PROBE_DETACHED:-}" ]; the
 	export OIPC_TYPEC_USB="${OIPC_TYPEC_USB:-$TYPEC_USB}"
 	export OIPC_PROBE_DETACHED=1
 	trap '' HUP
-	if [ "$HOST_MODE" -eq 1 ]; then
-		sh "$0" --host --duration "$DURATION" --log "$LOG" </dev/null >/dev/null 2>&1 &
+	if command -v setsid >/dev/null 2>&1; then
+		_setsid=setsid
 	else
-		sh "$0" --duration "$DURATION" --log "$LOG" </dev/null >/dev/null 2>&1 &
+		_setsid=
+	fi
+	if [ "$HOST_MODE" -eq 1 ]; then
+		if [ -n "$_setsid" ]; then
+			$_setsid sh "$0" --host --duration "$DURATION" --log "$LOG" </dev/null >/dev/null 2>&1 &
+		else
+			sh "$0" --host --duration "$DURATION" --log "$LOG" </dev/null >/dev/null 2>&1 &
+		fi
+	else
+		if [ -n "$_setsid" ]; then
+			$_setsid sh "$0" --duration "$DURATION" --log "$LOG" </dev/null >/dev/null 2>&1 &
+		else
+			sh "$0" --duration "$DURATION" --log "$LOG" </dev/null >/dev/null 2>&1 &
+		fi
 	fi
 	echo "$!"
 	exit 0
 fi
 
 TYPEC_USB=$(resolve_typec_usb) || exit 1
+trap '' HUP
 trap 'watchdog_stop; restore_otg' EXIT
 trap 'on_term' INT TERM
 
@@ -375,6 +450,8 @@ trap 'on_term' INT TERM
 }
 
 log_msg "oipc_usb_probe start host_mode=$HOST_MODE duration=${DURATION}s typec_usb=$TYPEC_USB"
+
+watchdog_start
 
 if [ "$HOST_MODE" -eq 1 ]; then
 	OTG_PREV=$(read_sf "$TYPEC_USB/otg_state")
@@ -387,9 +464,8 @@ if [ "$HOST_MODE" -eq 1 ]; then
 		exit 1
 	fi
 	log_msg "otg_state host write: 2"
+	HOLD_LAST_READBACK=$(read_sf "$TYPEC_USB/otg_state")
 fi
-
-watchdog_start
 probe_loop
 watchdog_stop
 log_msg "oipc_usb_probe done"

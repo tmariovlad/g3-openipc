@@ -10,12 +10,12 @@
 #   python3 - "$before" "$after" "$allowed" <<'PY' ... PY
 #   OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_INTERVAL=1 OIPC_SYS_CLASS="$work/sys/class" OIPC_USB_DEVICES="$work/sys/bus/usb/devices" \
 #     sh tools/usb_probe.sh --duration 1 --log "$work/ro.log"
-#   OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_INTERVAL=1 OIPC_SYS_CLASS="$work/sys/class" OIPC_USB_DEVICES="$work/sys/bus/usb/devices" \
+#   OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_INTERVAL=10 OIPC_SYS_CLASS="$work/sys/class" OIPC_USB_DEVICES="$work/sys/bus/usb/devices" \
 #     sh tools/usb_probe.sh --host --duration 5 --log "$work/host.log"
 #   PATH="$work/fake-bin:$PATH" OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_INTERVAL=1 OIPC_SYS_CLASS="$work/sys/class" OIPC_USB_DEVICES="$work/sys/bus/usb/devices" \
 #     sh tools/usb_probe.sh --host --duration 2 --log "$work/hung_iw.log"
 #   PATH="$work/fake-bin:$PATH" OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_INTERVAL=5 OIPC_SYS_CLASS="$work/sys/class" OIPC_USB_DEVICES="$work/sys/bus/usb/devices" \
-#     sh tools/usb_probe.sh --duration 2 --log "$work/slow_iw.log"
+#     sh tools/usb_probe.sh --duration 2 --log "$work/slow_iw.log"   (fake iw list sleeps 2 s, dev sleeps 4 s)
 #   OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_INTERVAL=0 ... sh tools/usb_probe.sh --duration 1 --log "$work/zero_int.log"
 #   OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_INTERVAL=1 OIPC_PROBE_WATCHDOG_GRACE=1 ... sh tools/usb_probe.sh --host --duration 2 --log "$work/sigkill.log" (then kill -9)
 #   sh tools/usb_probe.sh --duration 5 --log "$work/detach.log"   (detach / HUP)
@@ -31,6 +31,18 @@ export OIPC_PROBE_INTERVAL=1
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
+
+mkdir -p "$work/fast-bin"
+cat >"$work/fast-bin/iw" <<'EOF'
+#!/bin/sh
+case "$1" in
+list) printf 'Wiphy phy0\n' ;;
+dev) printf 'Interface wlan0\n' ;;
+*) exit 1 ;;
+esac
+EOF
+chmod +x "$work/fast-bin/iw"
+PATH="$work/fast-bin:$PATH"
 
 sh -n tools/usb_probe.sh
 
@@ -118,6 +130,7 @@ assert_tree_changes "$work/sys_before_ro" "$work/sys"
 setup_sysfs one
 log_host="$work/host.log"
 cp -a "$work/sys" "$work/sys_before_host"
+export OIPC_PROBE_INTERVAL=10
 $PROBE --host --duration 5 --log "$log_host" &
 host_pid=$!
 for _ in $(seq 1 50); do
@@ -128,8 +141,28 @@ done
 	echo "expected otg_state host (2) while probe runs" >&2
 	exit 1
 }
+echo 3 >"$work/sys/class/typec_usb_0/typec_usb/otg_state"
+sleep 2.5
+hold_spam="$(grep -c 'host hold:' "$log_host" 2>/dev/null || echo 0)"
+[ "$hold_spam" -le 1 ] || {
+	echo "expected at most one host hold log for stable readback drift, got $hold_spam" >&2
+	exit 1
+}
+t_hold=$SECONDS
 echo 1 >"$work/sys/class/typec_usb_0/typec_usb/otg_state"
-for _ in $(seq 1 50); do
+for _ in $(seq 1 25); do
+	grep -q 'host hold: otg_state was 1, rewrote 2' "$log_host" 2>/dev/null && break
+	sleep 0.1
+done
+grep -q 'host hold: otg_state was 1, rewrote 2' "$log_host" || {
+	echo "expected host hold log after external peripheral rewrite" >&2
+	exit 1
+}
+[ $((SECONDS - t_hold)) -lt 3 ] || {
+	echo "hold loop did not reassert host within ~2 s of log interval 10" >&2
+	exit 1
+}
+for _ in $(seq 1 25); do
 	[ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state")" = "2" ] && break
 	sleep 0.1
 done
@@ -142,6 +175,7 @@ grep -q 'otg_state before host: 3' "$log_host"
 grep -q 'restore otg_state peripheral' "$log_host"
 [ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state")" = "1" ]
 assert_tree_changes "$work/sys_before_host" "$work/sys" "class/typec_usb_0/typec_usb/otg_state"
+export OIPC_PROBE_INTERVAL=1
 
 setup_sysfs one
 $PROBE --host --duration 30 --log "$work/term.log" &
@@ -209,11 +243,10 @@ setup_sysfs one
 mkdir -p "$work/fake-bin"
 cat >"$work/fake-bin/iw" <<'EOF'
 #!/bin/sh
-while :; do
-	ppid=$(awk '{print $4}' /proc/self/stat 2>/dev/null)
-	[ "$ppid" = "1" ] && exit 0
+while kill -0 "$(getppid)" 2>/dev/null; do
 	sleep 0.2
 done
+exit 0
 EOF
 chmod +x "$work/fake-bin/iw"
 PATH="$work/fake-bin:$PATH" $PROBE --host --duration 2 --log "$work/hung_iw.log" &
@@ -260,7 +293,16 @@ case "$hung_status" in
 	exit 1
 	;;
 esac
-grep -q 'watchdog: forced restore otg_state peripheral (write 1)' "$work/hung_iw.log"
+if ! grep -qE 'watchdog: forced restore otg_state peripheral \(write 1\)|restore otg_state peripheral \(write 1\)' "$work/hung_iw.log"; then
+	echo "expected otg restore in hung iw log" >&2
+	exit 1
+fi
+if ! pgrep -f "$work/fake-bin/iw" >/dev/null 2>&1; then
+	:
+else
+	echo "fake iw process still running after hung iw test" >&2
+	exit 1
+fi
 
 setup_sysfs one
 mkdir -p "$work/fake-bin"
@@ -268,7 +310,7 @@ cat >"$work/fake-bin/iw" <<'EOF'
 #!/bin/sh
 case "$1" in
 list) sleep 2; printf 'Wiphy phy0\n' ;;
-dev) printf 'Interface wlan0\n' ;;
+dev) sleep 4; printf 'Interface wlan0\n' ;;
 *) exit 1 ;;
 esac
 EOF
