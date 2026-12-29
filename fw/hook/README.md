@@ -101,6 +101,10 @@ bash tools/build_hook.sh OUT_DIR  # the image alone; ANDROID_NDK_HOME, or clang 
 ## Not verified
 
 - Anything on goggles: that it starts, tunes and streams, and that the rule refuses nothing the client needs there.
+- The two windows for the capture engine's address. The original follows any page from `0x50000000` to `0x53000000`; the
+  two come from another file of the same project. If the real one lies elsewhere the hook falls back to `0x50020000` and
+  there may be no samples. The ping shows the address after this check; the raw one is a 4-byte read at `0x71202780`.
+- The stream loop as a whole. It was rewritten around the original's waiting and gap measurement, not copied unchanged.
 - Its speed. The core has about 20 cycles for a sample. The packer's inner loop has the same 47 instructions for four
   samples as OpenOFDM's, but lies elsewhere in memory. The trailer says how many cycles it took and what was lost.
 - The packer's saturating instruction: the tests run the C version of it.
