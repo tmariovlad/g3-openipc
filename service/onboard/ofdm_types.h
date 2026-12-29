@@ -54,7 +54,7 @@ typedef struct {
     uint16_t       psdu_len;      /* decoded PSDU byte count (incl. 24B MAC hdr + 4B FCS) */
     uint8_t        scrambler_seed;
     uint8_t        ant_used;
-    uint8_t        mac_matched;   /* 1 if FC=0x08 0x00 and SA=BSSID=57:42:46:41:4C:02 */
+    uint8_t        mac_matched;   /* unused (always 0); kept for ABI layout */
     int32_t        cfo_hz;        /* estimated carrier frequency offset in Hz */
     int32_t        snr_db_x10;    /* rough SNR estimate in tenths of dB */
 } ofdm_pkt_meta_t;
@@ -75,7 +75,7 @@ typedef struct ofdm_ant_shared ofdm_ant_shared_t;
 typedef struct {
     ofdm_phy_mode_t phy_mode;     /* OFDM_PHY_AUTO / HT10 / 11A10 */
     int             ant_sel;      /* 0..3, OFDM_ANT_BEST (-1), or OFDM_ANT_AUTO (-2) */
-    int             mac_filter;   /* 1 = check Falcon 24B MAC header, 0 = accept all MPDUs */
+    int             mac_filter;   /* ignored; all FCS-valid MPDUs are delivered */
     ofdm_mpdu_cb    on_mpdu;
     void           *user;
     ofdm_ant_shared_t *ant_shared; /* optional OFDM_ANT_AUTO lock-score table */
@@ -177,9 +177,6 @@ void ofdm_squelch_flush_div_cb(ofdm_rx_t *rx, ofdm_burst2_cb cb, void *user);
 void ofdm_squelch_feed_div4_cb(ofdm_rx_t *rx, const int8_t *samples, size_t n_samples,
                                uint8_t fmt, ofdm_burst4_cb cb, void *user);
 void ofdm_squelch_flush_div4_cb(ofdm_rx_t *rx, ofdm_burst4_cb cb, void *user);
-
-/* Utility: verify Falcon 24-byte 802.11 MAC header (FC=0x08 0x00, SA=BSSID=57:42:46:41:4C:02). */
-int ofdm_check_falcon_mac_hdr(const uint8_t *psdu, size_t len);
 
 /* Utility: IEEE 802.11 CRC-32 FCS verification (returns 1 if valid). */
 int ofdm_check_fcs32(const uint8_t *psdu, size_t len);

@@ -1203,12 +1203,10 @@ static int viterbi_and_descramble(ofdm_rx_t *rx, size_t llr_pos, size_t total_in
             memset(rx->llrs + llr_pos, 0, need - llr_pos);
         }
         vrc = ofdm_viterbi_decode_r12_ex(rx->llrs, total_info_bits,
-                                         rx->vit_dec, rx->info_bits, 1,
-                                         rx->cfg.mac_filter);
+                                         rx->vit_dec, rx->info_bits, 1, 0);
     } else {
         vrc = ofdm_viterbi_decode_r34_ex(rx->llrs, llr_pos, total_info_bits,
-                                         rx->vit_dec, rx->info_bits,
-                                         rx->cfg.mac_filter);
+                                         rx->vit_dec, rx->info_bits, 0);
     }
     if (vrc == 0) {
         *out_drc = ofdm_descramble_and_pack(rx->info_bits, psdu_len, rx->psdu, out_seed);
@@ -1740,7 +1738,7 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
      * high-SNR clean non-Falcon Wi-Fi frame. Reuses derotated sym_re/im.
      * defer_hdd: 0 = always (single-antenna / standalone), 1 = never (diversity secondary),
      * 2 = adaptive (diversity primary: run H_dd only on high-SNR bursts; weak links go MRC). */
-    const int high_snr_nonfalcon = (rx->last_snr_db_x10 >= 190) && (vrc == -2 || vrc == -3);
+    const int high_snr_nonfalcon = 0;
     int hdd_allowed = (rx->defer_hdd == 0) ||
                       (rx->defer_hdd == 2 && rx->last_snr_db_x10 >= 190);
     if (!fcs_ok && actual_syms >= 8u && !high_snr_nonfalcon && hdd_allowed) {
@@ -1790,17 +1788,7 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
     }
 
     if (drc != 0) {
-        if (vrc == -2 || vrc == -3) {
-            rx->stats.pkts_mac_drop++;
-            /* Only hard-reject (skip MRC/diversity retry) on high-SNR clean non-Falcon frames.
-             * Weak bursts (< 19 dB) frequently suffer MAC-header bit flips on Attempt 1 and
-             * MUST proceed to coherent MRC. */
-            if (rx->last_snr_db_x10 >= 190) {
-                rx->last_mac_reject = 1;
-            }
-        } else {
-            rx->stats.service_bad++;
-        }
+        rx->stats.service_bad++;
         return -1;
     }
 
@@ -2939,7 +2927,7 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
     int fcs_ok = (vrc == 0 && drc == 0) ? ofdm_check_fcs32(rx->psdu, psdu_len) : 0;
 
     /* 9. Attempt 2 (retry-only): per-antenna decision-directed H_dd from combined decisions. */
-    const int mrc_high_snr_nonfalcon = (meta->snr_db_x10 >= 190) && (vrc == -2 || vrc == -3);
+    const int mrc_high_snr_nonfalcon = 0;
     if (!fcs_ok && allow_hdd && actual_syms >= 8u && !mrc_high_snr_nonfalcon) {
         if (rx->retry_budget_disabled || rx->hdd_budget_disabled) {
             rx->stats.hdd_skipped++;
@@ -2991,14 +2979,7 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
     }
 
     if (drc != 0) {
-        if (vrc == -2 || vrc == -3) {
-            rx->stats.pkts_mac_drop++;
-            if (meta->snr_db_x10 >= 190) {
-                rx->last_mac_reject = 1;
-            }
-        } else {
-            rx->stats.service_bad++;
-        }
+        rx->stats.service_bad++;
         return -1;
     }
 

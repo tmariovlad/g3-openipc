@@ -106,43 +106,6 @@ static void viterbi_traceback(size_t n_info_bits, const uint8_t final_pm[64],
     }
 }
 
-static int descramble_prefix_check(const uint8_t *info_bits, uint8_t hdr_out[24], int *out_svc_err)
-{
-    uint8_t b[7];
-    for (int i = 0; i < 7; i++) b[i] = (uint8_t)(info_bits[i] & 1u);
-    uint8_t reg = 0;
-    for (int i = 0; i < 7; i++) reg = (uint8_t)(((reg << 1) | b[i]) & 0x7Fu);
-
-    uint8_t x2 = (uint8_t)(b[4] ^ b[0]);
-    uint8_t x1 = (uint8_t)(b[5] ^ b[1]);
-    uint8_t x0 = (uint8_t)(b[6] ^ b[2]);
-    uint8_t x3 = (uint8_t)(b[3] ^ x0);
-    uint8_t x4 = (uint8_t)(b[2] ^ x1);
-    uint8_t x5 = (uint8_t)(b[1] ^ x2);
-    uint8_t x6 = (uint8_t)(b[0] ^ x3);
-    uint8_t s0 = (uint8_t)((x6 << 6) | (x5 << 5) | (x4 << 4) | (x3 << 3) | (x2 << 2) | (x1 << 1) | x0);
-    if (s0 == 0) return -1;
-
-    int svc_err = 0;
-    for (size_t i = 7; i < 16; i++) {
-        uint8_t fb = (uint8_t)(((reg >> 6) ^ (reg >> 3)) & 1u);
-        reg = (uint8_t)(((reg << 1) | fb) & 0x7Fu);
-        if (((info_bits[i] & 1u) ^ fb) != 0) svc_err++;
-    }
-    if (out_svc_err) *out_svc_err = svc_err;
-    if (svc_err > 1) return -1;
-
-    memset(hdr_out, 0, 24u);
-    for (size_t i = 0; i < 192u; i++) {
-        uint8_t fb = (uint8_t)(((reg >> 6) ^ (reg >> 3)) & 1u);
-        reg = (uint8_t)(((reg << 1) | fb) & 0x7Fu);
-        if ((info_bits[16u + i] & 1u) ^ fb) {
-            hdr_out[i >> 3] |= (uint8_t)(1u << (i & 7u));
-        }
-    }
-    return 0;
-}
-
 #if defined(__ARM_NEON)
 /* Karn 32-butterfly NEON ACS: ZERO tbl shuffles, 1-cycle vzip1/vzip2 butterflies. */
 #define NEON_ACS_KARN(bm0, bm1, vmax, dec_ptr) do {                            \
@@ -207,21 +170,9 @@ static int descramble_prefix_check(const uint8_t *info_bits, uint8_t hdr_out[24]
 static int early_mac_abort(const uint64_t *dec_buf, uint8_t *out_bits,
                            const uint8_t final_pm[64])
 {
-    viterbi_traceback(252u, final_pm, dec_buf, out_bits, 0);
-    uint8_t mac_hdr[24];
-    int svc_err = 0;
-    if (descramble_prefix_check(out_bits, mac_hdr, &svc_err) != 0) return -1;
-    if (!ofdm_check_falcon_mac_hdr(mac_hdr, 24u)) {
-        /* Allow salvage past bit 252 when SERVICE is clean and either SA or BSSID
-         * still matches Falcon's 48-bit identity (single bit error in the other copy
-         * or FC byte); non-Falcon Wi-Fi frames still abort immediately. */
-        if (svc_err == 0 &&
-            (memcmp(mac_hdr + 10, g_ofdm_falcon_sa, 6u) == 0 ||
-             memcmp(mac_hdr + 16, g_ofdm_falcon_sa, 6u) == 0)) {
-            return 0;
-        }
-        return (svc_err == 0 && mac_hdr[0] != OFDM_FALCON_FC0) ? -2 : -3;
-    }
+    (void)dec_buf;
+    (void)out_bits;
+    (void)final_pm;
     return 0;
 }
 

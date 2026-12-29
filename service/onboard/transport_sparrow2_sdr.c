@@ -23,7 +23,6 @@
 #define _GNU_SOURCE
 
 #include "falcon_rx_transport.h"
-#include "falcon_core.h"
 #include "fiq1.h"
 #include "iq_cap_safety.h"
 #include "ofdm_types.h"
@@ -534,12 +533,10 @@ static void sp2_on_mpdu(const uint8_t *psdu, size_t len,
                         const ofdm_pkt_meta_t *meta, void *user)
 {
     sp2_worker_cb_t *cb = (sp2_worker_cb_t *)user;
-    if (!meta || !meta->mac_matched) return;
-    if (len < 24u + FALCON_SUBBLOCK_SIZE + 4u) return;
-    size_t pay_len = (len - 24u - 4u) & ~(size_t)(FALCON_SUBBLOCK_SIZE - 1u);
-    if (pay_len == 0 || pay_len > SP2_OUT_MAX_BYTES) return;
-    memcpy(cb->pay, psdu + 24u, pay_len);
-    cb->pay_len = pay_len;
+    (void)meta;
+    if (!psdu || len < 28u || len > SP2_OUT_MAX_BYTES) return;
+    memcpy(cb->pay, psdu, len);
+    cb->pay_len = len;
     cb->got_mpdu = 1;
 }
 
@@ -557,7 +554,7 @@ static void *sp2_worker_thread(void *arg)
     memset(&cfg, 0, sizeof(cfg));
     cfg.phy_mode = OFDM_PHY_AUTO;
     cfg.ant_sel = (s->forced_ant >= 0) ? s->forced_ant : OFDM_ANT_BEST;
-    cfg.mac_filter = 1;
+    cfg.mac_filter = 0;
     cfg.on_mpdu = sp2_on_mpdu;
     cfg.user = &cb;
     cfg.ant_shared = s->ant_shared;
@@ -1120,7 +1117,7 @@ static void *sp2_usb_feeder_thread(void *arg)
     sq_cfg.phy_mode = OFDM_PHY_AUTO;
     /* Per-burst 4-ant non-clipping diversity in auto mode; explicit single-ant lock otherwise. */
     sq_cfg.ant_sel = (s->forced_ant >= 0) ? s->forced_ant : OFDM_ANT_AUTO;
-    sq_cfg.mac_filter = 1;
+    sq_cfg.mac_filter = 0;
     sq_cfg.ant_shared = s->ant_shared;
     ofdm_rx_t *sq_rx = ofdm_rx_create(&sq_cfg);
     if (!u || !fbuf || !sq_rx) {
@@ -1350,7 +1347,7 @@ static void *sp2_fiq_feeder_thread(void *arg)
     memset(&sq_cfg, 0, sizeof(sq_cfg));
     sq_cfg.phy_mode = OFDM_PHY_AUTO;
     sq_cfg.ant_sel = (s->forced_ant >= 0) ? s->forced_ant : OFDM_ANT_AUTO;
-    sq_cfg.mac_filter = 1;
+    sq_cfg.mac_filter = 0;
     sq_cfg.ant_shared = s->ant_shared;
     ofdm_rx_t *sq_rx = ofdm_rx_create(&sq_cfg);
     if (!buf || !sq_rx) {

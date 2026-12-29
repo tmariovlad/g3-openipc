@@ -1,10 +1,9 @@
 /*
- * ofdm_rx.c — Top-level zero-alloc-per-packet 10 MHz OFDM receiver + Stage E Falcon MAC filter.
+ * ofdm_rx.c — Top-level zero-alloc-per-packet 10 MHz OFDM receiver.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 #include "ofdm_internal.h"
-#include "falcon_link.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -27,17 +26,6 @@ static uint32_t crc32_ieee(const uint8_t *data, size_t len)
     return ~crc;
 }
 
-int ofdm_check_fcs32(const uint8_t *psdu, size_t len)
-{
-    if (!psdu || len < 4u) return 0;
-    uint32_t calc = crc32_ieee(psdu, len - 4u);
-    uint32_t rx = (uint32_t)psdu[len - 4u]
-                | ((uint32_t)psdu[len - 3u] << 8)
-                | ((uint32_t)psdu[len - 2u] << 16)
-                | ((uint32_t)psdu[len - 1u] << 24);
-    return calc == rx;
-}
-
 int ofdm_check_falcon_mac_hdr(const uint8_t *psdu, size_t len)
 {
     if (!psdu || len < 24u) return 0;
@@ -47,19 +35,15 @@ int ofdm_check_falcon_mac_hdr(const uint8_t *psdu, size_t len)
     return 1;
 }
 
-static int ofdm_check_falcon_mac_loose(const uint8_t *psdu, size_t len)
+int ofdm_check_fcs32(const uint8_t *psdu, size_t len)
 {
-    if (!psdu || len < 24u) return 0;
-    return (memcmp(psdu + 10, g_ofdm_falcon_sa, 6u) == 0 ||
-            memcmp(psdu + 16, g_ofdm_falcon_sa, 6u) == 0) ? 1 : 0;
-}
-
-static int sbi_subblock_strict_ok(const uint8_t *sb)
-{
-    falcon_sbi_hdr_t hdr;
-    if (falcon_sbi_validate_subblock(sb, &hdr, NULL) != 0) return 0;
-    if (hdr.stream_id > FALCON_STREAM_MSP) return 0;
-    return 1;
+    if (!psdu || len < 4u) return 0;
+    uint32_t calc = crc32_ieee(psdu, len - 4u);
+    uint32_t rx = (uint32_t)psdu[len - 4u]
+                | ((uint32_t)psdu[len - 3u] << 8)
+                | ((uint32_t)psdu[len - 2u] << 16)
+                | ((uint32_t)psdu[len - 1u] << 24);
+    return calc == rx;
 }
 
 void ofdm_stats_merge(ofdm_stage_stats_t *dst, const ofdm_stage_stats_t *src)
@@ -110,7 +94,7 @@ ofdm_rx_t *ofdm_rx_create(const ofdm_cfg_t *cfg)
     } else {
         rx->cfg.phy_mode = OFDM_PHY_AUTO;
         rx->cfg.ant_sel = OFDM_ANT_BEST;
-        rx->cfg.mac_filter = 1;
+        rx->cfg.mac_filter = 0;
     }
     rx->ant_sel2 = -1;
     return rx;
@@ -536,7 +520,7 @@ static int decode_burst_core(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q
         if (rx->stats.lsig_ok > prev_lsig_ok) {
             int32_t total_cfo = pre_shift_hz + meta.cfo_hz;
             /* One-time Burst #1 retry if discovery revealed a large uncentered LO offset. */
-            if (!did_retry && pre_shift_hz == 0 && !rx->last_mac_reject &&
+            if (!did_retry && pre_shift_hz == 0 &&
                 (total_cfo > 150000 || total_cfo < -150000) &&
                 (sync_rc != 0 || !ofdm_check_fcs32(rx->psdu, meta.psdu_len))) {
                 rx->tracked_cfo_hz = total_cfo;
@@ -576,7 +560,6 @@ static int decode_burst_core(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q
                 did_retry = 1;
                 continue;
             }
-            if (rx->last_mac_reject) break;
         } else if (sync_rc != 0) {
             rx->cfo_miss_streak++;
             if (rx->have_tracked_cfo && rx->cfo_miss_streak >= 16u) {
@@ -589,7 +572,7 @@ static int decode_burst_core(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q
     }
 
     rx->defer_hdd = 0;
-    if (sync_rc != 0) return rx->last_mac_reject ? -3 : -1;
+    if (sync_rc != 0) return -1;
     *meta_out = meta;
     *fcs_ok_out = ofdm_check_fcs32(rx->psdu, meta.psdu_len);
     return 0;
@@ -599,62 +582,15 @@ static void publish_mpdu(ofdm_rx_t *rx, const uint8_t *psdu, size_t len,
                          ofdm_pkt_meta_t *meta, uint8_t ant_used, int fcs_ok)
 {
     meta->ant_used = ant_used;
-    const uint64_t t_mac = ofdm_now_ns();
-    if (fcs_ok) rx->stats.fcs_ok++;
-    else rx->stats.fcs_bad++;
-    meta->mac_matched = (uint8_t)ofdm_check_falcon_mac_hdr(psdu, len);
+    meta->mac_matched = 0;
     if (fcs_ok) {
-        if (meta->mac_matched) rx->stats.pkts_mac_ok++;
-        else rx->stats.pkts_mac_drop++;
-        rx->stats.ns_mac += ofdm_now_ns() - t_mac;
-        if (rx->cfg.on_mpdu && (!rx->cfg.mac_filter || meta->mac_matched)) {
-            rx->cfg.on_mpdu(psdu, len, meta, rx->cfg.user);
-        }
-        return;
-    }
-
-    /* fcs_bad per-subblock CRC16 salvage: inspect strictly 256-byte aligned SBI slots
-     * inside the payload and zero out any corrupt slot before invoking on_mpdu. */
-    size_t valid_sbs = 0;
-    uint8_t clean_buf[OFDM_MAX_PSDU_BYTES + 16];
-    const int have_pay = (len >= 24u + FALCON_SUBBLOCK_SIZE + 4u && len <= sizeof(clean_buf));
-    size_t n_sbs = have_pay ? ((len - 24u - 4u) / FALCON_SUBBLOCK_SIZE) : 0u;
-    if (have_pay) {
-        memcpy(clean_buf, psdu, 24u);
-        for (size_t i = 0; i < n_sbs; i++) {
-            const uint8_t *sb = psdu + 24u + i * FALCON_SUBBLOCK_SIZE;
-            uint8_t *dst = clean_buf + 24u + i * FALCON_SUBBLOCK_SIZE;
-            if (sbi_subblock_strict_ok(sb)) {
-                memcpy(dst, sb, FALCON_SUBBLOCK_SIZE);
-                valid_sbs++;
-            } else {
-                memset(dst, 0, FALCON_SUBBLOCK_SIZE);
-            }
-        }
-        size_t tail_off = 24u + n_sbs * FALCON_SUBBLOCK_SIZE;
-        if (tail_off < len) memcpy(clean_buf + tail_off, psdu + tail_off, len - tail_off);
-    }
-
-    const int loose_mac = ofdm_check_falcon_mac_loose(psdu, len);
-    const int accept_salvage = have_pay && valid_sbs > 0 &&
-                               (meta->mac_matched || loose_mac || valid_sbs >= 2u);
-    if (accept_salvage) {
-        meta->mac_matched = 1u;
+        rx->stats.fcs_ok++;
         rx->stats.pkts_mac_ok++;
-        rx->stats.fcs_bad_salvaged += (uint64_t)valid_sbs;
-        rx->stats.ns_mac += ofdm_now_ns() - t_mac;
-        if (rx->cfg.on_mpdu) {
-            rx->cfg.on_mpdu(clean_buf, len, meta, rx->cfg.user);
-        }
-        return;
+    } else {
+        rx->stats.fcs_bad++;
     }
-
-    if (meta->mac_matched) rx->stats.pkts_mac_ok++;
-    else rx->stats.pkts_mac_drop++;
-    rx->stats.ns_mac += ofdm_now_ns() - t_mac;
-    /* Do not deliver fcs_bad MPDUs with 0 valid SBI subblocks (saves downstream CPU). */
-    if (!rx->cfg.mac_filter && rx->cfg.on_mpdu && (!have_pay || valid_sbs > 0)) {
-        rx->cfg.on_mpdu(have_pay ? clean_buf : psdu, len, meta, rx->cfg.user);
+    if (fcs_ok && rx->cfg.on_mpdu) {
+        rx->cfg.on_mpdu(psdu, len, meta, rx->cfg.user);
     }
 }
 
@@ -718,7 +654,6 @@ static int decode_burst_mrc(ofdm_rx_t *rx,
         rx->cfo_miss_streak = 0;
     }
     meta.cfo_hz = total_cfo;
-    if (rx->last_mac_reject) return -3;
     rx->stats.mrc_fast_retries++;
     if (sync_rc != 0) return -1;
     *meta_out = meta;
@@ -756,7 +691,6 @@ int ofdm_rx_decode_burst_div(ofdm_rx_t *rx,
      * to coherent 2-ant MRC. */
     const int defer1 = (rx->last_mcs >= 3u && rx->last_pa_compressed) ? 0 : 1;
     int rc1 = decode_burst_core(rx, i1, q1, n_raw, &m1, &fcs1, defer1);
-    if (rc1 == -3) return -1;
 
     if (rc1 == 0 && fcs1) {
         publish_mpdu(rx, rx->psdu, m1.psdu_len, &m1, ant1, 1);
@@ -795,22 +729,12 @@ int ofdm_rx_decode_burst_div(ofdm_rx_t *rx,
     if (mrc_eligible) {
         rcm = decode_burst_mrc(rx, i1, q1, i2, q2, n_raw, primary_lsig_ok, &mm, &fcs_m);
     }
-    const int mrc_attempted = (mrc_eligible && rcm != -2 && rcm != -3);
+    const int mrc_attempted = (mrc_eligible && rcm != -2);
     const uint64_t dm_mrc_fast = rx->stats.mrc_fast_retries - pre.mrc_fast_retries;
     const ofdm_stage_stats_t postm = rx->stats;
     const uint64_t dm_res = postm.ns_resample - pre.ns_resample;
     const uint64_t dm_fft = postm.ns_fft_eq - pre.ns_fft_eq;
     const uint64_t dm_vit = postm.ns_viterbi - pre.ns_viterbi;
-
-    if (rcm == -3) {
-        /* MRC decoded a clean non-Falcon frame (MAC filter drop): no retry counters,
-         * no secondary fallback. */
-        rx->stats = postm;
-        rx->stats.ns_resample += d1_res;
-        rx->stats.ns_fft_eq += d1_fft;
-        rx->stats.ns_viterbi += d1_vit;
-        return -1;
-    }
 
     if (rcm == 0 && fcs_m) {
         rx->stats = postm;
@@ -882,38 +806,10 @@ int ofdm_rx_decode_burst_div(ofdm_rx_t *rx,
     }
 
     if (rc1 == 0 || rcm == 0 || rc2 == 0) {
-        /* Merge intact CRC16-verified 256B SBI subblocks across primary, MRC, and secondary
-         * candidates on fcs_bad bursts; zero out any slot where all candidates failed CRC16. */
         const uint8_t *base_psdu = (rc1 == 0) ? psdu1 : (rc2 == 0) ? rx->psdu : psdu_m;
         size_t base_len = (rc1 == 0) ? len1 : (rc2 == 0) ? m2.psdu_len : len_m;
         ofdm_pkt_meta_t base_meta = (rc1 == 0) ? m1 : (rc2 == 0) ? m2 : mm;
         uint8_t base_ant = (rc1 == 0) ? ant1 : (rc2 == 0) ? ant2 : ant1;
-        uint8_t merged[OFDM_MAX_PSDU_BYTES + 16];
-        if (base_len > 0 && base_len <= sizeof(merged)) {
-            memcpy(merged, base_psdu, base_len);
-            if (!ofdm_check_falcon_mac_loose(merged, base_len)) {
-                if (rc2 == 0 && m2.psdu_len == base_len && ofdm_check_falcon_mac_loose(rx->psdu, base_len))
-                    memcpy(merged, rx->psdu, 24u);
-                else if (rcm == 0 && len_m == base_len && ofdm_check_falcon_mac_loose(psdu_m, base_len))
-                    memcpy(merged, psdu_m, 24u);
-            }
-            if (base_len >= 24u + FALCON_SUBBLOCK_SIZE + 4u) {
-                size_t n_sbs = (base_len - 24u - 4u) / FALCON_SUBBLOCK_SIZE;
-                for (size_t i = 0; i < n_sbs; i++) {
-                    size_t off = 24u + i * FALCON_SUBBLOCK_SIZE;
-                    if (sbi_subblock_strict_ok(merged + off)) continue;
-                    if (rcm == 0 && len_m == base_len && sbi_subblock_strict_ok(psdu_m + off)) {
-                        memcpy(merged + off, psdu_m + off, FALCON_SUBBLOCK_SIZE);
-                    } else if (rc2 == 0 && m2.psdu_len == base_len && sbi_subblock_strict_ok(rx->psdu + off)) {
-                        memcpy(merged + off, rx->psdu + off, FALCON_SUBBLOCK_SIZE);
-                    } else if (rc1 == 0 && len1 == base_len && sbi_subblock_strict_ok(psdu1 + off)) {
-                        memcpy(merged + off, psdu1 + off, FALCON_SUBBLOCK_SIZE);
-                    } else {
-                        memset(merged + off, 0, FALCON_SUBBLOCK_SIZE);
-                    }
-                }
-            }
-        }
         if (rc1 == 0) {
             rx->stats = post1;
             rx->stats.mrc_fast_retries += dm_mrc_fast;
@@ -939,8 +835,8 @@ int ofdm_rx_decode_burst_div(ofdm_rx_t *rx,
             rx->stats.ns_fft_eq += d1_fft + d2_fft;
             rx->stats.ns_viterbi += d1_vit + d2_vit;
         }
-        if (base_len > 0 && base_len <= sizeof(merged)) {
-            publish_mpdu(rx, merged, base_len, &base_meta, base_ant, 0);
+        if (base_len > 0) {
+            publish_mpdu(rx, base_psdu, base_len, &base_meta, base_ant, 0);
         }
         return 0;
     }
@@ -1082,7 +978,6 @@ static int decode_burst_mrc4(ofdm_rx_t *rx, const int8_t *raw_iq8x4, size_t n_ra
         rx->cfo_miss_streak = 0;
     }
     meta.cfo_hz = total_cfo;
-    if (rx->last_mac_reject) return -3;
     rx->stats.mrc_fast_retries++;
     if (sync_rc != 0) return -1;
     *meta_out = meta;
@@ -1104,7 +999,6 @@ int ofdm_rx_decode_burst_div4(ofdm_rx_t *rx,
     int fcs1 = 0;
     const int defer1 = (rx->last_mcs >= 3u && rx->last_pa_compressed) ? 0 : 1;
     int rc1 = decode_burst_core(rx, i1, q1, n_raw, &m1, &fcs1, defer1);
-    if (rc1 == -3) return -1;
 
     if (rc1 == 0 && fcs1) {
         publish_mpdu(rx, rx->psdu, m1.psdu_len, &m1, ant1, 1);
@@ -1140,20 +1034,13 @@ int ofdm_rx_decode_burst_div4(ofdm_rx_t *rx,
         rcm = decode_burst_mrc4(rx, raw_iq8x4, n_raw, ant1, ant2, primary_lsig_ok,
                                 &have_ant2, &mm, &fcs_m);
     }
-    const int mrc_attempted = (mrc_eligible && rcm != -2 && rcm != -3);
+    const int mrc_attempted = (mrc_eligible && rcm != -2);
     const uint64_t dm_mrc_fast = rx->stats.mrc_fast_retries - pre.mrc_fast_retries;
     const ofdm_stage_stats_t postm = rx->stats;
     const uint64_t dm_res = postm.ns_resample - pre.ns_resample;
     const uint64_t dm_fft = postm.ns_fft_eq - pre.ns_fft_eq;
     const uint64_t dm_vit = postm.ns_viterbi - pre.ns_viterbi;
 
-    if (rcm == -3) {
-        rx->stats = postm;
-        rx->stats.ns_resample += d1_res;
-        rx->stats.ns_fft_eq += d1_fft;
-        rx->stats.ns_viterbi += d1_vit;
-        return -1;
-    }
 
     if (rcm == 0 && fcs_m) {
         rx->stats = postm;
@@ -1231,32 +1118,6 @@ int ofdm_rx_decode_burst_div4(ofdm_rx_t *rx,
         size_t base_len = (rc1 == 0) ? len1 : (rc2 == 0) ? m2.psdu_len : len_m;
         ofdm_pkt_meta_t base_meta = (rc1 == 0) ? m1 : (rc2 == 0) ? m2 : mm;
         uint8_t base_ant = (rc1 == 0) ? ant1 : (rc2 == 0) ? ant2 : ant1;
-        uint8_t merged[OFDM_MAX_PSDU_BYTES + 16];
-        if (base_len > 0 && base_len <= sizeof(merged)) {
-            memcpy(merged, base_psdu, base_len);
-            if (!ofdm_check_falcon_mac_loose(merged, base_len)) {
-                if (rc2 == 0 && m2.psdu_len == base_len && ofdm_check_falcon_mac_loose(rx->psdu, base_len))
-                    memcpy(merged, rx->psdu, 24u);
-                else if (rcm == 0 && len_m == base_len && ofdm_check_falcon_mac_loose(psdu_m, base_len))
-                    memcpy(merged, psdu_m, 24u);
-            }
-            if (base_len >= 24u + FALCON_SUBBLOCK_SIZE + 4u) {
-                size_t n_sbs = (base_len - 24u - 4u) / FALCON_SUBBLOCK_SIZE;
-                for (size_t i = 0; i < n_sbs; i++) {
-                    size_t off = 24u + i * FALCON_SUBBLOCK_SIZE;
-                    if (sbi_subblock_strict_ok(merged + off)) continue;
-                    if (rcm == 0 && len_m == base_len && sbi_subblock_strict_ok(psdu_m + off)) {
-                        memcpy(merged + off, psdu_m + off, FALCON_SUBBLOCK_SIZE);
-                    } else if (rc2 == 0 && m2.psdu_len == base_len && sbi_subblock_strict_ok(rx->psdu + off)) {
-                        memcpy(merged + off, rx->psdu + off, FALCON_SUBBLOCK_SIZE);
-                    } else if (rc1 == 0 && len1 == base_len && sbi_subblock_strict_ok(psdu1 + off)) {
-                        memcpy(merged + off, psdu1 + off, FALCON_SUBBLOCK_SIZE);
-                    } else {
-                        memset(merged + off, 0, FALCON_SUBBLOCK_SIZE);
-                    }
-                }
-            }
-        }
         if (rc1 == 0) {
             rx->stats = post1;
             rx->stats.mrc_fast_retries += dm_mrc_fast;
@@ -1282,8 +1143,8 @@ int ofdm_rx_decode_burst_div4(ofdm_rx_t *rx,
             rx->stats.ns_fft_eq += d1_fft + d2_fft;
             rx->stats.ns_viterbi += d1_vit + d2_vit;
         }
-        if (base_len > 0 && base_len <= sizeof(merged)) {
-            publish_mpdu(rx, merged, base_len, &base_meta, base_ant, 0);
+        if (base_len > 0) {
+            publish_mpdu(rx, base_psdu, base_len, &base_meta, base_ant, 0);
         }
         return 0;
     }
