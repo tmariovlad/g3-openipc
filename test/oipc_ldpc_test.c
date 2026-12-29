@@ -165,7 +165,7 @@ static void run_fer(FILE *f, unsigned code, double ebn0, unsigned words, unsigne
         const uint8_t *b = sent[w % have];
         for (uint32_t i = 0; i < p.n_avbits; i++) {
             const double y = ((b[i / 8u] >> (i % 8u) & 1 ? 1.0 : -1.0) + sigma * gauss()) * gain;
-            llr[i] = (int8_t)lrint(y > 7.0 ? 7.0 : y < -7.0 ? -7.0 : y);
+            llr[i] = (int8_t)lrint(y > 127.0 ? 127.0 : y < -128.0 ? -128.0 : y); /* the decoder clips at 7 */
         }
         ofdm_ldpc_stats_t st;
         const int rc = decode(&p, llr, out, max_iter, &st), wrong = memcmp(out, data[w % have], p.n_pld / 8u) != 0;

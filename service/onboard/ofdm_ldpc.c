@@ -162,9 +162,10 @@ static const uint8_t  k_rows[4] = {12u, 8u, 6u, 4u};
 static const uint8_t  k_den[4] = {2u, 3u, 4u, 6u};
 
 /* The NEON code keeps every column twice as long as it is: z values in the turn the last row left them in, and the
- * same values again, so that the next row reads its turn as one run of bytes. There are two such buffers for a column
- * and each row writes the one it does not read. A column of odd weight ends an iteration in the other buffer, so
- * even and odd iterations have offsets of their own. */
+ * same values again, so that the next row reads its turn as one run of bytes. The lanes beyond z in the last vector of
+ * a row are then lanes 0, 1 and so on once more, in the columns and in the messages, and need no care. There are two
+ * such buffers for a column and each row writes the one it does not read. A column of odd weight ends an iteration in
+ * the other buffer, so even and odd iterations have offsets of their own. */
 #define LDPC_LANES    96u   /* z rounded up to whole vectors, at most */
 #define LDPC_STRIDE   192u  /* bytes of one column buffer */
 #define LDPC_BUFFERS  (2u * LDPC_COLS * LDPC_STRIDE)
@@ -272,16 +273,13 @@ static int8_t soft_one(int8_t v) { return (int8_t)(-LLR_SCALE * (v > 7 ? 7 : v <
 /* every row weight of the twelve tables */
 #define LDPC_FOR_DEG(X) X(7) X(8) X(11) X(14) X(15) X(19) X(20) X(21) X(22)
 
-/* The lanes beyond z in the last vector of a column carry leftovers that nothing may look at. */
 LDPC_INLINE int row_holds_n(const ldpc_edge_t *e, const unsigned odd_it, const unsigned z, const int8_t *col, const unsigned deg)
 {
-    static const uint8_t lane[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
     const int8_t *from[LDPC_MAX_DEG];
     LDPC_UNROLL for (unsigned j = 0; j < deg; j++) from[j] = col + e[j].check[odd_it];
     for (unsigned i = 0; i < z; i += 16u) {
         int8x16_t odd = vld1q_s8(from[0] + i);
         LDPC_UNROLL for (unsigned j = 1; j < deg; j++) odd = veorq_s8(odd, vld1q_s8(from[j] + i));
-        if (z - i < 16u) odd = vandq_s8(odd, vreinterpretq_s8_u8(vcltq_u8(vld1q_u8(lane), vdupq_n_u8((uint8_t)(z - i)))));
         if (vminvq_s8(odd) < 0) return 0;
     }
     return 1;
@@ -316,9 +314,7 @@ LDPC_INLINE void row_n(const ldpc_edge_t *e, const unsigned odd_it, const unsign
         from[j] = col + e[j].from[odd_it];
         to[j] = col + e[j].to[odd_it];
     }
-    /* From the end, because the lanes beyond z of the last vector fall on the first ones of the repetition. */
-    for (size_t i = ((z - 1u) & ~15u) + 16u; i; ) {
-        i -= 16u;
+    for (size_t i = 0; i < z; i += 16u) {
         int8_t *const m0 = msg + (i / 32u) * 32u * deg + i % 32u;
         int8x16_t t[LDPC_MAX_DEG];
         t[0] = vqsubq_s8(vld1q_s8(from[0] + i), vld1q_s8(m0));
@@ -380,7 +376,7 @@ static int decode_word(const ldpc_code_t *k, int8_t *v, unsigned max_iter, uint3
         int8_t *to = col + k->home[0][c];
         copy_over(to, v + c * z + turn, z - turn);
         copy_over(to + z - turn, v + c * z, turn);
-        copy_over(to + z, to, z);
+        copy_over(to + z, to, z); /* its last vector reads what its first one wrote */
     }
     for (; !checks_hold(k, it & 1u, col); it++) {
         if (it == max_iter) return 0;
