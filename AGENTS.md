@@ -41,4 +41,4 @@ bash test/host-tests.sh
 ```
 
 Needs `cc`, `g++`, `python3` with numpy, `libsodium` and `libpcap` headers. With clang and lld the radio hook's
-image is built and checked too; without them the test says that it was skipped.
+image is built and checked too; without them the test says that it was skipped, and fails if `CI` is set.

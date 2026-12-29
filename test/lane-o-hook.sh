@@ -31,7 +31,10 @@ python3 test/oipc_hook_image_test.py
 
 rc=0
 bash tools/build_hook.sh "$work" || rc=$?
-if [ "$rc" = 77 ]; then
+if [ "$rc" = 77 ] && [ -n "${CI:-}" ]; then
+  echo "FAIL: the image was not built, and CI has to build it (needs clang, lld and llvm)" >&2
+  exit 1
+elif [ "$rc" = 77 ]; then
   echo "lane-o-hook: SKIPPED the image itself: it was not compiled, linked or measured here (needs clang and lld)"
 elif [ "$rc" != 0 ]; then
   exit "$rc"
