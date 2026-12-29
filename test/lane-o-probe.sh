@@ -21,11 +21,12 @@
 #   OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_INTERVAL=0 ... sh tools/usb_probe.sh --duration 1 --log "$work/zero_int.log"
 #   OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_INTERVAL=1 OIPC_PROBE_WATCHDOG_GRACE=1 ... sh tools/usb_probe.sh --host --duration 2 --log "$work/sigkill.log" (then kill -9)
 #   OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_TEST_HANG=1 OIPC_PROBE_INTERVAL=1 OIPC_PROBE_WATCHDOG_GRACE=1 ... sh tools/usb_probe.sh --host --duration 2 --log "$work/watchdog_live.log"
+#   OIPC_PROBE_TEST_READ_SLEEP=5 OIPC_PROBE_HOLD_INTERVAL=1 OIPC_PROBE_WATCHDOG_GRACE=1 ... sh tools/usb_probe.sh --host --duration 1 --log "$work/hold_stall.log"
 #   sh tools/usb_probe.sh --duration 5 --log "$work/detach.log"   (detach / HUP)
 #   sh tools/usb_probe.sh --duration 1 --log "$work/miss.log"     (detach refusal, missing typec)
 set -euo pipefail
 
-unset OIPC_PROBE_TEST_HANG OIPC_PROBE_TEST_PROC_START_PID OIPC_PROBE_OTG_READ
+unset OIPC_PROBE_TEST_HANG OIPC_PROBE_TEST_PROC_START_PID OIPC_PROBE_OTG_READ OIPC_PROBE_TEST_READ_SLEEP
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
@@ -432,6 +433,46 @@ done
 }
 grep -q 'watchdog: forced restore otg_state peripheral (write 1)' "$work/sigkill.log"
 unset OIPC_PROBE_WATCHDOG_GRACE
+
+setup_sysfs one
+export OIPC_PROBE_TEST_READ_SLEEP=5
+export OIPC_PROBE_WATCHDOG_GRACE=1
+export OIPC_PROBE_HOLD_INTERVAL=1
+$PROBE --host --duration 1 --log "$work/hold_stall.log" &
+hold_stall_pid=$!
+hold_stall_restored=0
+for _ in $(seq 1 80); do
+	if [ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state" 2>/dev/null || echo -)" = "1" ]; then
+		hold_stall_restored=1
+		break
+	fi
+	sleep 0.1
+done
+[ "$hold_stall_restored" -eq 1 ] || {
+	echo "watchdog did not restore otg_state before stalled holder hold completed" >&2
+	exit 1
+}
+sleep 6
+[ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state")" = "1" ] || {
+	echo "stalled holder rewrote otg_state to host after watchdog restore" >&2
+	exit 1
+}
+if ! wait "$hold_stall_pid"; then
+	hold_stall_status=$?
+else
+	hold_stall_status=0
+fi
+[ "$hold_stall_status" -eq 0 ] || {
+	echo "expected stalled-holder probe normal exit 0, got $hold_stall_status" >&2
+	exit 1
+}
+unset OIPC_PROBE_TEST_READ_SLEEP OIPC_PROBE_WATCHDOG_GRACE
+
+if $PROBE --host --duration 0 --log "$work/host_zero.log" 2>"$work/host_zero.err"; then
+	echo "expected failure for --host with --duration 0" >&2
+	exit 1
+fi
+grep -q 'invalid --host with --duration 0' "$work/host_zero.err"
 
 unset OIPC_TYPEC_USB
 setup_sysfs two

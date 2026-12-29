@@ -76,7 +76,7 @@ power-cycle before ADB returns.
 |----------|---------|
 | `OIPC_SYS_CLASS` | `/sys/class` |
 | `OIPC_USB_DEVICES` | `/sys/bus/usb/devices` |
-| `OIPC_TYPEC_USB` | auto: sole `typec_usb_* /typec_usb` dir |
+| `OIPC_TYPEC_USB` | auto: sole `typec_usb_*/typec_usb` dir |
 | `OIPC_PROBE_FOREGROUND` | set to any non-empty value to stay in foreground (tests) |
 | `OIPC_PROBE_INTERVAL` | seconds between log samples (default 5; must not be 0) |
 | `OIPC_PROBE_HOLD_INTERVAL` | seconds between host rewrites in `--host` mode (default 1) |

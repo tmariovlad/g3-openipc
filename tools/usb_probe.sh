@@ -11,7 +11,7 @@
 # background PID and the child survives HUP; sampling ends on a wall-clock
 # deadline from /proc/uptime so a slow finishing tool is not cut off by the
 # watchdog; an independent watchdog caps host duration and restores peripheral
-# even if the main process was SIGKILLed or the kill -TERM to it failed.
+# even if the main process was SIGKILLed.
 #
 # Assumed (from sibling-model static analysis in project notes, NOT live on G3 1600):
 #   - External Type-C stack exposes .../typec_usb_{0}/typec_usb/{otg_state,...}.
@@ -98,6 +98,10 @@ if ! HOLD_INTERVAL=$(parse_uinteger "$HOLD_INTERVAL" 2>/dev/null); then
 fi
 if [ "$HOLD_INTERVAL" -eq 0 ]; then
 	echo "invalid OIPC_PROBE_HOLD_INTERVAL: 0" >&2
+	exit 2
+fi
+if [ "$HOST_MODE" -eq 1 ] && [ "$DURATION" -eq 0 ]; then
+	echo "invalid --host with --duration 0" >&2
 	exit 2
 fi
 if ! WATCHDOG_GRACE=$(parse_uinteger "$WATCHDOG_GRACE" 2>/dev/null); then
@@ -192,10 +196,40 @@ watchdog_stop() {
 	fi
 }
 
+_pid_gone() {
+	# _pid_gone PID — wait until PID is not running or bound elapsed.
+	_pg=$1
+	_pg_i=0
+	while [ "$_pg_i" -lt 30 ]; do
+		if kill -0 "$_pg" 2>/dev/null; then
+			sleep 0.1 || true
+			_pg_i=$((_pg_i + 1))
+		else
+			return 0
+		fi
+	done
+	return 1
+}
+
 holder_stop() {
+	_hs=
 	if [ -n "$HOLDER_PID" ]; then
-		kill -TERM "$HOLDER_PID" 2>/dev/null || true
-		wait "$HOLDER_PID" 2>/dev/null || true
+		_hs=$HOLDER_PID
+	elif [ -n "$HOLDER_PID_FILE" ] && [ -r "$HOLDER_PID_FILE" ]; then
+		_hs=$(read_sf "$HOLDER_PID_FILE")
+		case "$_hs" in
+		'' | *[!0-9]*) _hs= ;;
+		esac
+	fi
+	if [ -n "$_hs" ]; then
+		kill -TERM "$_hs" 2>/dev/null || true
+		if ! _pid_gone "$_hs"; then
+			kill -KILL "$_hs" 2>/dev/null || true
+			_pid_gone "$_hs" || true
+		fi
+		if [ -n "$HOLDER_PID" ] && [ "$_hs" = "$HOLDER_PID" ]; then
+			wait "$HOLDER_PID" 2>/dev/null || true
+		fi
 		HOLDER_PID=
 	fi
 	if [ -n "$HOLDER_PID_FILE" ] && [ -f "$HOLDER_PID_FILE" ]; then
@@ -221,6 +255,9 @@ if [ -n "${OIPC_PROBE_TEST_PROC_START_PID:-}" ]; then
 fi
 
 read_otg_state() {
+	if [ -n "${OIPC_PROBE_TEST_READ_SLEEP:-}" ]; then
+		sleep "$OIPC_PROBE_TEST_READ_SLEEP" 2>/dev/null || sleep "$OIPC_PROBE_TEST_READ_SLEEP" || true
+	fi
 	if [ -n "${OIPC_PROBE_OTG_READ:-}" ] && [ -r "$OIPC_PROBE_OTG_READ" ]; then
 		read_sf "$OIPC_PROBE_OTG_READ"
 	else
@@ -258,13 +295,12 @@ watchdog_start() {
 			'' | *[!0-9]*) ;;
 			*)
 				kill -TERM "$_wd_hp" 2>/dev/null || true
-				wait "$_wd_hp" 2>/dev/null || true
+				if ! _pid_gone "$_wd_hp"; then
+					kill -KILL "$_wd_hp" 2>/dev/null || true
+					_pid_gone "$_wd_hp" || true
+				fi
 				;;
 			esac
-		fi
-		if [ -n "$HOLDER_PID" ]; then
-			kill -TERM "$HOLDER_PID" 2>/dev/null || true
-			wait "$HOLDER_PID" 2>/dev/null || true
 		fi
 		if [ "$HOST_MODE" -eq 1 ] && [ -n "$TYPEC_USB" ]; then
 			if { echo 1 >"$TYPEC_USB/otg_state"; } 2>/dev/null; then
@@ -289,11 +325,17 @@ restore_otg() {
 	fi
 }
 
-on_term() {
+host_shutdown() {
 	holder_stop
-	watchdog_stop
-	log_msg "signal: restoring otg_state"
 	restore_otg
+	if [ "$HOST_ACTIVE" -eq 0 ]; then
+		watchdog_stop
+	fi
+}
+
+on_term() {
+	host_shutdown
+	log_msg "signal: restoring otg_state"
 	exit 143
 }
 
@@ -415,24 +457,6 @@ log_wifi_iw() {
 	rm -f "$tmp"
 }
 
-hold_host() {
-	_hold_last=$1
-	if [ "$HOST_MODE" -ne 1 ] || [ -z "$TYPEC_USB" ]; then
-		echo "$_hold_last"
-		return 0
-	fi
-	_before=$(read_otg_state)
-	if [ -n "$_hold_last" ] && [ "$_before" != "$_hold_last" ]; then
-		log_msg "host hold: otg_state read $_before drifted from post-write $_hold_last, rewrote 2"
-	fi
-	if ! echo 2 >"$TYPEC_USB/otg_state" 2>/dev/null; then
-		log_msg "error: hold host rewrite to otg_state (2) failed"
-		echo "$_hold_last"
-		return 1
-	fi
-	read_otg_state
-}
-
 holder_start() {
 	holder_stop
 	if [ "$HOST_MODE" -ne 1 ] || [ -z "$TYPEC_USB" ]; then
@@ -441,7 +465,36 @@ holder_start() {
 	(
 		trap 'rm -f "$HOLDER_PID_FILE"; exit 0' INT TERM
 		trap '' HUP
-		_hold_last=$(read_otg_state)
+		_hold_last=
+		if [ -r "${LOG}.holdbase" ]; then
+			_hold_last=$(read_sf "${LOG}.holdbase")
+		fi
+		_hold_drift_msg=
+		hold_once() {
+			if [ "$HOST_MODE" -ne 1 ] || [ -z "$TYPEC_USB" ]; then
+				return 0
+			fi
+			if [ "$(uptime_sec)" -ge "$PROBE_END" ]; then
+				return 1
+			fi
+			_before=$(read_otg_state)
+			_hold_drift_msg=
+			if [ -n "$_hold_last" ] && [ "$_before" != "$_hold_last" ]; then
+				_hold_drift_msg="host hold: otg_state read $_before drifted from post-write $_hold_last, rewrote 2"
+			fi
+			if [ "$(uptime_sec)" -ge "$PROBE_END" ]; then
+				return 1
+			fi
+			if ! echo 2 >"$TYPEC_USB/otg_state" 2>/dev/null; then
+				log_msg "error: hold host rewrite to otg_state (2) failed"
+				return 1
+			fi
+			_hold_last=$(read_otg_state)
+			if [ -n "$_hold_drift_msg" ]; then
+				log_msg "$_hold_drift_msg"
+			fi
+			return 0
+		}
 		while [ "$(uptime_sec)" -lt "$PROBE_END" ]; do
 			if ! kill -0 "$MAIN_PID" 2>/dev/null; then
 				exit 0
@@ -453,7 +506,7 @@ holder_start() {
 			if ! kill -0 "$MAIN_PID" 2>/dev/null; then
 				exit 0
 			fi
-			_hold_last=$(hold_host "$_hold_last") || true
+			hold_once || exit 0
 		done
 	) &
 	HOLDER_PID=$!
@@ -535,7 +588,7 @@ fi
 
 TYPEC_USB=$(resolve_typec_usb) || exit 1
 trap '' HUP
-trap 'holder_stop; watchdog_stop; restore_otg' EXIT
+trap 'host_shutdown' EXIT
 trap 'on_term' INT TERM
 
 : >"$LOG" || {
@@ -563,12 +616,12 @@ if [ "$HOST_MODE" -eq 1 ]; then
 		echo "cannot write host to otg_state" >&2
 		exit 1
 	fi
+	_hold_post=$(read_otg_state)
+	printf '%s\n' "$_hold_post" >"${LOG}.holdbase"
 	log_msg "otg_state host write: 2"
 	holder_start
 fi
 probe_loop
-holder_stop
-watchdog_stop
 log_msg "oipc_usb_probe done"
-restore_otg
+host_shutdown
 exit 0
