@@ -28,6 +28,7 @@
 #ifdef __linux__
 #include <sys/prctl.h>
 #endif
+#include <sys/file.h>
 
 #define OIPC_SESSION_KEY_NAME "gs.key"
 #define OIPC_SESSION_LOG_NAME "openipc.log"
@@ -221,6 +222,102 @@ static void read_session_settings(oipc_session_children *ch, oipc_settings *cfg)
 
 static int session_loop(void);
 
+static int g_state_lock_fd = -1;
+
+static int mkdir_one(const char *path)
+{
+    if (mkdir(path, 0755) == 0 || errno == EEXIST) {
+        return 0;
+    }
+    return -1;
+}
+
+static int ensure_parent_dir(const char *file_path)
+{
+    char buf[PATH_MAX];
+    size_t len;
+    char *slash;
+
+    if (snprintf(buf, sizeof buf, "%s", file_path) <= 0) {
+        return -1;
+    }
+    slash = strrchr(buf, '/');
+    if (slash == NULL || slash == buf) {
+        return 0;
+    }
+    *slash = '\0';
+    len = strlen(buf);
+    for (size_t i = 1; i < len; i++) {
+        if (buf[i] != '/') {
+            continue;
+        }
+        buf[i] = '\0';
+        if (mkdir_one(buf) != 0) {
+            return -1;
+        }
+        buf[i] = '/';
+    }
+    return mkdir_one(buf);
+}
+
+#ifndef OIPC_SESSION_TEST_BUILD
+#ifdef __linux__
+static int pid_is_session_supervisor(pid_t pid)
+{
+    char proc_path[64];
+    char buf[512];
+    ssize_t n;
+    int fd;
+
+    if (pid <= 0) {
+        return 0;
+    }
+    if (snprintf(proc_path, sizeof proc_path, "/proc/%d/cmdline", (int)pid) <= 0) {
+        return 0;
+    }
+    fd = open(proc_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return 0;
+    }
+    n = read(fd, buf, sizeof buf - 1u);
+    close(fd);
+    if (n <= 0) {
+        return 0;
+    }
+    {
+        ssize_t arg0_len = 0;
+        const char *base = buf;
+
+        while (arg0_len < n && buf[arg0_len] != '\0') {
+            arg0_len++;
+        }
+        for (ssize_t i = 0; i < arg0_len; i++) {
+            if (buf[i] == '/') {
+                base = &buf[i + 1];
+            }
+        }
+        return strcmp(base, "oipc_session") == 0;
+    }
+}
+#else
+static int pid_is_session_supervisor(pid_t pid)
+{
+    (void)pid;
+    return 0;
+}
+#endif
+#endif /* !OIPC_SESSION_TEST_BUILD */
+
+static void release_state_lock(const char *path)
+{
+    (void)path;
+    if (g_state_lock_fd >= 0) {
+        (void)flock(g_state_lock_fd, LOCK_UN);
+        close(g_state_lock_fd);
+        g_state_lock_fd = -1;
+    }
+}
+
 static int state_file_path(char *out, size_t cap)
 {
     const char *root = getenv("TG_RUN_ROOT");
@@ -251,15 +348,19 @@ static pid_t read_state_pid(const char *path)
     return (pid_t)pid;
 }
 
-static void write_state_pid(const char *path, pid_t pid)
+static int write_state_pid(const char *path, pid_t pid)
 {
-    FILE *f = fopen(path, "w");
+    FILE *f;
 
+    if (ensure_parent_dir(path) != 0) {
+        return -1;
+    }
+    f = fopen(path, "w");
     if (f == NULL) {
-        return;
+        return -1;
     }
     fprintf(f, "pid=%d\n", (int)pid);
-    fclose(f);
+    return fclose(f) == 0 ? 0 : -1;
 }
 
 static void remove_state_file(const char *path)
@@ -280,36 +381,159 @@ static int session_toggle(void)
     if (state_file_path(state_path, sizeof state_path) != 0) {
         return 1;
     }
-    old_pid = read_state_pid(state_path);
-    if (pid_running(old_pid)) {
-        kill(old_pid, SIGTERM);
-        for (int i = 0; i < 100; i++) {
-            if (!pid_running(old_pid)) {
-                break;
+    {
+        int sfd = open(state_path, O_RDWR | O_CLOEXEC);
+        int stop_running = 0;
+
+        if (sfd >= 0) {
+            if (flock(sfd, LOCK_EX | LOCK_NB) != 0) {
+                if (errno == EWOULDBLOCK) {
+                    stop_running = 1;
+                } else {
+                    close(sfd);
+                    sfd = -1;
+                }
+            } else {
+                (void)flock(sfd, LOCK_UN);
+                close(sfd);
+                remove_state_file(state_path);
+                sfd = -1;
             }
-            usleep(50000);
         }
-        if (pid_running(old_pid)) {
-            kill(old_pid, SIGKILL);
+        if (stop_running) {
+            int may_kill = 0;
+
+            old_pid = read_state_pid(state_path);
+            if (pid_running(old_pid)) {
+#ifdef OIPC_SESSION_TEST_BUILD
+                may_kill = 1;
+#else
+                may_kill = pid_is_session_supervisor(old_pid);
+#endif
+            }
+            if (may_kill) {
+                kill(old_pid, SIGTERM);
+                for (int i = 0; i < 100; i++) {
+                    if (!pid_running(old_pid)) {
+                        break;
+                    }
+                    usleep(50000);
+                }
+                if (pid_running(old_pid)) {
+                    kill(old_pid, SIGKILL);
+                }
+            }
+            if (sfd >= 0) {
+                close(sfd);
+            }
+            if (!may_kill) {
+                return 1;
+            }
+            for (int i = 0; i < 200; i++) {
+                int tfd = open(state_path, O_RDWR | O_CLOEXEC);
+
+                if (tfd >= 0 && flock(tfd, LOCK_EX | LOCK_NB) == 0) {
+                    (void)flock(tfd, LOCK_UN);
+                    close(tfd);
+                    remove_state_file(state_path);
+                    break;
+                }
+                if (tfd >= 0) {
+                    close(tfd);
+                }
+                usleep(25000);
+            }
+            return 0;
         }
-        remove_state_file(state_path);
-        return 0;
+        if (sfd >= 0) {
+            close(sfd);
+        }
     }
 
     {
-        pid_t child = fork();
+        int ready_pipe[2] = {-1, -1};
+        pid_t child;
 
+        if (pipe(ready_pipe) != 0) {
+            return 1;
+        }
+        child = fork();
         if (child < 0) {
+            close(ready_pipe[0]);
+            close(ready_pipe[1]);
             return 1;
         }
         if (child > 0) {
-            write_state_pid(state_path, child);
+            char ready = 0;
+
+            close(ready_pipe[1]);
+            for (int i = 0; i < 500; i++) {
+                ssize_t n = read(ready_pipe[0], &ready, 1);
+
+                if (n == 1) {
+                    break;
+                }
+                if (n < 0 && errno != EINTR) {
+                    break;
+                }
+                usleep(10000);
+            }
+            close(ready_pipe[0]);
+            if (ready != 1) {
+                kill(child, SIGKILL);
+                (void)waitpid(child, NULL, 0);
+                return 1;
+            }
+            if (write_state_pid(state_path, child) != 0) {
+                kill(child, SIGKILL);
+                (void)waitpid(child, NULL, 0);
+                return 1;
+            }
             return 0;
         }
+        close(ready_pipe[0]);
         if (setsid() < 0) {
+            close(ready_pipe[1]);
             _exit(1);
         }
-        write_state_pid(state_path, getpid());
+        {
+            char msg[64];
+            int lfd;
+            char ready = 1;
+
+            if (ensure_parent_dir(state_path) != 0) {
+                close(ready_pipe[1]);
+                _exit(1);
+            }
+            lfd = open(state_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+            if (lfd < 0) {
+                close(ready_pipe[1]);
+                _exit(1);
+            }
+            if (flock(lfd, LOCK_EX) != 0) {
+                close(lfd);
+                close(ready_pipe[1]);
+                _exit(1);
+            }
+            g_state_lock_fd = lfd;
+            (void)snprintf(msg, sizeof msg, "pid=%d\n", (int)getpid());
+            if (ftruncate(lfd, 0) != 0) {
+                release_state_lock(state_path);
+                close(ready_pipe[1]);
+                _exit(1);
+            }
+            if (write(lfd, msg, strlen(msg)) < 0) {
+                release_state_lock(state_path);
+                close(ready_pipe[1]);
+                _exit(1);
+            }
+            if (write(ready_pipe[1], &ready, 1) != 1) {
+                release_state_lock(state_path);
+                close(ready_pipe[1]);
+                _exit(1);
+            }
+            close(ready_pipe[1]);
+        }
         _exit(session_loop());
     }
 }
@@ -904,14 +1128,12 @@ static int session_loop(void)
         } else if (ch.channel != last_channel || ch.width_mhz != last_width_mhz || ch.link_id != last_link_id) {
             log_msg("radio settings changed channel=%d width=%d link_id=%u", ch.channel, ch.width_mhz,
                     (unsigned)ch.link_id);
-            kill_child(&ch.radio_pid, SIGTERM);
-            kill_child(&ch.rx_pid, SIGTERM);
+            stop_child_sync(&ch.radio_pid, radio_exit_counter(&ctr, ch.radio_source), 500);
+            stop_child_sync(&ch.rx_pid, &ctr.rx_exits, 500);
             ch.radio_failures = 0;
             ch.rx_failures = 0;
             ch.radio_backoff_until_ms = 0;
             ch.rx_backoff_until_ms = 0;
-            ch.radio_spawn_ms = 0;
-            ch.rx_spawn_ms = 0;
             last_channel = ch.channel;
             last_width_mhz = ch.width_mhz;
             last_link_id = ch.link_id;
@@ -1106,6 +1328,7 @@ static int session_loop(void)
     log_msg("oipc_session stop");
     log_counters(&ctr);
     if (state_file_path(state_path, sizeof state_path) == 0) {
+        release_state_lock(state_path);
         remove_state_file(state_path);
     }
     return 0;

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import re
+import signal
 import sys
 from pathlib import Path
 
@@ -44,6 +45,7 @@ def parse_c_macros(path: Path) -> dict[str, int]:
 
 
 def main() -> int:
+    signal.alarm(180)
     macros = parse_c_macros(HDR)
     mod = json.loads(MOD.read_text(encoding="utf-8"))
     cfg = mod.get("config")

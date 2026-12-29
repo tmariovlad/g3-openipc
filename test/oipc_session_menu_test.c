@@ -8,7 +8,11 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 
 #include "oipc_crypto.h"
 #include "oipc_session.h"
@@ -149,6 +153,22 @@ static void case_begin(const char *name)
     assert(mkdir_p(g_case) == 0);
 }
 
+static int pid_dead(int pid)
+{
+    if (pid <= 0) {
+        return 1;
+    }
+    return kill((pid_t)pid, 0) != 0 && errno == ESRCH;
+}
+
+static int64_t now_ms(void)
+{
+    struct timespec ts;
+
+    assert(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+}
+
 static void env_common(const char *fake_bin, const char *log_path)
 {
     char data[OIPC_TEST_PATH];
@@ -169,6 +189,7 @@ static void env_common(const char *fake_bin, const char *log_path)
     write_key(key_path);
 
     setenv("TG_RUN_DIR", run, 1);
+    setenv("TG_RUN_ROOT", run, 1);
     setenv("TG_DATA_DIR", data, 1);
     setenv("OIPC_USB_DEVICES", usb, 1);
     setenv("OIPC_USB_NODES", nodes, 1);
@@ -217,12 +238,52 @@ static pid_t start_supervisor(void)
 
     assert(pid >= 0);
     if (pid == 0) {
-        if (oipc_session_main(1, argv) != 0) {
-            _exit(1);
-        }
-        _exit(0);
+#ifdef __linux__
+        (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+#endif
+        _exit(oipc_session_main(1, argv));
     }
     return pid;
+}
+
+static int run_toggle(void)
+{
+    char *argv[] = {(char *)"oipc_session", (char *)"toggle", NULL};
+
+    return oipc_session_main(2, argv);
+}
+
+static pid_t read_state_supervisor_pid(void)
+{
+    char path[OIPC_TEST_PATH];
+    FILE *f;
+    long pid = 0;
+
+    path_cat(path, sizeof path, g_case, "/run/openipc/session.state");
+    f = fopen(path, "r");
+    if (f == NULL) {
+        return 0;
+    }
+    if (fscanf(f, "pid=%ld", &pid) != 1) {
+        (void)fscanf(f, "%ld", &pid);
+    }
+    fclose(f);
+    return (pid_t)pid;
+}
+
+static void write_state_pid_file(pid_t pid)
+{
+    char path[OIPC_TEST_PATH];
+    char dir[OIPC_TEST_PATH];
+    FILE *f;
+
+    path_cat(dir, sizeof dir, g_case, "/run/openipc");
+    assert(mkdir_tree(dir) == 0);
+    path_cat(path, sizeof path, g_case, "/run/openipc/session.state");
+    f = fopen(path, "w");
+    assert(f != NULL);
+    fprintf(f, "pid=%d\n", (int)pid);
+    assert(fclose(f) == 0);
 }
 
 static void test_usb_channel_and_link(const char *fake_bin)
@@ -282,6 +343,150 @@ static void test_onboard_forces_10mhz(const char *fake_bin)
     assert(waitpid(sup, NULL, 0) == sup);
 }
 
+static void test_menu_toggle_start_stop(const char *fake_bin)
+{
+    char log_path[OIPC_TEST_PATH];
+    char usb_root[OIPC_TEST_PATH];
+    pid_t sup;
+
+    case_begin("toggle");
+    path_cat(log_path, sizeof log_path, g_case, "/run/sup.log");
+    env_common(fake_bin, log_path);
+    write_config("channel=36\n");
+    path_cat(usb_root, sizeof usb_root, g_case, "/sys/bus/usb/devices");
+    setup_sysfs(usb_root);
+
+    assert(run_toggle() == 0);
+    wait_pid("usb", 8000);
+    sup = read_state_supervisor_pid();
+    assert(sup > 0 && kill(sup, 0) == 0);
+
+    assert(run_toggle() == 0);
+    {
+        int st = 0;
+        for (int i = 0; i < 200; i++) {
+            if (waitpid(sup, &st, WNOHANG) == sup) {
+                break;
+            }
+            usleep(25000);
+        }
+        assert(waitpid(sup, &st, WNOHANG) == sup);
+    }
+}
+
+static void test_menu_stale_pid_not_killed(const char *fake_bin)
+{
+    char log_path[OIPC_TEST_PATH];
+    char usb_root[OIPC_TEST_PATH];
+    pid_t decoy;
+    int st;
+
+    case_begin("stale_pid");
+    path_cat(log_path, sizeof log_path, g_case, "/run/sup.log");
+    env_common(fake_bin, log_path);
+    write_config("channel=36\n");
+    path_cat(usb_root, sizeof usb_root, g_case, "/sys/bus/usb/devices");
+    setup_sysfs(usb_root);
+
+    decoy = fork();
+    assert(decoy >= 0);
+    if (decoy == 0) {
+#ifdef __linux__
+        (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+#endif
+        alarm(120);
+        for (;;) {
+            pause();
+        }
+    }
+
+    write_state_pid_file(decoy);
+    assert(run_toggle() == 0);
+    wait_pid("usb", 8000);
+    assert(kill(decoy, 0) == 0);
+
+    assert(run_toggle() == 0);
+    for (int i = 0; i < 200; i++) {
+        if (pid_dead((int)decoy)) {
+            break;
+        }
+        usleep(25000);
+    }
+    assert(kill(decoy, 0) == 0);
+    kill(decoy, SIGTERM);
+    assert(waitpid(decoy, &st, 0) == decoy);
+}
+
+static void test_radio_settings_restart(const char *fake_bin)
+{
+    char log_path[OIPC_TEST_PATH];
+    char usb_root[OIPC_TEST_PATH];
+    char usb_log_path[OIPC_TEST_PATH];
+    pid_t sup;
+    int first_usb;
+    int second_usb;
+    int first_rx;
+    int second_rx;
+    int64_t restart_begin;
+
+    case_begin("radio_live");
+    path_cat(log_path, sizeof log_path, g_case, "/run/sup.log");
+    env_common(fake_bin, log_path);
+    setenv("OIPC_SESSION_BACKOFF_BASE_MS", "6000", 1);
+    setenv("OIPC_SESSION_BACKOFF_MAX_MS", "30000", 1);
+    setenv("OIPC_SESSION_FAKE_IGNORE_TERM_ROLE", "usb", 1);
+    write_config("channel=36\nwidth_mhz=20\nlink_id=1\n");
+    path_cat(usb_root, sizeof usb_root, g_case, "/sys/bus/usb/devices");
+    setup_sysfs(usb_root);
+
+    sup = start_supervisor();
+    wait_pid("usb", 8000);
+    wait_pid("rx", 8000);
+    first_usb = read_child_pid("usb");
+    first_rx = read_child_pid("rx");
+    assert(first_usb > 0 && first_rx > 0);
+
+    restart_begin = now_ms();
+    write_config("channel=149\nwidth_mhz=40\nlink_id=999\n");
+
+    path_cat(usb_log_path, sizeof usb_log_path, g_case, "/run/child_usb.log");
+    for (int i = 0; i < 200; i++) {
+        second_usb = read_child_pid("usb");
+        second_rx = read_child_pid("rx");
+        if (second_usb > 0 && second_rx > 0 && second_usb != first_usb && second_rx != first_rx &&
+            pid_dead(first_usb) && pid_dead(first_rx)) {
+            char rx_log_path[OIPC_TEST_PATH];
+            char *usb_log;
+            char *rx_log;
+
+            path_cat(rx_log_path, sizeof rx_log_path, g_case, "/run/child_rx.log");
+            usb_log = read_all(usb_log_path);
+            rx_log = read_all(rx_log_path);
+            if (usb_log != NULL && rx_log != NULL && strstr(usb_log, "--wifi-channel 149") != NULL &&
+                strstr(usb_log, "--width 40") != NULL && strstr(rx_log, "-i 999") != NULL) {
+                free(usb_log);
+                free(rx_log);
+                break;
+            }
+            free(usb_log);
+            free(rx_log);
+        }
+        if (i == 199) {
+            assert(0 && "expected radio/rx restart with new settings");
+        }
+        usleep(25000);
+    }
+    assert(now_ms() - restart_begin < 4000);
+
+    kill(sup, SIGTERM);
+    assert(waitpid(sup, NULL, 0) == sup);
+    {
+        char *sup_log = read_all(log_path);
+        assert(sup_log != NULL && strstr(sup_log, "radio settings changed") != NULL);
+        free(sup_log);
+    }
+}
+
 static void test_invalid_channel_default(const char *fake_bin)
 {
     char log_path[OIPC_TEST_PATH];
@@ -315,6 +520,9 @@ int main(int argc, char **argv)
     assert(argc >= 2);
     test_usb_channel_and_link(argv[1]);
     test_onboard_forces_10mhz(argv[1]);
+    test_menu_toggle_start_stop(argv[1]);
+    test_menu_stale_pid_not_killed(argv[1]);
+    test_radio_settings_restart(argv[1]);
     test_invalid_channel_default(argv[1]);
     {
         char cmd[OIPC_TEST_PATH + 32];
