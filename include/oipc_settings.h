@@ -1,0 +1,56 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+#ifndef OIPC_SETTINGS_H
+#define OIPC_SETTINGS_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+/* Defaults match mod.json "config" and tinkerglass cfg_get fallbacks. */
+#define OIPC_SETTINGS_CHANNEL_DEFAULT 36
+#define OIPC_SETTINGS_CHANNEL_MIN 36
+#define OIPC_SETTINGS_CHANNEL_MAX 177
+
+#define OIPC_SETTINGS_WIDTH_DEFAULT 20
+#define OIPC_SETTINGS_LINK_ID_DEFAULT 0u
+#define OIPC_SETTINGS_LINK_ID_MAX 16777215u
+
+typedef enum {
+    OIPC_SETTINGS_SRC_USB = 0,
+    OIPC_SETTINGS_SRC_ONBOARD = 1
+} oipc_settings_source;
+
+typedef struct {
+    oipc_settings_source source;
+    int channel;
+    int width_mhz;
+    uint32_t link_id;
+    char codec[8];
+} oipc_settings;
+
+typedef struct {
+    const char *source;
+    const char *codec;
+    const char *channel;
+    const char *width_mhz;
+    const char *link_id;
+} oipc_settings_env;
+
+void oipc_settings_defaults(oipc_settings *out);
+
+/* Individual parsers: return 0 and write *out on accept; -1 on reject (invalid / NULL). */
+int oipc_settings_parse_source(const char *value, oipc_settings_source *out);
+int oipc_settings_parse_codec(const char *value, char *out, size_t cap);
+int oipc_settings_parse_channel(const char *value, int *out);
+int oipc_settings_parse_width_mhz(const char *value, int *out);
+int oipc_settings_parse_link_id(const char *value, uint32_t *out);
+
+/* USB path uses 20 MHz when the setting is 10 MHz; onboard always uses 10 MHz. */
+int oipc_settings_radio_width_mhz(oipc_settings_source source, int width_mhz);
+
+/*
+ * Merge config file text (key=value lines) with optional env overrides (non-NULL/non-empty wins).
+ * Unknown or out-of-range values are ignored so the previous field value is kept (defaults first).
+ */
+void oipc_settings_load(oipc_settings *out, const char *config_text, const oipc_settings_env *env);
+
+#endif /* OIPC_SETTINGS_H */

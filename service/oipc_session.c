@@ -5,6 +5,7 @@
 #include "oipc_session.h"
 
 #include "oipc_crypto.h"
+#include "oipc_settings.h"
 #include "oipc_wire.h"
 #include "tg_contract.h"
 
@@ -32,19 +33,12 @@
 #define OIPC_SESSION_LOG_NAME "openipc.log"
 #define OIPC_SESSION_AGG_PORT_DEFAULT 5602
 #define OIPC_SESSION_CLIENT_PORT_DEFAULT 5600
-#define OIPC_SESSION_WIFI_CH_DEFAULT 36
-#define OIPC_SESSION_WIDTH_DEFAULT 20
-#define OIPC_SESSION_LINK_ID_DEFAULT 0u
 #define OIPC_SESSION_RADIO_PORT_DEFAULT 0u
+#define OIPC_SESSION_STATE_REL "openipc/session.state"
 
 #define OIPC_VID_DEFAULT 0x0bdau
 #define OIPC_PID_DEFAULT 0xa81au
 #define OIPC_SESSION_CONFIG_MAX 4096
-
-typedef enum {
-    OIPC_SESSION_SRC_USB = 0,
-    OIPC_SESSION_SRC_ONBOARD = 1
-} oipc_session_source;
 
 typedef struct {
     uint64_t poll_loops;
@@ -85,8 +79,11 @@ typedef struct {
     char device_path[128];
     char key_path[PATH_MAX];
     char codec[8];
-    oipc_session_source source;
-    oipc_session_source radio_source;
+    oipc_settings_source source;
+    oipc_settings_source radio_source;
+    int channel;
+    int width_mhz;
+    uint32_t link_id;
     int have_key;
 } oipc_session_children;
 
@@ -174,33 +171,6 @@ static int mod_config_path(char *out, size_t cap)
     return snprintf(out, cap, "%s/%s.conf", TG_PATH_CONFIG, id) > 0 ? 0 : -1;
 }
 
-static int cfg_value(const char *text, const char *key, char *out, size_t cap)
-{
-    size_t kl;
-
-    if (text == NULL || key == NULL || out == NULL || cap == 0) {
-        return 0;
-    }
-    kl = strlen(key);
-    for (const char *line = text; *line != '\0';) {
-        if (strncmp(line, key, kl) == 0 && line[kl] == '=') {
-            size_t len = strcspn(line + kl + 1, "\r\n");
-            if (len >= cap) {
-                len = cap - 1;
-            }
-            memcpy(out, line + kl + 1, len);
-            out[len] = '\0';
-            return 1;
-        }
-        const char *nl = strchr(line, '\n');
-        if (nl == NULL) {
-            break;
-        }
-        line = nl + 1;
-    }
-    return 0;
-}
-
 static int load_config_text(char *text, size_t cap)
 {
     char path[PATH_MAX];
@@ -227,55 +197,120 @@ static int load_config_text(char *text, size_t cap)
     return 0;
 }
 
-static oipc_session_source parse_source_name(const char *s)
-{
-    if (s != NULL && strcmp(s, "onboard") == 0) {
-        return OIPC_SESSION_SRC_ONBOARD;
-    }
-    return OIPC_SESSION_SRC_USB;
-}
-
-static void parse_codec_name(const char *s, char *out, size_t cap)
-{
-    if (cap == 0) {
-        return;
-    }
-    if (s != NULL && strcmp(s, "h264") == 0) {
-        (void)snprintf(out, cap, "h264");
-        return;
-    }
-    (void)snprintf(out, cap, "h265");
-}
-
-static void read_session_settings(oipc_session_children *ch)
+static void read_session_settings(oipc_session_children *ch, oipc_settings *cfg)
 {
     char text[OIPC_SESSION_CONFIG_MAX];
-    char v[64];
-    const char *env_src;
-    const char *env_codec;
+    oipc_settings_env env = {
+        .source = getenv("OIPC_SESSION_SOURCE"),
+        .codec = getenv("OIPC_SESSION_CODEC"),
+        .channel = getenv("OIPC_SESSION_WIFI_CHANNEL"),
+        .width_mhz = getenv("OIPC_SESSION_WIDTH_MHZ"),
+        .link_id = getenv("OIPC_SESSION_LINK_ID"),
+    };
 
-    ch->source = OIPC_SESSION_SRC_USB;
-    (void)snprintf(ch->codec, sizeof ch->codec, "h265");
-    env_src = getenv("OIPC_SESSION_SOURCE");
-    if (env_src != NULL && *env_src != '\0') {
-        ch->source = parse_source_name(env_src);
-    }
-    env_codec = getenv("OIPC_SESSION_CODEC");
-    if (env_codec != NULL && *env_codec != '\0') {
-        parse_codec_name(env_codec, ch->codec, sizeof ch->codec);
-    }
     if (load_config_text(text, sizeof text) != 0) {
+        text[0] = '\0';
+    }
+    oipc_settings_load(cfg, text, &env);
+    ch->source = cfg->source;
+    ch->channel = cfg->channel;
+    ch->width_mhz = cfg->width_mhz;
+    ch->link_id = cfg->link_id;
+    (void)snprintf(ch->codec, sizeof ch->codec, "%s", cfg->codec);
+}
+
+static int session_loop(void);
+
+static int state_file_path(char *out, size_t cap)
+{
+    const char *root = getenv("TG_RUN_ROOT");
+    const char *rel = getenv("OIPC_SESSION_STATE_REL");
+
+    if (rel == NULL || *rel == '\0') {
+        rel = OIPC_SESSION_STATE_REL;
+    }
+    if (root == NULL || *root == '\0') {
+        root = TG_PATH_RUN;
+    }
+    return snprintf(out, cap, "%s/%s", root, rel) > 0 ? 0 : -1;
+}
+
+static pid_t read_state_pid(const char *path)
+{
+    FILE *f;
+    long pid = 0;
+
+    f = fopen(path, "r");
+    if (f == NULL) {
+        return 0;
+    }
+    if (fscanf(f, "pid=%ld", &pid) != 1) {
+        (void)fscanf(f, "%ld", &pid);
+    }
+    fclose(f);
+    return (pid_t)pid;
+}
+
+static void write_state_pid(const char *path, pid_t pid)
+{
+    FILE *f = fopen(path, "w");
+
+    if (f == NULL) {
         return;
     }
-    if (env_src == NULL || *env_src == '\0') {
-        if (cfg_value(text, "source", v, sizeof v)) {
-            ch->source = parse_source_name(v);
-        }
+    fprintf(f, "pid=%d\n", (int)pid);
+    fclose(f);
+}
+
+static void remove_state_file(const char *path)
+{
+    (void)unlink(path);
+}
+
+static int pid_running(pid_t pid)
+{
+    return pid > 0 && kill(pid, 0) == 0;
+}
+
+static int session_toggle(void)
+{
+    char state_path[PATH_MAX];
+    pid_t old_pid;
+
+    if (state_file_path(state_path, sizeof state_path) != 0) {
+        return 1;
     }
-    if (env_codec == NULL || *env_codec == '\0') {
-        if (cfg_value(text, "codec", v, sizeof v)) {
-            parse_codec_name(v, ch->codec, sizeof ch->codec);
+    old_pid = read_state_pid(state_path);
+    if (pid_running(old_pid)) {
+        kill(old_pid, SIGTERM);
+        for (int i = 0; i < 100; i++) {
+            if (!pid_running(old_pid)) {
+                break;
+            }
+            usleep(50000);
         }
+        if (pid_running(old_pid)) {
+            kill(old_pid, SIGKILL);
+        }
+        remove_state_file(state_path);
+        return 0;
+    }
+
+    {
+        pid_t child = fork();
+
+        if (child < 0) {
+            return 1;
+        }
+        if (child > 0) {
+            write_state_pid(state_path, child);
+            return 0;
+        }
+        if (setsid() < 0) {
+            _exit(1);
+        }
+        write_state_pid(state_path, getpid());
+        _exit(session_loop());
     }
 }
 
@@ -574,9 +609,9 @@ static void stop_child_sync(pid_t *pid, uint64_t *exit_counter, int term_wait_ms
     *pid = 0;
 }
 
-static uint64_t *radio_exit_counter(oipc_session_counters *ctr, oipc_session_source src)
+static uint64_t *radio_exit_counter(oipc_session_counters *ctr, oipc_settings_source src)
 {
-    return src == OIPC_SESSION_SRC_ONBOARD ? &ctr->onboard_exits : &ctr->usb_exits;
+    return src == OIPC_SETTINGS_SRC_ONBOARD ? &ctr->onboard_exits : &ctr->usb_exits;
 }
 
 static void stop_children(oipc_session_children *ch, oipc_session_counters *ctr)
@@ -797,26 +832,23 @@ static int session_loop(void)
     const int poll_ms = env_ms("OIPC_SESSION_POLL_MS", 250, 10);
     const int backoff_base = env_ms("OIPC_SESSION_BACKOFF_BASE_MS", 500, 1);
     const int backoff_max = env_ms("OIPC_SESSION_BACKOFF_MAX_MS", 30000, 1);
-    const int wifi_channel = env_ms("OIPC_SESSION_WIFI_CHANNEL", OIPC_SESSION_WIFI_CH_DEFAULT, 1);
-    int width_mhz = env_ms("OIPC_SESSION_WIDTH_MHZ", OIPC_SESSION_WIDTH_DEFAULT, 1);
     const int agg_port = env_ms("OIPC_SESSION_AGG_PORT", OIPC_SESSION_AGG_PORT_DEFAULT, 1);
     const int client_port = env_ms("OIPC_SESSION_CLIENT_PORT", OIPC_SESSION_CLIENT_PORT_DEFAULT, 1);
-    const uint32_t link_id = (uint32_t)strtoul(env_str("OIPC_SESSION_LINK_ID", "0"), NULL, 10);
     const uint8_t radio_port = (uint8_t)strtoul(env_str("OIPC_SESSION_RADIO_PORT", "0"), NULL, 10);
-    const uint32_t channel_id = oipc_channel_id(link_id, radio_port);
     const int counter_every = env_ms("OIPC_SESSION_COUNT_EVERY", 20, 1);
     const int min_uptime_ms = env_ms("OIPC_SESSION_MIN_UPTIME_MS", 2000, 1);
+    char state_path[PATH_MAX];
 
     oipc_session_counters ctr = {0};
     oipc_session_children ch = {0};
+    oipc_settings cfg;
     char adapter_path[PATH_MAX];
     int adapter_attached = 0;
-    oipc_session_source last_source = OIPC_SESSION_SRC_USB;
+    oipc_settings_source last_source = OIPC_SETTINGS_SRC_USB;
+    int last_channel = OIPC_SETTINGS_CHANNEL_DEFAULT;
+    int last_width_mhz = OIPC_SETTINGS_WIDTH_DEFAULT;
+    uint32_t last_link_id = OIPC_SETTINGS_LINK_ID_DEFAULT;
     char last_codec[sizeof ch.codec];
-
-    if (width_mhz != 10 && width_mhz != 20 && width_mhz != 40) {
-        width_mhz = OIPC_SESSION_WIDTH_DEFAULT;
-    }
 
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
@@ -826,12 +858,16 @@ static int session_loop(void)
         return 1;
     }
     ch.have_key = key_usable(ch.key_path);
-    read_session_settings(&ch);
+    read_session_settings(&ch, &cfg);
     last_source = ch.source;
+    last_channel = ch.channel;
+    last_width_mhz = ch.width_mhz;
+    last_link_id = ch.link_id;
     (void)snprintf(last_codec, sizeof last_codec, "%s", ch.codec);
 
-    log_msg("oipc_session start source=%s codec=%s key_present=%d",
-            ch.source == OIPC_SESSION_SRC_ONBOARD ? "onboard" : "usb", ch.codec, ch.have_key);
+    log_msg("oipc_session start source=%s channel=%d width=%d link_id=%u codec=%s key_present=%d",
+            ch.source == OIPC_SETTINGS_SRC_ONBOARD ? "onboard" : "usb", ch.channel, ch.width_mhz,
+            (unsigned)ch.link_id, ch.codec, ch.have_key);
     log_counters(&ctr);
 
     while (!g_stop) {
@@ -840,10 +876,14 @@ static int session_loop(void)
         char id[64];
         int present = 0;
         int session_ready;
+        uint32_t channel_id;
+        int radio_width_mhz;
         ctr.poll_loops++;
-        read_session_settings(&ch);
+        read_session_settings(&ch, &cfg);
+        channel_id = oipc_channel_id(ch.link_id & OIPC_WFB_LINK_ID_MASK, radio_port);
+        radio_width_mhz = oipc_settings_radio_width_mhz(ch.source, ch.width_mhz);
         if (ch.source != last_source) {
-            log_msg("source changed to %s", ch.source == OIPC_SESSION_SRC_ONBOARD ? "onboard" : "usb");
+            log_msg("source changed to %s", ch.source == OIPC_SETTINGS_SRC_ONBOARD ? "onboard" : "usb");
             stop_children(&ch, &ctr);
             ch.radio_failures = 0;
             ch.rx_failures = 0;
@@ -858,6 +898,23 @@ static int session_loop(void)
             ch.adapter_id[0] = '\0';
             ch.device_path[0] = '\0';
             last_source = ch.source;
+            last_channel = ch.channel;
+            last_width_mhz = ch.width_mhz;
+            last_link_id = ch.link_id;
+        } else if (ch.channel != last_channel || ch.width_mhz != last_width_mhz || ch.link_id != last_link_id) {
+            log_msg("radio settings changed channel=%d width=%d link_id=%u", ch.channel, ch.width_mhz,
+                    (unsigned)ch.link_id);
+            kill_child(&ch.radio_pid, SIGTERM);
+            kill_child(&ch.rx_pid, SIGTERM);
+            ch.radio_failures = 0;
+            ch.rx_failures = 0;
+            ch.radio_backoff_until_ms = 0;
+            ch.rx_backoff_until_ms = 0;
+            ch.radio_spawn_ms = 0;
+            ch.rx_spawn_ms = 0;
+            last_channel = ch.channel;
+            last_width_mhz = ch.width_mhz;
+            last_link_id = ch.link_id;
         }
         if (strcmp(ch.codec, last_codec) != 0) {
             log_msg("codec changed to %s", ch.codec);
@@ -893,7 +950,7 @@ static int session_loop(void)
             }
         }
 
-        if (ch.source == OIPC_SESSION_SRC_USB) {
+        if (ch.source == OIPC_SETTINGS_SRC_USB) {
             present = find_adapter(dev, sizeof dev, id, sizeof id) == 0;
             if (present) {
                 (void)snprintf(adapter_path, sizeof adapter_path, "%s/%s",
@@ -968,7 +1025,7 @@ static int session_loop(void)
         ch.have_key = 1;
 
         session_ready = 1;
-        if (ch.source == OIPC_SESSION_SRC_USB) {
+        if (ch.source == OIPC_SETTINGS_SRC_USB) {
             session_ready = present && adapter_attached && access(adapter_path, F_OK) == 0;
         }
 
@@ -984,15 +1041,13 @@ static int session_loop(void)
         if (ch.radio_pid <= 0 && now >= ch.radio_backoff_until_ms) {
             int pid;
 
-            if (ch.source == OIPC_SESSION_SRC_USB) {
-                int usb_width_mhz = width_mhz == 10 ? 20 : width_mhz;
-
-                pid = spawn_usb(&ch, channel_id, wifi_channel, usb_width_mhz, agg_port);
+            if (ch.source == OIPC_SETTINGS_SRC_USB) {
+                pid = spawn_usb(&ch, channel_id, ch.channel, radio_width_mhz, agg_port);
             } else {
-                pid = spawn_onboard(channel_id, wifi_channel, width_mhz, agg_port);
+                pid = spawn_onboard(channel_id, ch.channel, radio_width_mhz, agg_port);
             }
             if (pid > 0) {
-                if (ch.source == OIPC_SESSION_SRC_USB) {
+                if (ch.source == OIPC_SETTINGS_SRC_USB) {
                     ctr.usb_starts++;
                 } else {
                     ctr.onboard_starts++;
@@ -1010,7 +1065,7 @@ static int session_loop(void)
         }
 
         if (ch.rx_pid <= 0 && now >= ch.rx_backoff_until_ms) {
-            int pid = spawn_rx(&ch, agg_port, client_port, link_id, radio_port);
+            int pid = spawn_rx(&ch, agg_port, client_port, ch.link_id & OIPC_WFB_LINK_ID_MASK, radio_port);
 
             if (pid > 0) {
                 ctr.rx_starts++;
@@ -1050,13 +1105,21 @@ static int session_loop(void)
     stop_children(&ch, &ctr);
     log_msg("oipc_session stop");
     log_counters(&ctr);
+    if (state_file_path(state_path, sizeof state_path) == 0) {
+        remove_state_file(state_path);
+    }
     return 0;
 }
 
 int oipc_session_main(int argc, char **argv)
 {
-    (void)argc;
-    (void)argv;
+    int i;
+
+    for (i = 1; i < argc; i++) {
+        if (argv[i] != NULL && strcmp(argv[i], "toggle") == 0) {
+            return session_toggle();
+        }
+    }
     return session_loop();
 }
 

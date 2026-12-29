@@ -9,7 +9,7 @@
 #   cc -std=c11 -Wall -Wextra -Werror -Iinclude -D_GNU_SOURCE \
 #     test/oipc_session_child.c -o "$work/oipc_session_child"
 #   cc -std=c11 -Wall -Wextra -Werror -Iinclude -D_GNU_SOURCE -DOIPC_SESSION_TEST_BUILD \
-#     service/oipc_session.c service/oipc_wire.c test/oipc_session_test.c \
+#     service/oipc_session.c service/oipc_settings.c service/oipc_wire.c test/oipc_session_test.c \
 #     -o "$work/oipc_session_test"
 #   "$work/oipc_session_test" "$work/oipc_session_child"
 set -euo pipefail
@@ -26,7 +26,7 @@ CFLAGS=(-std=c11 -Wall -Wextra -Werror -Iinclude -D_GNU_SOURCE)
 
 cc "${CFLAGS[@]}" test/oipc_session_child.c -o "$work/oipc_session_child"
 cc "${CFLAGS[@]}" -DOIPC_SESSION_TEST_BUILD \
-  service/oipc_session.c service/oipc_wire.c test/oipc_session_test.c \
+  service/oipc_session.c service/oipc_settings.c service/oipc_wire.c test/oipc_session_test.c \
   -o "$work/oipc_session_test"
 
 "$work/oipc_session_test" "$work/oipc_session_child"

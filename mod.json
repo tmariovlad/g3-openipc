@@ -19,6 +19,9 @@
   "license": "AGPL-3.0-or-later",
   "maturity": "alpha",
   "default": false,
+  "requires": {
+    "core.menu": "^1.0.0"
+  },
   "capabilities": [
     "alpha receive path skeleton; openipc_info reports version, oipc_session supervises radio and rx"
   ],
@@ -28,8 +31,66 @@
         "src": ["service/openipc_info.c"]
       },
       "oipc_session": {
-        "src": ["service/oipc_session.c", "service/oipc_wire.c"]
+        "src": ["service/oipc_session.c", "service/oipc_settings.c", "service/oipc_wire.c"]
       }
+    }
+  },
+  "menu": [
+    {
+      "label": "OpenIPC",
+      "subtitle": "Receive wfb-ng video (USB or onboard radio)",
+      "run": "oipc_session",
+      "args": ["toggle"],
+      "priority": 200,
+      "kind": "toggle",
+      "state": "openipc/session.state",
+      "page_label": "Receive"
+    }
+  ],
+  "config": {
+    "source": {
+      "type": "enum",
+      "label": "Radio source",
+      "default": "usb",
+      "options": ["usb", "onboard"],
+      "live": true,
+      "help": "USB RTL8812EU adapter or the goggles onboard radio."
+    },
+    "channel": {
+      "type": "int",
+      "label": "Wi-Fi channel",
+      "default": 36,
+      "min": 36,
+      "max": 177,
+      "step": 1,
+      "live": true,
+      "help": "5 GHz Wi-Fi channel for the wfb-ng link."
+    },
+    "width_mhz": {
+      "type": "enum",
+      "label": "Channel width (MHz)",
+      "default": "20",
+      "options": ["10", "20", "40"],
+      "live": true,
+      "help": "Onboard radio uses 10 MHz only; USB maps 10 to 20 MHz for devourer."
+    },
+    "link_id": {
+      "type": "int",
+      "label": "Link ID",
+      "default": 0,
+      "min": 0,
+      "max": 16777215,
+      "step": 1,
+      "live": true,
+      "help": "wfb-ng link domain (24-bit); must match the air unit."
+    },
+    "codec": {
+      "type": "enum",
+      "label": "Video codec",
+      "default": "h265",
+      "options": ["h265", "h264"],
+      "live": true,
+      "help": "Decoder input: H.265 or H.264 RTP from oipc_rx."
     }
   }
 }
