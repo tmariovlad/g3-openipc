@@ -636,10 +636,14 @@ static int parse_htsig(ofdm_rx_t *rx, const uint8_t bits[48], data_mode_t *md)
 
     const uint32_t mcs = bits_lsb_first(bits, 7u), len = bits_lsb_first(bits + 8, 16u);
     const uint32_t stbc = bits_lsb_first(bits + 28, 2u), ldpc = bits[30] & 1u, sgi = bits[31] & 1u;
+    const uint32_t wide = bits[7] & 1u, extension_streams = bits_lsb_first(bits + 32, 2u);
+    if (wide) rx->stats.ht_wide++;
+    else if (mcs > 7u || stbc > 1u || extension_streams) rx->stats.ht_streams++;
+    if (wide || mcs > 7u || stbc > 1u || extension_streams) return -1;
     rx->stats.ht_stbc += stbc != 0u;
     rx->stats.ht_ldpc += ldpc;
     rx->stats.ht_sgi += sgi;
-    if (stbc > 1u || ldpc || sgi) return -1;
+    if (ldpc || sgi) return -1;
     if (mcs > 4u) return -1;
     if (len < 14u || len > OFDM_MAX_PSDU_BYTES) return -1;
 

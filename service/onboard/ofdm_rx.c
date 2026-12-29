@@ -62,6 +62,8 @@ void ofdm_stats_merge(ofdm_stage_stats_t *dst, const ofdm_stage_stats_t *src)
     dst->ht_stbc         += src->ht_stbc;
     dst->ht_ldpc         += src->ht_ldpc;
     dst->ht_sgi          += src->ht_sgi;
+    dst->ht_wide         += src->ht_wide;
+    dst->ht_streams      += src->ht_streams;
     dst->pkts_ht10       += src->pkts_ht10;
     dst->pkts_11a10      += src->pkts_11a10;
     dst->pkts_decoded    += src->pkts_decoded;

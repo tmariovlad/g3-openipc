@@ -65,6 +65,7 @@
  *   Tier 2 (>= 32):  primary-only to guarantee ring_drop == 0 with 16 slots headroom */
 #define SP2_GUARD_TIER1_DEPTH 16u
 #define SP2_GUARD_TIER2_DEPTH 32u
+#define SP2_REFUSALS 4
 #define SP2_LAT_RING          256u
 #define SP2_DEFAULT_GAIN_DB   (-5)
 #define SP2_ANT_HEALTHY_RATE  50.0
@@ -223,7 +224,7 @@ typedef struct {
     uint64_t last_wall_ns;
     int active_ant;
     int thermal_c;
-    uint64_t ht_ldpc, ht_sgi;
+    uint64_t ht_refused[SP2_REFUSALS];
     int refused_said;
 
     /* Burst-active + unconditional raw-ADC AGC accumulator (feeder/squelch thread only). */
@@ -566,18 +567,32 @@ static void sp2_on_mpdu(const uint8_t *psdu, size_t len,
     cb->got_mpdu = 1;
 }
 
+/* What the air unit sends that cannot be received, counted apart */
+static void sp2_refused_counts(const ofdm_stage_stats_t *st, uint64_t out[SP2_REFUSALS])
+{
+    out[0] = st->ht_wide;
+    out[1] = st->ht_streams;
+    out[2] = st->ht_ldpc;
+    out[3] = st->ht_sgi;
+}
+
 /* Once per program: which setting of the air unit has to change. Noise passes the 8-bit check of the header now and
  * then with any flags, so it takes several such frames, and more of them than good ones. */
-static void sp2_report_refused(sp2_ctx_t *s, const ofdm_stage_stats_t *add)
+static void sp2_report_refused(sp2_ctx_t *s, const uint64_t add[SP2_REFUSALS])
 {
-    const uint64_t ldpc = __atomic_add_fetch(&s->ht_ldpc, add->ht_ldpc, __ATOMIC_RELAXED);
-    const uint64_t sgi = __atomic_add_fetch(&s->ht_sgi, add->ht_sgi, __ATOMIC_RELAXED);
+    static const char *const why[SP2_REFUSALS] = {
+        "in a 40 MHz channel, more than the goggles' radio can take in: set the channel width chosen in this mod there",
+        "two streams at once (MCS 8 or higher), which this receiver cannot tell apart: set MCS 7 or lower there",
+        "with LDPC, which this receiver cannot decode: turn it off there",
+        "with a short guard interval, which this receiver cannot decode: turn it off there",
+    };
     uint64_t least = __atomic_load_n(&s->fcs_ok, __ATOMIC_RELAXED);
     if (least < 8u) least = 8u;
-    if (ldpc < least && sgi < least) return;
-    if (__atomic_exchange_n(&s->refused_said, 1, __ATOMIC_RELAXED)) return;
-    fprintf(stderr, "oipc_onboard: the air unit transmits with%s%s, which this receiver cannot decode: turn it off there\n",
-            ldpc >= least ? " LDPC" : "", sgi >= least ? " a short guard interval" : "");
+    for (int i = 0; i < SP2_REFUSALS; i++) {
+        if (__atomic_add_fetch(&s->ht_refused[i], add[i], __ATOMIC_RELAXED) < least) continue;
+        if (__atomic_exchange_n(&s->refused_said, 1, __ATOMIC_RELAXED)) return;
+        fprintf(stderr, "oipc_onboard: the air unit transmits %s\n", why[i]);
+    }
 }
 
 /* Tiered CPU-load guard: shed H_dd & redundant 3rd fallback at depth 16, keep coherent
@@ -629,7 +644,7 @@ static void *sp2_worker_thread(void *arg)
     }
 
     uint64_t prev_fcs_ok = 0, prev_fcs_bad = 0, prev_htsig_ok = 0;
-    ofdm_stage_stats_t refused = {0};
+    uint64_t refused[SP2_REFUSALS] = {0};
     uint64_t prev_hdd = 0, prev_hdd_skip = 0, prev_attempts = 0, prev_mrc_retry = 0, prev_mrc_ok = 0, prev_mrc_skip = 0;
     uint64_t prev_ant_r = 0, prev_ant_ok = 0;
     for (;;) {
@@ -688,12 +703,13 @@ static void *sp2_worker_thread(void *arg)
             prev_fcs_ok = cur->fcs_ok;
             __atomic_store_n(&s->last_rx_ok_us, sp2_now_us(), __ATOMIC_RELEASE);
         }
-        if (cur->ht_ldpc + cur->ht_sgi > refused.ht_ldpc + refused.ht_sgi) {
-            const ofdm_stage_stats_t add = {.ht_ldpc = cur->ht_ldpc - refused.ht_ldpc,
-                                            .ht_sgi = cur->ht_sgi - refused.ht_sgi};
-            refused = *cur;
-            sp2_report_refused(s, &add);
+        uint64_t now[SP2_REFUSALS], add[SP2_REFUSALS], any = 0;
+        sp2_refused_counts(cur, now);
+        for (int i = 0; i < SP2_REFUSALS; i++) {
+            any |= add[i] = now[i] - refused[i];
+            refused[i] = now[i];
         }
+        if (any) sp2_report_refused(s, add);
         if (cur->fcs_bad > prev_fcs_bad) {
             __atomic_fetch_add(&s->fcs_bad, cur->fcs_bad - prev_fcs_bad, __ATOMIC_RELAXED);
             prev_fcs_bad = cur->fcs_bad;
