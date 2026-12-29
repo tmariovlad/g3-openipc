@@ -76,21 +76,37 @@ def main() -> int:
             libs = list(unit.get("libs") or [])
 
             out = os.path.join(work, name)
-            cmd = [
-                "cc",
-                "-std=c11",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-            ]
+            third_party_srcs = [s for s in srcs if s.startswith("third_party/")]
+            project_srcs = [s for s in srcs if s not in third_party_srcs]
+
+            include_flags = []
             for inc in includes:
-                cmd += ["-I", os.path.join(root, inc)]
-            cmd += cflags
-            cmd += [os.path.join(root, s) for s in srcs]
-            cmd += ["-o", out]
+                include_flags += ["-I", os.path.join(root, inc)]
+
+            objects = []
+            for idx, src in enumerate(project_srcs):
+                obj = os.path.join(work, f"{name}.project.{idx}.o")
+                cmd = ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror"]
+                cmd += include_flags + cflags + ["-c", os.path.join(root, src), "-o", obj]
+                cc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+                if cc.returncode != 0:
+                    sys.stderr.write(f"compile {name} project source {src} failed:\n{cc.stderr}\n")
+                    return cc.returncode
+                objects.append(obj)
+
+            for idx, src in enumerate(third_party_srcs):
+                obj = os.path.join(work, f"{name}.third_party.{idx}.o")
+                cmd = ["cc", "-std=c11", "-Wall", "-Wextra"]
+                cmd += include_flags + cflags + ["-Wno-error", "-c", os.path.join(root, src), "-o", obj]
+                cc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+                if cc.returncode != 0:
+                    sys.stderr.write(f"compile {name} third_party source {src} failed:\n{cc.stderr}\n")
+                    return cc.returncode
+                objects.append(obj)
+
+            cmd = ["cc"] + objects + ["-o", out]
             for lib in libs:
                 cmd += [f"-l{lib}"]
-
             link = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
             if link.returncode != 0:
                 sys.stderr.write(f"link {name} failed:\n{link.stderr}\n")
