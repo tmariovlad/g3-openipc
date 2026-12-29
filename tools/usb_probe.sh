@@ -35,6 +35,7 @@ PROBE_END=
 WATCHDOG_PID=
 WATCHDOG_GRACE="${OIPC_PROBE_WATCHDOG_GRACE:-2}"
 MAIN_PID=$$
+HOLDER_PID=
 
 OIPC_SYS_CLASS="${OIPC_SYS_CLASS:-/sys/class}"
 OIPC_USB_DEVICES="${OIPC_USB_DEVICES:-/sys/bus/usb/devices}"
@@ -45,6 +46,19 @@ usage() {
 	echo "  --duration SEC  sample period (default 120)" >&2
 	echo "  --log FILE      log path (default /data/local/tmp/oipc_usb_probe.log)" >&2
 	exit 2
+}
+
+parse_uinteger() {
+	# parse_uinteger VALUE — print VALUE as base-10 integer (leading zeros ok).
+	_n=$1
+	case "$_n" in
+	'' | *[!0-9]*) return 1 ;;
+	esac
+	while [ "${_n#0}" != "$_n" ]; do
+		_n=${_n#0}
+	done
+	[ -n "$_n" ] || _n=0
+	echo "$_n"
 }
 
 while [ $# -gt 0 ]; do
@@ -67,26 +81,27 @@ while [ $# -gt 0 ]; do
 	esac
 done
 
-case "$DURATION" in
-'' | *[!0-9]*) echo "invalid --duration: $DURATION" >&2; exit 2 ;;
-esac
-case "$INTERVAL" in
-'' | *[!0-9]*) INTERVAL=5 ;;
-esac
+if ! DURATION=$(parse_uinteger "$DURATION"); then
+	echo "invalid --duration: $DURATION" >&2
+	exit 2
+fi
+if ! INTERVAL=$(parse_uinteger "$INTERVAL" 2>/dev/null); then
+	INTERVAL=5
+fi
 if [ "$INTERVAL" -eq 0 ]; then
 	echo "invalid OIPC_PROBE_INTERVAL: 0" >&2
 	exit 2
 fi
-case "$HOLD_INTERVAL" in
-'' | *[!0-9]*) HOLD_INTERVAL=1 ;;
-esac
+if ! HOLD_INTERVAL=$(parse_uinteger "$HOLD_INTERVAL" 2>/dev/null); then
+	HOLD_INTERVAL=1
+fi
 if [ "$HOLD_INTERVAL" -eq 0 ]; then
 	echo "invalid OIPC_PROBE_HOLD_INTERVAL: 0" >&2
 	exit 2
 fi
-case "$WATCHDOG_GRACE" in
-'' | *[!0-9]*) WATCHDOG_GRACE=2 ;;
-esac
+if ! WATCHDOG_GRACE=$(parse_uinteger "$WATCHDOG_GRACE" 2>/dev/null); then
+	WATCHDOG_GRACE=2
+fi
 
 timestamp() {
 	date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || date
@@ -157,7 +172,6 @@ resolve_typec_usb() {
 TYPEC_USB=
 OTG_PREV=
 HOST_ACTIVE=0
-HOLD_LAST_READBACK=
 
 watchdog_stop() {
 	if [ -n "$WATCHDOG_PID" ]; then
@@ -165,6 +179,26 @@ watchdog_stop() {
 		wait "$WATCHDOG_PID" 2>/dev/null || true
 		WATCHDOG_PID=
 	fi
+}
+
+holder_stop() {
+	if [ -n "$HOLDER_PID" ]; then
+		kill -TERM "$HOLDER_PID" 2>/dev/null || true
+		wait "$HOLDER_PID" 2>/dev/null || true
+		HOLDER_PID=
+	fi
+}
+
+proc_start_ticks() {
+	_pid=$1
+	_stat="/proc/$_pid/stat"
+	[ -r "$_stat" ] || return 1
+	IFS= read -r _line <"$_stat" || return 1
+	_rest=${_line#*) }
+	[ "$_rest" != "$_line" ] || return 1
+	set -- $_rest
+	[ $# -ge 20 ] || return 1
+	echo "$20"
 }
 
 watchdog_start() {
@@ -185,19 +219,15 @@ watchdog_start() {
 		trap 'wd_cleanup' INT TERM
 		trap '' HUP
 		wd_main_start=
-		if [ -r "/proc/$MAIN_PID/stat" ]; then
-			wd_main_start=$(awk '{print $22}' "/proc/$MAIN_PID/stat" 2>/dev/null)
-		fi
+		wd_main_start=$(proc_start_ticks "$MAIN_PID" 2>/dev/null || true)
 		sleep "$wd_limit" &
 		wd_timer_pid=$!
 		wait "$wd_timer_pid" || true
 		wd_timer_pid=
 		wd_still_main=0
-		if [ -r "/proc/$MAIN_PID/stat" ]; then
-			wd_now_start=$(awk '{print $22}' "/proc/$MAIN_PID/stat" 2>/dev/null)
-			if [ -n "$wd_main_start" ] && [ "$wd_now_start" = "$wd_main_start" ]; then
-				wd_still_main=1
-			fi
+		wd_now_start=$(proc_start_ticks "$MAIN_PID" 2>/dev/null || true)
+		if [ -n "$wd_main_start" ] && [ "$wd_now_start" = "$wd_main_start" ]; then
+			wd_still_main=1
 		fi
 		if [ "$wd_still_main" -eq 1 ]; then
 			kill -TERM "$MAIN_PID" 2>/dev/null || true
@@ -227,6 +257,7 @@ restore_otg() {
 }
 
 on_term() {
+	holder_stop
 	watchdog_stop
 	log_msg "signal: restoring otg_state"
 	restore_otg
@@ -354,32 +385,47 @@ log_wifi_iw() {
 hold_host() {
 	if [ "$HOST_MODE" -eq 1 ] && [ -n "$TYPEC_USB" ]; then
 		before=$(read_sf "$TYPEC_USB/otg_state")
-		if [ -n "$HOLD_LAST_READBACK" ] && [ "$before" != "$HOLD_LAST_READBACK" ]; then
+		if [ "$before" != "2" ]; then
 			log_msg "host hold: otg_state was $before, rewrote 2"
 		fi
 		if ! echo 2 >"$TYPEC_USB/otg_state" 2>/dev/null; then
 			log_msg "error: hold host rewrite to otg_state (2) failed"
 			return
 		fi
-		HOLD_LAST_READBACK=$(read_sf "$TYPEC_USB/otg_state")
 	fi
+}
+
+holder_start() {
+	holder_stop
+	if [ "$HOST_MODE" -ne 1 ] || [ -z "$TYPEC_USB" ]; then
+		return
+	fi
+	(
+		trap 'exit 0' INT TERM
+		trap '' HUP
+		while :; do
+			if ! kill -0 "$MAIN_PID" 2>/dev/null; then
+				exit 0
+			fi
+			sleep "$HOLD_INTERVAL" || exit 0
+			if ! kill -0 "$MAIN_PID" 2>/dev/null; then
+				exit 0
+			fi
+			hold_host
+		done
+	) &
+	HOLDER_PID=$!
 }
 
 probe_loop() {
 	now=$(uptime_sec)
 	PROBE_END=$((now + DURATION))
 	last_log_at=$((now - INTERVAL))
-	last_hold_at=$((now - HOLD_INTERVAL))
 
 	while [ "$(uptime_sec)" -lt "$PROBE_END" ]; do
 		now=$(uptime_sec)
 		if [ "$now" -ge "$PROBE_END" ]; then
 			break
-		fi
-		if [ $((now - last_hold_at)) -ge "$HOLD_INTERVAL" ]; then
-			hold_host
-			last_hold_at=$now
-			now=$(uptime_sec)
 		fi
 		if [ $((now - last_log_at)) -ge "$INTERVAL" ]; then
 			log_typec
@@ -391,7 +437,7 @@ probe_loop() {
 		if [ "$now" -ge "$PROBE_END" ]; then
 			break
 		fi
-		sl=$HOLD_INTERVAL
+		sl=1
 		rem=$((PROBE_END - now))
 		if [ "$sl" -gt "$rem" ]; then
 			sl=$rem
@@ -441,7 +487,7 @@ fi
 
 TYPEC_USB=$(resolve_typec_usb) || exit 1
 trap '' HUP
-trap 'watchdog_stop; restore_otg' EXIT
+trap 'holder_stop; watchdog_stop; restore_otg' EXIT
 trap 'on_term' INT TERM
 
 : >"$LOG" || {
@@ -464,7 +510,7 @@ if [ "$HOST_MODE" -eq 1 ]; then
 		exit 1
 	fi
 	log_msg "otg_state host write: 2"
-	HOLD_LAST_READBACK=$(read_sf "$TYPEC_USB/otg_state")
+	holder_start
 fi
 probe_loop
 watchdog_stop
