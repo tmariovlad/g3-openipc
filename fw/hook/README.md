@@ -106,6 +106,10 @@ bash test/lane-o-hook.sh          # everything a computer can test
 bash tools/build_hook.sh OUT_DIR  # the image alone; ANDROID_NDK_HOME, or clang and lld in PATH
 ```
 
+The lane also compares everything the hook does to the simulated radio, in its order, with
+[test/hook/hook_log.txt](../../test/hook/hook_log.txt). When the log was first stored, that of the original hook on the same
+radio differed from it only by what was cut, the frame's size, the fixed shift and the fixed address of the engine.
+
 `mod.json` declares the image in `build.images`; tinkerglass installs it as `assets/openipc_radio_hook.bin` of this mod.
 
 ## Not verified
