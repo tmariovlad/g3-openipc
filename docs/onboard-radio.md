@@ -2,51 +2,187 @@
 
 This note ties **OpenIPC wifibroadcast-ng** transmit defaults on the air unit to the
 **Falcon 10 MHz OFDM decoder** reused in `service/onboard/` for DJI Goggles 3 onboard
-receive. Every factual claim below names a public repository, commit, file, and line
-range.
+receive. Every factual claim names a public repository, commit, file, and line; where the
+claim rests on an external tree, the cited source line(s) are quoted in a blockquote
+immediately below.
 
 ## Short answers
 
 | Question | Answer |
 |----------|--------|
-| Does **stock** OpenIPC firmware transmit **10 MHz** channels? | **No.** Defaults and startup script configure **20 MHz or 40 MHz** HT only. |
-| Can a **configured** OpenIPC air unit transmit **10 MHz**? | **Driver-dependent.** Realtek-based USB modules used by OpenIPC expose **10 MHz** via `cfg80211` / `iw` in forked drivers; stock `wifibroadcast` never sets it. End-to-end wfb-ng at 10 MHz on each adapter family is **not verified** in this lane. |
+| Does **stock** OpenIPC firmware transmit **10 MHz** channels? | **No.** `wfb.yaml` sets `width: 20`; `wifibroadcast` maps width only to **HT20** or **HT40+** (quotes under **Stock OpenIPC**). |
+| Can a **configured** OpenIPC air unit transmit **10 MHz**? | **Driver-dependent.** The **`8812eu`** driver (rtl88x2eu) maps `NL80211_CHAN_WIDTH_10` to `CHANNEL_WIDTH_10` and documents **`iw … 10MHz`** injection; the OpenIPC **`88XXau`** fork can report 10 MHz width but its cfg80211 setter treats `NL80211_CHAN_WIDTH_10` as unsupported (falls back to 20 MHz). **`8733bu`** has **no** recipe in the pinned firmware tree — **10 MHz unverified**. Stock `wifibroadcast` never sets 10 MHz. End-to-end decode on goggles is **not** confirmed on hardware. |
 | What must match the goggles onboard decoder? | **10 MHz** half-band PHY, **HT mixed (HT-MF)** with **MCS 1–4** *or* legacy **802.11a** at **QPSK R=3/4**, **BCC**, **no STBC**, **long guard interval**, **LDPC off** — plus Falcon’s MAC filter: `FC0 == 0x08`, `FC1 & 0x04 == 0`, and both Falcon address copies. Stock wfb-ng usually mismatches on addresses (not FC). The copied receiver is **not built or ported yet** ([`service/onboard/README.md`](../service/onboard/README.md) lines 10–11). |
 
 ---
 
 ## Stock OpenIPC: not 10 MHz
 
-The shipped `wfb.yaml` fixes **20 MHz** channel width and broadcast indices:
+OpenIPC firmware at [c8bbce9e37310ce42a6b93bdbf8662ae033520de](https://github.com/OpenIPC/firmware/commit/c8bbce9e37310ce42a6b93bdbf8662ae033520de).
 
-- `wireless.width: 20` — [OpenIPC/firmware@c8bbce9e37310ce42a6b93bdbf8662ae033520de](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wfb.yaml) lines 1–4 (`width: 20`).
-- Default **MCS 2**, **STBC 0**, **LDPC 0** in `wfb.yaml` — same file lines 6–12 (`mcs_index: 2`, `stbc: 0`, `ldpc: 0`). On **first boot** without `/etc/system.ok`, `video_settings` may set **STBC 1** and **LDPC 1** for **88XXau** / **8812eu** ([wifibroadcast](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wifibroadcast) lines 152–165).
+The shipped `wfb.yaml` fixes **20 MHz** channel width and broadcast PHY indices ([`wfb.yaml`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wfb.yaml) lines 1–12):
 
-The `wifibroadcast` init script maps `width` only to **`HT20`** or **`HT40+`** for `iw`, never to a 10 MHz width:
+```yaml
+wireless:
+  txpower: 1
+  channel: 161
+  width: 20
+  mlink: 1500
+broadcast:
+  mcs_index: 2
+  ...
+  stbc: 0
+  ldpc: 0
+```
 
-- [OpenIPC/firmware@c8bbce9…](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wifibroadcast) lines 95–99 (`load_interface`: `[ "$width" = "40" ] && wfb_width=HT40+ || wfb_width=HT20` then `iw … set channel`).
+On **first boot** when `/etc/system.ok` is absent, `start()` calls `video_settings()` ([`wifibroadcast`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wifibroadcast) lines 212–221), which may raise **STBC 1** and **LDPC 1** for **88XXau** / **8812eu** USB IDs (lines 152–165):
 
-Video uses **`wfb_tx`** with **`-B "$width"`** (20 or 40 from config), plus **`-S "$stbc"`** and **`-L "$ldpc"`**:
+```sh
+			"0bda:8812" | "0bda:881a" | "0b05:17d2" | "2357:0101" | "2604:0012")
+				...
+				wifibroadcast cli -s .broadcast.stbc 1
+				wifibroadcast cli -s .broadcast.ldpc 1
+				;;
 
-- Same file lines 112–115 (`start_broadcast`: `wfb_tx … -M "$mcs_index" -B "$width" … -S "$stbc" -L "$ldpc"`).
+			"0bda:a81a")
+				...
+				wifibroadcast cli -s .broadcast.stbc 1
+				wifibroadcast cli -s .broadcast.ldpc 1
+```
 
-So a **stock** air unit transmits **20 MHz (or 40 MHz if configured)**, not 10 MHz.
+The `load_interface` function maps `width` only to **`HT20`** or **`HT40+`** for `iw` — no 10 MHz branch (lines 95–99):
+
+```sh
+	[ "$width" = "40" ] && wfb_width=HT40+ || wfb_width=HT20
+	iw "$wfb_dev" set channel "$channel" "$wfb_width"
+```
+
+`start_broadcast` runs **`wfb_tx`** with **`-B "$width"`** (20 or 40 from config), **`-S "$stbc"`**, **`-L "$ldpc"`**, and **no `-p`** (lines 112–115):
+
+```sh
+	wfb_tx -K "$wfb_key" -M "$mcs_index" -B "$width" -k "$fec_k" -n "$fec_n" -U rtp_local \
+		-S "$stbc" -L "$ldpc" -i "$link_id" -C 8000 -J 10 -E 5000 "$wfb_dev" &> /dev/null &
+```
+
+So a **stock** air unit transmits **20 MHz (or 40 MHz if `width` is 40)**, not 10 MHz.
 
 ---
 
 ## Wi‑Fi modules, drivers, and 10 MHz capability
 
-OpenIPC’s `wifibroadcast` script selects a driver from USB IDs, loads the module, then brings up monitor mode (lines 26–67, 95–104 in `wifibroadcast` at commit above).
+`load_modules` in [`wifibroadcast`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wifibroadcast) (lines 26–67) picks `driver` from USB IDs:
 
-| USB IDs (script) | `modprobe` module | OpenIPC firmware package / upstream | 10 MHz in driver sources (evidence) |
-|----------------|-------------------|-------------------------------------|-------------------------------------|
-| `0bda:8812`, `0bda:881a`, `0b05:17d2`, `2357:0101`, `2604:0012` | `88XXau` | **rtl8812au-openipc** → [OpenIPC/realtek-wlan](https://github.com/OpenIPC/realtek-wlan) branch **`rtl8812au_fpv`** at [ee92cdfa8c9e19321157df53471f891d69ba29a9](https://github.com/OpenIPC/realtek-wlan/commit/ee92cdfa8c9e19321157df53471f891d69ba29a9) ([OpenIPC/firmware@c8bbce9…](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/rtl8812au-openipc/rtl8812au-openipc.mk) lines 7–8) | `NL80211_CHAN_WIDTH_10` → `CHANNEL_WIDTH_10` in cfg80211 ([realtek-wlan@ee92cdf…](https://github.com/OpenIPC/realtek-wlan/blob/ee92cdfa8c9e19321157df53471f891d69ba29a9/os_dep/linux/ioctl_cfg80211.c) lines 6888–6890). Monitor RX radiotap marks **HALF** (10 MHz) when operating BW is 10 ([realtek-wlan@ee92cdf…](https://github.com/OpenIPC/realtek-wlan/blob/ee92cdfa8c9e19321157df53471f891d69ba29a9/core/monitor/rtw_radiotap.c) lines 272–274). |
-| `0bda:a81a` | `8812eu` | **rtl88x2eu-openipc** → [libc0607/rtl88x2eu-20230815](https://github.com/libc0607/rtl88x2eu-20230815) at [12977e4013ecafbae993b3b08d46bff87d6d7c67](https://github.com/libc0607/rtl88x2eu-20230815/commit/12977e4013ecafbae993b3b08d46bff87d6d7c67) ([OpenIPC/firmware@c8bbce9…](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/rtl88x2eu-openipc/rtl88x2eu-openipc.mk) lines 7–8) | cfg80211 **10 MHz** → `CHANNEL_WIDTH_10` ([rtl88x2eu@12977e4…](https://github.com/libc0607/rtl88x2eu-20230815/blob/12977e4013ecafbae993b3b08d46bff87d6d7c67/os_dep/linux/ioctl_cfg80211.c) lines 7391–7393). Documented **monitor injection**: `iw … 10MHz` on air and ground, radiotap **`-B 20`** ([README.md](https://github.com/libc0607/rtl88x2eu-20230815/blob/12977e4013ecafbae993b3b08d46bff87d6d7c67/README.md) lines 89–93); optional **`monitor_chan_override`** ([`rtw_proc.c`](https://github.com/libc0607/rtl88x2eu-20230815/blob/12977e4013ecafbae993b3b08d46bff87d6d7c67/os_dep/linux/rtw_proc.c) lines 1604–1612). |
-| `0bda:f72b`, `0bda:b733` | `8733bu` | Referenced only in `wifibroadcast` ([OpenIPC/firmware@c8bbce9…](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wifibroadcast) lines 39–42, 168–173); **no** `8733bu` Buildroot recipe in that firmware commit | **Unverified** here for 10 MHz TX; script sets **STBC/LDPC off** on first `video_settings` (lines 172–173). |
+```sh
+			"0bda:8812" | "0bda:881a" | "0b05:17d2" | "2357:0101" | "2604:0012")
+				driver=88XXau
+				;;
+			"0bda:a81a")
+				driver=8812eu
+				;;
+			"0bda:f72b" | "0bda:b733")
+				driver=8733bu
+				;;
+```
 
-Related reference (not always the binary OpenIPC ships for `88XXau`): [svpcom/rtl8812au](https://github.com/svpcom/rtl8812au) at [3577999972f350a2213e7509ae1f371b99fc96ab](https://github.com/svpcom/rtl8812au/commit/3577999972f350a2213e7509ae1f371b99fc96ab) also maps **10 MHz** in cfg80211 (`os_dep/linux/ioctl_cfg80211.c` lines 4958–4961) and advertises **BW_CAP_10M** in efuse tables (`core/efuse/rtw_efuse.c` lines 2972–2977).
+Package pins ([`rtl8812au-openipc.mk`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/rtl8812au-openipc/rtl8812au-openipc.mk) lines 7–8, [`rtl88x2eu-openipc.mk`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/rtl88x2eu-openipc/rtl88x2eu-openipc.mk) lines 7–8):
 
-**8733bu** narrowband behaviour is **not** traced in the OpenIPC firmware tree at `c8bbce9`; treat 10 MHz on that module as **unverified**.
+```make
+RTL8812AU_OPENIPC_SITE = $(call github,openipc,realtek-wlan,$(RTL8812AU_OPENIPC_VERSION))
+RTL8812AU_OPENIPC_VERSION = rtl8812au_fpv
+...
+RTL88X2EU_OPENIPC_SITE = $(call github,libc0607,rtl88x2eu-20230815,$(RTL88X2EU_OPENIPC_VERSION))
+RTL88X2EU_OPENIPC_VERSION = HEAD
+```
+
+| USB IDs | Module | Upstream (read for quotes below) | 10 MHz (from sources) |
+|---------|--------|----------------------------------|------------------------|
+| `0bda:8812` … | `88XXau` | [OpenIPC/realtek-wlan](https://github.com/OpenIPC/realtek-wlan) **`rtl8812au_fpv`** @ [ee92cdfa8c9e19321157df53471f891d69ba29a9](https://github.com/OpenIPC/realtek-wlan/commit/ee92cdfa8c9e19321157df53471f891d69ba29a9) | HAL can **report** 10 MHz to userspace; **`iw set channel … 10MHz`** path falls back to 20 MHz — see quotes. |
+| `0bda:a81a` | `8812eu` | [libc0607/rtl88x2eu-20230815](https://github.com/libc0607/rtl88x2eu-20230815) @ [12977e4013ecafbae993b3b08d46bff87d6d7c67](https://github.com/libc0607/rtl88x2eu-20230815/commit/12977e4013ecafbae993b3b08d46bff87d6d7c67) | cfg80211 maps **10 MHz** width; README documents monitor **injection** — see quotes. |
+| `0bda:f72b`, `0bda:b733` | `8733bu` | Script only; **no** `8733bu` recipe in firmware `c8bbce9` | **Unverified** for 10 MHz TX. |
+
+### `8812eu` (rtl88x2eu) — 10 MHz via cfg80211 and README
+
+[`ioctl_cfg80211.c`](https://github.com/libc0607/rtl88x2eu-20230815/blob/12977e4013ecafbae993b3b08d46bff87d6d7c67/os_dep/linux/ioctl_cfg80211.c) lines 7391–7393:
+
+```c
+	case NL80211_CHAN_WIDTH_10:
+		*bw = CHANNEL_WIDTH_10;
+		*offset = HAL_PRIME_CHNL_OFFSET_DONT_CARE;
+		break;
+```
+
+[README.md](https://github.com/libc0607/rtl88x2eu-20230815/blob/12977e4013ecafbae993b3b08d46bff87d6d7c67/README.md) lines 91–93:
+
+```text
+ - Set `iw <wlan> set channel <same_channel> <10MHz>` on both air & ground
+ - Set the inject packet's radiotap header with any **20MHz bandwidth** modulation (legacy/HT20/VHT20; e.g. `-B 20` in `wfb_tx`)
+```
+
+Optional centre-frequency override ([`rtw_proc.c`](https://github.com/libc0607/rtl88x2eu-20230815/blob/12977e4013ecafbae993b3b08d46bff87d6d7c67/os_dep/linux/rtw_proc.c) lines 1609–1612):
+
+```text
+	 - use 'iw' to set the bandwidth to 10MHz in any channel
+	 - use '-B 20' in 'wfb-ng' or any other tools
+	 - echo "201 10" > monitor_chan_override
+```
+
+### `88XXau` (OpenIPC realtek-wlan `rtl8812au_fpv`)
+
+When the adapter is already at `CHANNEL_WIDTH_10`, cfg80211 **reports** that width ([`ioctl_cfg80211.c`](https://github.com/OpenIPC/realtek-wlan/blob/ee92cdfa8c9e19321157df53471f891d69ba29a9/os_dep/linux/ioctl_cfg80211.c) lines 4954–4957):
+
+```c
+      case CHANNEL_WIDTH_10:
+	width = NL80211_CHAN_WIDTH_10;
+	center_freq = control_freq;
+	break;
+```
+
+The monitor/channel **setter** does **not** assign `CHANNEL_WIDTH_10` for `NL80211_CHAN_WIDTH_10`; it falls through to **20 MHz** (lines 5132–5138):
+
+```c
+	case NL80211_CHAN_WIDTH_5:
+	case NL80211_CHAN_WIDTH_10:
+#endif
+	default:
+		target_width = CHANNEL_WIDTH_20;
+		target_offset = HAL_PRIME_CHNL_OFFSET_DONT_CARE;
+		break;
+```
+
+Do **not** assume **`8733bu`** shares the rtl88x2eu 10 MHz path — it is a separate module with **unverified** narrowband support in the pinned firmware tree.
+
+### Related: [svpcom/rtl8812au](https://github.com/svpcom/rtl8812au) @ [3577999972f350a2213e7509ae1f371b99fc96ab](https://github.com/svpcom/rtl8812au/commit/3577999972f350a2213e7509ae1f371b99fc96ab) (not necessarily the OpenIPC `88XXau` binary)
+
+Report path (lines 4958–4961):
+
+```c
+      case CHANNEL_WIDTH_10:
+	width = NL80211_CHAN_WIDTH_10;
+	center_freq = control_freq;
+	break;
+```
+
+Efuse bandwidth caps include **10 MHz** ([`rtw_efuse.c`](https://github.com/svpcom/rtl8812au/blob/3577999972f350a2213e7509ae1f371b99fc96ab/core/efuse/rtw_efuse.c) lines 2972–2977):
+
+```c
+	(BW_CAP_160M | BW_CAP_80M | BW_CAP_40M | BW_CAP_20M | BW_CAP_10M | BW_CAP_5M),
+	...
+	(BW_CAP_80M | BW_CAP_40M | BW_CAP_20M | BW_CAP_10M | BW_CAP_5M),
+```
+
+### `8733bu`
+
+[`wifibroadcast`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wifibroadcast) lines 168–173 force **STBC/LDPC off** on first `video_settings`:
+
+```sh
+			"0bda:f72b" | "0bda:b733")
+				driver=8733bu
+				...
+				wifibroadcast cli -s .broadcast.stbc 0
+				wifibroadcast cli -s .broadcast.ldpc 0
+```
+
+**10 MHz transmit for `8733bu` is unverified** (no driver package in firmware `c8bbce9`).
 
 ---
 
@@ -56,26 +192,55 @@ Related reference (not always the binary OpenIPC ships for `88XXau`): [svpcom/rt
 
 | Parameter | Stock default | Source |
 |-----------|---------------|--------|
-| MCS index | **2** | [wfb.yaml](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wfb.yaml) line 7 |
-| Channel width | **20 MHz** (→ HT20 via `iw`) | `wfb.yaml` line 4; `wifibroadcast` lines 98–99 |
-| STBC | **0** in `wfb.yaml`; **1** on first boot for **88XXau** / **8812eu** when `/etc/system.ok` is absent | `wfb.yaml` line 11; [wifibroadcast](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wifibroadcast) lines 152–165 |
-| LDPC | **0** in `wfb.yaml`; **1** on first boot for **88XXau** / **8812eu** (same condition) | `wfb.yaml` line 12; same `wifibroadcast` lines 152–165 |
-| Guard interval | **Long** (wfb-ng default **short_gi = 0**) | [svpcom/wfb-ng@1e7f0bd…](https://github.com/svpcom/wfb-ng/blob/1e7f0bdf080d3fb26e2eff0261bbbfaba90e5ac3/src/tx.cpp) lines 1604–1606 (`bandwidth = 20`, `short_gi = 0`) — read at the commit vendored in this mod (`third_party/wfb-ng/`); OpenIPC firmware ships [ae2122c…](https://github.com/svpcom/wfb-ng/commit/ae2122c1fb70cd215bbc2e1b517b7b91f9401220) and does not pass `-G` on `wfb_tx` ([wifibroadcast](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wifibroadcast) lines 114–115) |
+| MCS index | **2** | `mcs_index: 2` in [`wfb.yaml`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wfb.yaml) line 7 (quoted above) |
+| Channel width | **20 MHz** (→ HT20 via `iw`) | `width: 20`; `load_interface` HT20/HT40+ quotes above |
+| STBC | **0** in `wfb.yaml`; **1** on first boot for **88XXau** / **8812eu** | `stbc: 0`; `video_settings` quotes above |
+| LDPC | **0** in `wfb.yaml`; **1** on first boot for **88XXau** / **8812eu** | `ldpc: 0`; same `video_settings` quotes |
+| Guard interval | **Long** (`short_gi = 0`; no `-G` on stock `wfb_tx`) | See wfb-ng quotes below |
 
-OpenIPC ships **wfb-ng** at [ae2122c1fb70cd215bbc2e1b517b7b91f9401220](https://github.com/svpcom/wfb-ng/commit/ae2122c1fb70cd215bbc2e1b517b7b91f9401220) ([OpenIPC/firmware@c8bbce9…](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/wifibroadcast-ng.mk) line 7). This mod vendors the same project at [1e7f0bdf080d3fb26e2eff0261bbbfaba90e5ac3](https://github.com/svpcom/wfb-ng/commit/1e7f0bdf080d3fb26e2eff0261bbbfaba90e5ac3) (`third_party/wfb-ng/`).
+OpenIPC pins **wfb-ng** at [ae2122c1fb70cd215bbc2e1b517b7b91f9401220](https://github.com/svpcom/wfb-ng/commit/ae2122c1fb70cd215bbc2e1b517b7b91f9401220) ([`wifibroadcast-ng.mk`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/wifibroadcast-ng.mk) line 7):
+
+```make
+WIFIBROADCAST_NG_VERSION = ae2122c1fb70cd215bbc2e1b517b7b91f9401220
+```
+
+`wfb_tx` defaults on that commit ([`tx.cpp`](https://github.com/svpcom/wfb-ng/blob/ae2122c1fb70cd215bbc2e1b517b7b91f9401220/src/tx.cpp) lines 1670–1680):
+
+```c
+    uint8_t k=8, n=12, radio_port=0;
+...
+    int bandwidth = 20;
+    int short_gi = 0;
+```
+
+This mod vendors wfb-ng at [1e7f0bd…](https://github.com/svpcom/wfb-ng/commit/1e7f0bdf080d3fb26e2eff0261bbbfaba90e5ac3) (`third_party/wfb-ng/`) with the same default pattern ([`tx.cpp`](../third_party/wfb-ng/src/tx.cpp) lines 1594–1606).
 
 ### First-boot `video_settings` overrides (STBC/LDPC)
 
-On first start when `/etc/system.ok` is absent, `video_settings` may **raise STBC and LDPC to 1** for **88XXau** and **8812eu** adapters:
-
-- [OpenIPC/firmware@c8bbce9…](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wifibroadcast) lines 152–165 (`wifibroadcast cli -s .broadcast.stbc 1` and `.broadcast.ldpc 1`).
-
-**8733bu** keeps **stbc 0 / ldpc 0** (lines 172–173). Those CLI values feed the same `wfb_tx -S/-L` paths as `wfb.yaml` once merged by `load_config` (lines 20–23, 106–115).
+Covered by the `video_settings` shell quotes in **Stock OpenIPC** and **`8733bu`**. **`8733bu`** keeps **stbc 0 / ldpc 0** while **88XXau** / **8812eu** get **1**. `load_config` merges `/rom` and `/etc` `wfb.yaml` (lines 20–23); `start_broadcast` passes `-S "$stbc" -L "$ldpc"` (lines 114–115).
 
 ### wfb-ng radiotap behaviour (what `-S`, `-L`, `-G`, `-B` mean)
 
-- **STBC / LDPC / short GI** set HT radiotap MCS flags ([wfb-ng@1e7f0bd…](https://github.com/svpcom/wfb-ng/blob/1e7f0bdf080d3fb26e2eff0261bbbfaba90e5ac3/src/wifibroadcast.cpp) lines 215–240: SGI bit; STBC field; `IEEE80211_RADIOTAP_MCS_FEC_LDPC`).
-- **`-B 10` and `-B 20`** both use the **HT 20 MHz MCS bandwidth flag** in radiotap ([wfb-ng@1e7f0bd…](https://github.com/svpcom/wfb-ng/blob/1e7f0bdf080d3fb26e2eff0261bbbfaba90e5ac3/src/wifibroadcast.cpp) lines 201–206). Actual RF bandwidth still depends on the **`iw` channel width** on the adapter (documented explicitly for rtl88x2eu: [README.md](https://github.com/libc0607/rtl88x2eu-20230815/blob/12977e4013ecafbae993b3b08d46bff87d6d7c67/README.md) lines 91–93).
+HT MCS flags ([wfb-ng@1e7f0bd `wifibroadcast.cpp`](https://github.com/svpcom/wfb-ng/blob/1e7f0bdf080d3fb26e2eff0261bbbfaba90e5ac3/src/wifibroadcast.cpp) lines 201–240):
+
+```c
+        case 10:
+        case 20:
+            flags |= IEEE80211_RADIOTAP_MCS_BW_20;
+            break;
+...
+        if (short_gi)
+        {
+            flags |= IEEE80211_RADIOTAP_MCS_SGI;
+        }
+...
+        if (ldpc)
+        {
+            flags |= IEEE80211_RADIOTAP_MCS_FEC_LDPC;
+        }
+```
+
+**`-B 10` and `-B 20`** both set the **HT 20 MHz** radiotap bandwidth flag (same `case 10` / `case 20` block). RF bandwidth still follows **`iw`** on the adapter (rtl88x2eu README 10 MHz quotes above).
 
 ---
 
@@ -135,9 +300,14 @@ case 'i':
 link_id = (uint32_t)strtoul(optarg, NULL, 10) & OIPC_WFB_LINK_ID_MASK;
 ```
 
-([`service/oipc_rx.c`](../service/oipc_rx.c) lines 799–800.) Typing hex on either side gives `link_id == 0` and a mismatched `channel_id` versus a decimal-configured peer; with Falcon MAC filtering enabled, addresses no longer match `57:42:46:41:4C:02`. On the air unit use **`-i 4604236`** (and the same on goggles). **Unverified:** whether OpenIPC-shipped `wfb_tx` at [ae2122c…](https://github.com/svpcom/wfb-ng/commit/ae2122c1fb70cd215bbc2e1b517b7b91f9401220) uses the same `-i` parsing.
+([`service/oipc_rx.c`](../service/oipc_rx.c) lines 799–800.) Typing hex on either side gives `link_id == 0` and a mismatched `channel_id` versus a decimal-configured peer; with Falcon MAC filtering enabled, addresses no longer match `57:42:46:41:4C:02`. On the air unit use **`-i 4604236`** (and the same on goggles). OpenIPC-shipped `wfb_tx` at [ae2122c…](https://github.com/svpcom/wfb-ng/commit/ae2122c1fb70cd215bbc2e1b517b7b91f9401220) uses the same base-10 `-i` parsing ([`tx.cpp`](https://github.com/svpcom/wfb-ng/blob/ae2122c1fb70cd215bbc2e1b517b7b91f9401220/src/tx.cpp) lines 1767–1768):
 
-OpenIPC's `wifibroadcast` script passes `-i "$link_id"` to `wfb_tx` but does not pass `-p` in `start_broadcast`, so broadcast uses the `wfb_tx` default `radio_port = 0` unless that script is overridden ([OpenIPC/firmware `wifibroadcast`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wifibroadcast) lines 112–115; [`tx.cpp`](../third_party/wfb-ng/src/tx.cpp) lines 1594, 1650–1651). On goggles, `oipc_rx` must use the same `link_id`/`radio_port` pair because it checks the resulting session `channel_id` ([`oipc_rx.c`](../service/oipc_rx.c) lines 525, 776–777, 802–803, 819; [`oipc_wire.c`](../service/oipc_wire.c) lines 37–40).
+```c
+        case 'i':
+            link_id = ((uint32_t)atoi(optarg)) & 0xffffff;
+```
+
+OpenIPC's `wifibroadcast` **`start_broadcast`** passes `-i "$link_id"` but **no `-p`**, so broadcast uses `radio_port = 0` ([`wifibroadcast`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wifibroadcast) `start_broadcast` quote above; [`tx.cpp`](https://github.com/svpcom/wfb-ng/blob/ae2122c1fb70cd215bbc2e1b517b7b91f9401220/src/tx.cpp) line 1670 `radio_port=0`). On goggles, `oipc_rx` must use the same `link_id`/`radio_port` pair because it checks the resulting session `channel_id` ([`oipc_rx.c`](../service/oipc_rx.c) lines 525, 776–777, 802–803, 819; [`oipc_wire.c`](../service/oipc_wire.c) lines 37–40).
 
 On Sparrow2 capture the transport enables **`mac_filter = 1`** ([`transport_sparrow2_sdr.c`](../service/onboard/transport_sparrow2_sdr.c) lines 560, 1123, 1353). With filtering on, the Viterbi stage can **abort early** when partial header checks fail ([`ofdm_viterbi.c`](../service/onboard/ofdm_viterbi.c) lines 207–224). Delivery at `ofdm_rx.c` line 610 applies to **FCS-good** frames only: they are emitted when `!mac_filter || meta->mac_matched` ([`ofdm_rx.c`](../service/onboard/ofdm_rx.c) lines 603–612). For **FCS-bad** frames, a salvage path can still deliver regardless of `mac_filter` if at least one sub-block validates and either one Falcon address matches or at least two sub-blocks validate; that path sets `meta->mac_matched = 1` itself ([`ofdm_rx.c`](../service/onboard/ofdm_rx.c) lines 617–649). The copied Falcon receiver in this mod is **not built or ported** yet ([`service/onboard/README.md`](../service/onboard/README.md) lines 10–11).
 
@@ -184,15 +354,25 @@ So the `ofdm_types.h` comment `> 1500 B` is true for MCS 2+ at feasible burst si
 
 ## What to change on the air unit (for onboard goggles receive)
 
-These follow from the sources above; none were exercised on hardware in this lane.
+These follow from the sources above; none were exercised on hardware for this document.
 
-1. **Use a driver that exposes 10 MHz** (`iw dev wlan0 set channel <ch> 10MHz` or equivalent per driver docs — [realtek-wlan@ee92cdf…](https://github.com/OpenIPC/realtek-wlan/blob/ee92cdfa8c9e19321157df53471f891d69ba29a9/os_dep/linux/ioctl_cfg80211.c) lines 6888–6890; [rtl88x2eu README](https://github.com/libc0607/rtl88x2eu-20230815/blob/12977e4013ecafbae993b3b08d46bff87d6d7c67/README.md) lines 89–92). Stock `load_interface` **must be extended or overridden** — it never sets 10 MHz ([OpenIPC/firmware `wifibroadcast`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wifibroadcast) lines 98–99).
+1. **Use a driver that exposes 10 MHz** — documented for **`8812eu`**: `iw dev wlan0 set channel <ch> 10MHz` plus radiotap **`-B 20`** (rtl88x2eu README lines 91–93, quoted above). **`88XXau`** OpenIPC fork cfg80211 **set** does not apply 10 MHz width (quotes above); treating **`8733bu`** as 10 MHz-capable is **unverified**. Stock `load_interface` **must be extended or overridden** — it only sets HT20/HT40+ (`load_interface` quote above).
 
 2. **Align wfb-ng with 10 MHz practice** on rtl88x2eu-class hardware: keep **`-B 20`** (or try **`-B 10`**) while **`iw` is on 10 MHz** ([rtl88x2eu `rtw_proc.c`](https://github.com/libc0607/rtl88x2eu-20230815/blob/12977e4013ecafbae993b3b08d46bff87d6d7c67/os_dep/linux/rtw_proc.c) lines 1609–1612). For **8812EU** monitor centre frequency, **`monitor_chan_override`** may be required (same file, lines 1604–1612). **Unverified** on every OpenIPC board + module combination.
 
 3. **Set the Falcon-compatible address tuple** if MAC filtering stays enabled: configure **`link_id` = `4604236`** (decimal; **do not** pass `0x46414C` — see **Falcon MAC filter vs wfb-ng frames**) and **`radio_port` = `2`**, so `channel_id = 0x46414C02` (`57:42:46:41:4C:02`) on both sides. On the air unit, edit the `wifibroadcast` script **`start_broadcast`** line to pass **`-p 2`** to `wfb_tx` (stock lines 112–115 pass `-i` only; default `radio_port` is **0** in [`tx.cpp`](../third_party/wfb-ng/src/tx.cpp) lines 1594, 1650–1651). Set `wfb.yaml` / CLI **`link_id`** to **`4604236`** for `-i "$link_id"`. Start goggles **`oipc_rx`** with **`-i 4604236 -p 2`** ([`oipc_rx.c`](../service/oipc_rx.c) lines 799–803, 819; [`wifibroadcast.hpp`](../third_party/wfb-ng/src/wifibroadcast.hpp) lines 176–177, 189–193; [`tx.cpp`](../third_party/wfb-ng/src/tx.cpp) line 1803).
 
-4. **Set `broadcast.mcs_index` to 2, 3, or 4** and **cap PSDU size**: keep air-unit frames **≤ about 2000 B PSDU at MCS 2**, and **≤ 2048 B at MCS 3 or 4** (decoder hard limit — [`ofdm_types.h`](../service/onboard/ofdm_types.h) line 35; [`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c) lines 500, 573). MCS 1 is Falcon-compatible but only with smaller payloads (~1330 B PSDU at 10 MHz; see **Frame-length limits at 10 MHz**) ([wfb.yaml](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wfb.yaml) line 7; MCS gate [`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c) lines 1427–1431). wfb-ng defaults allow much larger packets (`WIFI_MTU 4045`); shrink MTU or fragment on the air unit if needed.
+4. **Set `broadcast.mcs_index` to 2, 3, or 4** and **cap PSDU size**: keep air-unit frames **≤ about 2000 B PSDU at MCS 2**, and **≤ 2048 B at MCS 3 or 4** (decoder hard limit — [`ofdm_types.h`](../service/onboard/ofdm_types.h) line 35; [`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c) lines 500, 573). MCS 1 is Falcon-compatible but only with smaller payloads (~1330 B PSDU at 10 MHz; see **Frame-length limits at 10 MHz**) (`mcs_index: 2` in `wfb.yaml`; MCS gate [`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c) lines 1427–1431). wfb-ng ingests **UDP video datagrams** up to `WIFI_MTU` (4045 in [`wifibroadcast.hpp`](../third_party/wfb-ng/src/wifibroadcast.hpp) line 115); cap size at the encoder/UDP source. OpenIPC sets interface MTU from **`wireless.mlink`** (default **1500** in `wfb.yaml`) and aligns Majestic **`rtsp.naluSize`** to **`mlink - 100`** in `load_mlink` ([`wifibroadcast`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wifibroadcast) lines 75–91):
+
+```sh
+	ifconfig "$wfb_dev" mtu "$mlink"
+	...
+	nalu=$((mlink - 100))
+	if [ "$(cli -g .rtsp.naluSize)" != "$nalu" ]; then
+		cli -s .rtsp.naluSize "$nalu"
+```
+
+Lower **`mlink`** / **`rtsp.naluSize`** (via `wifibroadcast cli` or `/etc/wfb.yaml`) if PSDUs must stay under Falcon's ~2000 B budget at MCS 2.
 
 5. **Force `broadcast.stbc 0` and `broadcast.ldpc 0`** even if first-boot `video_settings` set them to **1** on 88XXau / 8812eu ([wifibroadcast](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wifibroadcast) lines 156–165). Falcon has **no** STBC/LDPC decode ([`ofdm_viterbi.c`](../service/onboard/ofdm_viterbi.c) lines 2–9).
 
@@ -206,9 +386,9 @@ These follow from the sources above; none were exercised on hardware in this lan
 
 ## Unverified / out of scope
 
-- **External reference trees** were not available in this lane. Claims citing [OpenIPC/firmware@c8bbce9…](https://github.com/OpenIPC/firmware/commit/c8bbce9e37310ce42a6b93bdbf8662ae033520de) (`wfb.yaml`, `wifibroadcast`, driver `.mk` pins), [libc0607/rtl88x2eu](https://github.com/libc0607/rtl88x2eu-20230815), [OpenIPC/realtek-wlan](https://github.com/OpenIPC/realtek-wlan), [svpcom/rtl8812au](https://github.com/svpcom/rtl8812au), and the **commit hashes** pinned in OpenIPC recipes need a reader with repository access to confirm before treating them as reviewed fact.
-- **`wfb_tx` defaults on the air unit** — long GI (`short_gi = 0`) and **`radio_port = 0`** when `-p` is omitted are quoted from vendored [wfb-ng@1e7f0bd…](https://github.com/svpcom/wfb-ng/commit/1e7f0bdf080d3fb26e2eff0261bbbfaba90e5ac3) [`tx.cpp`](../third_party/wfb-ng/src/tx.cpp) lines 1594–1606; OpenIPC ships [ae2122c…](https://github.com/svpcom/wfb-ng/commit/ae2122c1fb70cd215bbc2e1b517b7b91f9401220) instead — **not diffed here**.
 - **Over-the-air confirmation** that each OpenIPC-supported USB module produces a **10 MHz HT-MF** waveform decodable by Falcon when only software sources above are followed.
+- **`88XXau` / OpenIPC realtek-wlan:** cfg80211 **set** path does not apply `CHANNEL_WIDTH_10` (quotes above); whether another API (WEXT, module param, or patched script) achieves 10 MHz TX on shipped images is **not** confirmed here.
+- **Exact git revision** of [libc0607/rtl88x2eu-20230815](https://github.com/libc0607/rtl88x2eu-20230815) baked into a given image when the recipe uses `RTL88X2EU_OPENIPC_VERSION = HEAD` ([`rtl88x2eu-openipc.mk`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/rtl88x2eu-openipc/rtl88x2eu-openipc.mk) line 8); quotes use commit [12977e4…](https://github.com/libc0607/rtl88x2eu-20230815/commit/12977e4013ecafbae993b3b08d46bff87d6d7c67).
 - **8733bu** **10 MHz** transmit path (driver recipe not in [OpenIPC/firmware@c8bbce9](https://github.com/OpenIPC/firmware/tree/c8bbce9e37310ce42a6b93bdbf8662ae033520de)).
 - **8812EU** narrowband firmware swap (`CONFIG_NARROWBAND_SUPPORTING`, `hal8822e_fw_10M`) for AP/STA — [rtl88x2eu README](https://github.com/libc0607/rtl88x2eu-20230815/blob/12977e4013ecafbae993b3b08d46bff87d6d7c67/README.md) lines 113–120 — not required for monitor/injection path but **not tested** here.
 - Whether **legacy 11a-only** wfb-ng (no HT-SIG) interoperates with OpenIPC defaults (stock uses **HT MCS 2**, not pure 11a).

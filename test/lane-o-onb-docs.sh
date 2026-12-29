@@ -6,7 +6,8 @@
 # (No cc compile step; hygiene checks only.)
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+LANE_TIMEOUT_SEC="${LANE_TIMEOUT_SEC:-120}"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 DOC="docs/onboard-radio.md"
@@ -18,9 +19,16 @@ if grep -qE '/home/[^/ ]+/|/Users/|~/|/dev/g3/' "$DOC"; then
   exit 1
 fi
 
-python3 - <<'PY'
+timeout "$LANE_TIMEOUT_SEC" python3 - <<'PY'
 import pathlib
+import signal
 import sys
+
+def on_alarm(_signum, _frame):
+    raise TimeoutError("lane-o-onb-docs python check timed out")
+
+signal.signal(signal.SIGALRM, on_alarm)
+signal.alarm(60)
 
 doc = pathlib.Path("docs/onboard-radio.md").read_text(encoding="utf-8")
 if len(doc.strip()) < 500:
