@@ -70,6 +70,10 @@ start all_arrive joined_4ant 4 4 --mcs 2 --joined 80 --bytes 1400
 start all_arrive after_block_ack 4 1 --mcs 2 --block-ack 80
 start all_arrive after_block_ack_4ant 4 4 --mcs 4 --block-ack 80
 
+# A strong signal with an echo nearly as strong: the carriers in the notches hold weak but good bits.
+start all_arrive notches_mcs2 12 1 --mcs 2 --echo 0.97 --echo-delay 1.5 --bytes 1400 --snr 32
+start all_arrive notches_mcs4 12 1 --mcs 4 --echo 0.97 --echo-delay 1.5 --bytes 1400 --snr 32
+
 while [ -n "$(jobs -rp)" ]; do wait -n || failed=1; done
 [ "$failed" = 0 ] || { echo "ERROR: packets were lost" >&2; exit 1; }
 echo "OK: onboard modes"

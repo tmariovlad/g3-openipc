@@ -221,9 +221,10 @@ def make_psdu(length: int, seq: int) -> bytes:
     return body + struct.pack("<I", zlib.crc32(body))
 
 
-def receive(rng, frames, antennas: int, snr_db: float, echo: float = 0.0, ppm: float = 0.0) -> np.ndarray:
+def receive(rng, frames, antennas: int, snr_db: float, echo: float = 0.0, ppm: float = 0.0,
+            echo_delay: float = 2.0) -> np.ndarray:
     """What the radio samples at 192/125 of the channel's rate, [antennas, n, 2] int8. Every chain reaches every antenna with
-    its own phase and, with echo > 0, one echo of that amplitude two samples later. ppm: how much faster the sender's clock is."""
+    its own phase and, with echo > 0, one echo of that amplitude so many samples later. ppm: how much faster the sender's clock is."""
     fs_ratio = 192 / 125
     parts = [np.zeros((antennas, 3000), complex)]
     for w in frames:
@@ -232,7 +233,7 @@ def receive(rng, frames, antennas: int, snr_db: float, echo: float = 0.0, ppm: f
         k = np.fft.fftfreq(n)
         gain = np.exp(2j * np.pi * rng.random((antennas, w.shape[0])))
         late = echo * np.exp(2j * np.pi * rng.random((antennas, w.shape[0])))
-        h = gain[:, :, None] + late[:, :, None] * np.exp(-2j * np.pi * k * 2.0)
+        h = gain[:, :, None] + late[:, :, None] * np.exp(-2j * np.pi * k * echo_delay)
         y = np.einsum("acn,cn->an", h, spec)
         m = n * 192 // 125
         wide = np.zeros((antennas, m * (8 if ppm else 1)), complex)
@@ -271,6 +272,7 @@ def main() -> int:
     ap.add_argument("--packets", type=int, default=4)
     ap.add_argument("--snr", type=float, default=30.0)
     ap.add_argument("--echo", type=float, default=0.0)
+    ap.add_argument("--echo-delay", type=float, default=2.0, help="in samples of the channel's rate")
     ap.add_argument("--ppm", type=float, default=0.0)
     ap.add_argument("--joined", type=int, metavar="GAP", help="all packets in a row, this many samples apart")
     ap.add_argument("--block-ack", type=int, metavar="GAP", help="a legacy frame this many samples before each packet")
@@ -285,7 +287,7 @@ def main() -> int:
         frames = [joined([block_ack(f.shape[0]), f], a.block_ack) for f in frames]
     if a.joined is not None:
         frames = [joined(frames, a.joined)]
-    write_capture(a.out, receive(rng, frames, a.antennas, a.snr, a.echo, a.ppm))
+    write_capture(a.out, receive(rng, frames, a.antennas, a.snr, a.echo, a.ppm, a.echo_delay))
     return 0
 
 
