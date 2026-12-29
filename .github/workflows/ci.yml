@@ -10,7 +10,10 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    container: debian:bookworm-slim
+    container:
+      image: debian:bookworm-slim
+      # an init that reaps: the USB probe test kills processes and waits for them to be gone
+      options: --init
     steps:
       - name: Install test tools
         run: |
