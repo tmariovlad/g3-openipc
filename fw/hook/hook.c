@@ -649,6 +649,7 @@ static void pk_spin(uint32_t from, uint32_t cycles)
     for (uint32_t i = 0; i < cycles / 4u && REG32(DWT_CYCCNT) - from < cycles; i++) { }
 }
 
+#define PK_CPT   620000u        /* core cycles of a ms, about, where they cannot be measured */
 #define PK_LATE  5u              /* a frame may be this part of a ms late for the sake of the other tasks */
 static uint32_t g_pk_tick;      /* core cycles at a tick */
 #define PK_BUSY_MAX 16u         /* frames without a pause of a tick */
@@ -670,7 +671,7 @@ COLD static void run_iq_stream_packed(void *dev, const struct stream_req *rq)
         /* once, and before the ring is armed: this takes 8 ms, a whole lap */
         uint32_t c = 0u;
         for (int i = 0; i < 4; i++) c += pk_cycles_per_tick();
-        g_pk_gw.cpt = c / 4u;
+        g_pk_gw.cpt = c >= 4u ? c / 4u : PK_CPT;    /* divided by below: never 0, even if the counter stands still */
     }
     if (!resumed) {
         g_pk_gw.c4k = (g_pk_gw.cpt * 64u) / (PK_SUBFRAME / 64u);

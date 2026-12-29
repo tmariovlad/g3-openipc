@@ -294,6 +294,14 @@ static void trouble(void)
     (void)stream(16u, &r, 8u, &st);
     CHECK((st.ccr >> 16 & 1u) == 0u, "the cache was turned on");
 
+    radio("the cycle counter stands still");
+    sim.no_cycles = 1;
+    ask(CMD_IQ_STREAM_PACKED, 64u, 4u, 0u, F20, NULL, 0);
+    run();
+    at = 0; r = answer(&at, CMD_IQ_STREAM_PACKED); next_k = 0u;
+    CHECK(stream(16u, &r, 64u, &st) == 0u && st.cycles_per_tick == 620000u && st.pack_cycles_lo == 0u, "lost %u", (unsigned)st.lost);
+    CHECK(sim.awake_max <= 18u, "%u frames without letting the other tasks run", (unsigned)sim.awake_max);
+
     radio("USB no faster than the samples");
     sim.kbps = 60000u;
     ask(CMD_IQ_STREAM_PACKED, 256u, 4u, 0u, F20, NULL, 0);
