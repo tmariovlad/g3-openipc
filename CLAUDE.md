@@ -1,0 +1,101 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+The hard rules, the directory layout and the test prerequisites are in [AGENTS.md](AGENTS.md), imported here:
+
+@AGENTS.md
+
+## What this is
+
+A tinkerglass mod that receives OpenIPC (wfb-ng) video on DJI Goggles 3. Nothing has been built for or run on
+goggles yet: every result in this repository comes from host tests or a simulator. Keep that distinction in code
+comments and docs, which mark claims as verified or unverified.
+
+## Commands
+
+There is no build system. Each `test/lane-*.sh` compiles what it needs into a temporary directory and runs it.
+
+```sh
+bash test/host-tests.sh               # everything, as in CI
+bash test/lane-o-rtp.sh               # one lane; run from the repository root
+bash tools/check_build.sh --manifest  # mod.json checks only
+bash tools/check_build.sh ELF...      # size budget (3 MiB) and allowed NEEDED of device binaries
+```
+
+- `host-tests.sh` picks up any new `test/lane-*.sh` by itself. It also compiles every `build.bins` program with only
+  the flags and include directories `mod.json` declares, so a new source file must be added there too.
+- The full run takes about 9 minutes. The slow lanes are `lane-o-onb-port.sh` (about 4 minutes), `lane-o-rx.sh`,
+  `lane-o-onb-wfb.sh`, `lane-o-probe.sh` and `lane-o-vectors.sh`; the others take seconds.
+- There is no separate linter: project sources compile with `-Wall -Wextra -Werror`.
+- Tests need Linux (ELF, `/proc`, `prctl`, GNU `ld --wrap`). On Windows use WSL and a checkout with LF line endings
+  (`git clone -c core.autocrlf=false`): there is no `.gitattributes`, and with CRLF the scripts stop at
+  `set: pipefail: invalid option name`.
+- Device binaries come from tinkerglass's `./tg dev pack`, which CI runs through a reusable workflow. It is not part
+  of this repository.
+
+## Architecture
+
+Separate programs, joined only by loopback UDP and supervised by `oipc_session`:
+
+```text
+oipc_usb      (usb/, C++, devourer) --+
+                                      +--> UDP 5602 --> oipc_rx --> UDP 5600 --> oipc_view --> screen
+oipc_onboard  (service/onboard/)    --+    wrxfwd_t     decrypt,    RTP          depacketise,
+                                           + wfb packet FEC                      hardware decode
+```
+
+- **Radio sources** take the same arguments (`--channel-id --wifi-channel --width --udp-port`; `oipc_usb` also needs
+  `--device`) and send the same datagram, so everything after port 5602 does not know which one is running.
+  `channel_id` is `link_id << 8 | radio_port`.
+- **`oipc_session`** (menu entry `toggle`) polls the config file, the USB adapter and the key `gs.key` in the mod's
+  data directory, and restarts children with backoff. Changing `source` restarts all children; `channel`,
+  `width_mhz` or `link_id` restart the radio and `oipc_rx`; `codec` restarts only `oipc_view`. Without a valid key
+  nothing runs. Paths, ports and child binaries can be overridden with the `OIPC_SESSION_*` and `TG_*` variables,
+  which is how the tests drive it.
+- **`oipc_rx`** is a C port of wfb-ng's aggregator (`rx.cpp`), with TweetNaCl and local ChaCha20-Poly1305 instead of
+  libsodium. `lane-o-rx.sh` compares its output with the real `wfb_rx`.
+- **`oipc_view`** goes `oipc_rtp` (RTP to Annex-B) -> `oipc_video` -> `video_out`, which `dlopen`s the DJI vendor
+  libraries at run time. Host tests replace them through `test/oipc_video_hal_fake.c`, so the vendor ABI is untested.
+- **`service/onboard/`** is a 10 MHz OFDM receiver copied from Tinkerglass-Mod-Falcon. Its capture code has safety
+  guards (armed check, service lock, temperature watchdog, a guardian process that restores the stock radio). Do not
+  remove or bypass them.
+
+Test vectors are generated on every run and never stored: `tools/make_vectors.sh` runs the real `wfb_tx` in debug
+mode behind `tools/run_wfb_tx_guard.sh`, and `tools/make_ofdm_vectors.py` turns those packets into radio samples.
+
+## Things that are easy to break
+
+- **Licence boundary.** `usb/` is GPL-2.0-or-later and must not include `include/oipc_wire.h` or link
+  `service/oipc_wire.c` (GPL-3.0). `usb/oipc_usb_wire.*` duplicates the datagram layout on purpose;
+  `test/oipc_usb_wire_layout_test.c` checks that the two match. Change both together.
+- **Settings live in several places:** `config` in `mod.json`, `include/oipc_settings.h`, `service/oipc_settings.c`, and
+  the expected values in `test/oipc_mod_manifest_test.py`, which checks `mod.json` against the header.
+- **`mod.json` is under test.** `tools/check_build.sh` and `test/mod_build_manifest.py` both require a fixed phrase in
+  its `description` and require that `oipc_usb` and `oipc_onboard` are absent from `build.bins`. One `.cpp` entry
+  there breaks the whole device build, because the tinkerglass builder compiles only C.
+- **`oipc_onboard` exists, although some text says it does not.** `service/oipc_onboard.c` is on `main` and
+  `test/lane-o-onb-wfb.sh` builds and tests it. `docs/device-build.md`, the `mod.json` description and the two checks
+  above still say otherwise; update them together.
+- **`oipc_onboard` rejects the default channel.** It accepts only 5470-5969 MHz, and the default channel 36 is
+  5180 MHz. The width is always 10 MHz for onboard, and USB turns 10 into 20.
+- `host-tests.sh` fails if a transmit call name (such as `pcap_inject` or `AF_PACKET`) appears anywhere in `service/`,
+  `usb/` or `include/`, comments included, or if any `*.key` file is in the tree.
+- Copied code (`third_party/`, `service/onboard/`, the `fpvos_*` files) has its origin and commit recorded in
+  `THIRD-PARTY-NOTICES`. Keep that current when you add or change such files.
+
+## Documentation
+
+- [README.md](README.md): project status and the two receive paths, USB adapter and onboard radio.
+- [docs/device-build.md](docs/device-build.md): NDK build limits, why `oipc_usb` cannot be built yet, devourer and
+  libusb pins.
+- [docs/usb-probe.md](docs/usb-probe.md): `tools/usb_probe.sh`, which checks on the goggles whether the USB-C port can
+  be a host (OTG) for the RTL8812EU adapter.
+- [docs/onboard-radio.md](docs/onboard-radio.md): what an OpenIPC air unit must transmit for the onboard decoder
+  (10 MHz, MCS 1-4, no STBC or LDPC); stock firmware does not.
+- [docs/onboard-dsp.md](docs/onboard-dsp.md): cost of moving the onboard receiver to the radio's CEVA DSP; the FFT
+  kernel in `dsp/` runs only in the simulator.
+- [service/onboard/README.md](service/onboard/README.md): changes from Falcon and which frames are dropped.
+- [tools/VECTOR_FORMAT.md](tools/VECTOR_FORMAT.md) and [tools/OFDM_VECTOR_FORMAT.md](tools/OFDM_VECTOR_FORMAT.md):
+  file formats of the wfb-ng packet vectors and the OFDM sample vectors.
+- [third_party/ceva-sdk/README.md](third_party/ceva-sdk/README.md): origin of the CEVA-XC assembler and simulator.
