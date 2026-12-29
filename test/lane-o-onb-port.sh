@@ -7,7 +7,7 @@ exec 2>&1
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 ONB="$ROOT/service/onboard"
-SAN=( -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer )
+SAN=( -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer )
 OFDM_SRCS=(
   "$ONB/ofdm_tables.c"
   "$ONB/ofdm_squelch.c"
