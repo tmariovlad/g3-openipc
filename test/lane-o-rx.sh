@@ -71,7 +71,7 @@ g++ "${WFB_REF_CXXFLAGS[@]}" -std=gnu++11 \
   "-DWFB_VERSION=\"${vstr}\"" \
   -I"$WFB_SRC/src" \
   -c -o "$work/rx.o" "$WFB_SRC/src/rx.cpp"
-cc "${ZFEX_CFLAGS[@]}" -std=gnu99 \
+cc "${ZFEX_CFLAGS[@]}" -Wno-address-of-packed-member -std=gnu99 \
   -I"$WFB_SRC/src" \
   -c -o "$work/radiotap.o" "$WFB_SRC/src/radiotap.c"
 cc "${ZFEX_CFLAGS[@]}" -Wno-sign-compare -std=gnu99 \
