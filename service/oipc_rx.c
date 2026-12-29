@@ -8,6 +8,7 @@
 #define _GNU_SOURCE
 #include "oipc_rx.h"
 #include "oipc_crypto.h"
+#include "oipc_fuzz.h"
 
 #include "zfex.h"
 
@@ -45,6 +46,12 @@
     (OIPC_MAX_SESSION_PACKET - OIPC_CRYPTO_BOX_MACBYTES - oipc_wsession_hdr_wire_size())
 #define OIPC_WRXFWD_WIRE_SIZE \
     (1u + OIPC_RX_ANT_MAX + OIPC_RX_ANT_MAX + OIPC_RX_ANT_MAX + 2u + 1u + 1u)
+
+#ifdef OIPC_FUZZ_COUNTERS
+#define RX_HIT(F) (oipc_rx_fuzz_mut()->F++)
+#else
+#define RX_HIT(F) ((void)0)
+#endif
 
 static int mod_n(int x, int base)
 {
@@ -118,7 +125,7 @@ static void emit_fec_fragment(oipc_rx *rx, int ring_idx, int fragment_idx)
 
     avail = ring->fragment_map[fragment_idx];
     if (avail < oipc_wpacket_hdr_wire_size()) {
-        avail = oipc_wpacket_hdr_wire_size();
+        return;
     }
     st = oipc_wpacket_hdr_decode(packet_raw, avail, &phdr);
     if (st != OIPC_WIRE_OK) {
@@ -132,8 +139,12 @@ static void emit_fec_fragment(oipc_rx *rx, int ring_idx, int fragment_idx)
     if (packet_size > OIPC_MAX_PAYLOAD_SIZE) {
         return;
     }
+    if ((size_t)oipc_wpacket_hdr_wire_size() + (size_t)packet_size > avail) {
+        return;
+    }
     if ((phdr.flags & OIPC_WFB_PACKET_FEC_ONLY) == 0) {
         send_to_socket(rx, payload, packet_size);
+        RX_HIT(data_emit);
     }
 }
 
@@ -176,6 +187,7 @@ static void apply_fec(oipc_rx *rx, int ring_idx)
         ZFEX_SC_OK) {
         return;
     }
+    RX_HIT(data_fec_apply);
 }
 
 static void close_block(oipc_rx *rx, int ring_idx)
@@ -263,6 +275,9 @@ static void flush_ring(oipc_rx *rx)
     int i = rx->rx_ring_front;
     int c = rx->rx_ring_alloc;
 
+    if (c > 0) {
+        RX_HIT(flush_ring);
+    }
     while (c > 0) {
         oipc_rx_ring_item *item = &rx->rx_ring[i];
         int f_idx;
@@ -344,14 +359,6 @@ static int get_block_ring_idx(oipc_rx *rx, uint64_t block_idx)
     }
 }
 
-static uint64_t get_flush_ts(const oipc_rx *rx)
-{
-    if (rx->block_timeout_ms > 0 && rx->rx_ring_alloc > 0) {
-        return rx->rx_ring[rx->rx_ring_front].alloc_ts + (uint64_t)rx->block_timeout_ms;
-    }
-    return UINT64_MAX;
-}
-
 static void flush_blocks(oipc_rx *rx)
 {
     uint64_t ts = time_ms();
@@ -369,6 +376,7 @@ static void flush_blocks(oipc_rx *rx)
         close_block(rx, rx->rx_ring_front);
         rx->rx_ring_front = mod_n(rx->rx_ring_front + 1, OIPC_RX_RING_SIZE);
         rx->rx_ring_alloc--;
+        RX_HIT(flush_timeout);
     }
 }
 
@@ -388,11 +396,13 @@ static void process_data_packet(oipc_rx *rx, const uint8_t *buf, size_t size, co
   (void)sender;
 
     if (rx->fec_p == NULL) {
+        RX_HIT(data_no_fec);
         return;
     }
 
     st = oipc_wblock_hdr_decode(buf, size, &block_hdr);
     if (st != OIPC_WIRE_OK) {
+        RX_HIT(data_bad_hdr);
         return;
     }
 
@@ -400,16 +410,19 @@ static void process_data_packet(oipc_rx *rx, const uint8_t *buf, size_t size, co
             decrypted, &decrypted_len, buf + oipc_wblock_hdr_wire_size(),
             (unsigned long long)(size - oipc_wblock_hdr_wire_size()), buf,
             (unsigned long long)oipc_wblock_hdr_wire_size(), buf + 1, rx->session_key) != 0) {
+        RX_HIT(data_decrypt_fail);
         return;
     }
 
     if (decrypted_len < oipc_wpacket_hdr_wire_size() || decrypted_len > OIPC_MAX_FEC_PAYLOAD) {
+        RX_HIT(data_bad_plain);
         return;
     }
 
     block_idx = block_hdr.data_nonce >> 8;
     fragment_idx = (uint8_t)(block_hdr.data_nonce & 0xffu);
     if (block_idx > OIPC_MAX_BLOCK_IDX || fragment_idx >= (uint8_t)rx->fec_n) {
+        RX_HIT(data_bad_frag);
         return;
     }
 
@@ -417,9 +430,11 @@ static void process_data_packet(oipc_rx *rx, const uint8_t *buf, size_t size, co
     if (ring_idx < 0) {
         return;
     }
+    RX_HIT(data_ring);
 
     p = &rx->rx_ring[ring_idx];
     if (p->fragment_map[fragment_idx]) {
+        RX_HIT(data_dup_frag);
         return;
     }
 
@@ -438,6 +453,7 @@ static void process_data_packet(oipc_rx *rx, const uint8_t *buf, size_t size, co
             close_block(rx, ring_idx);
             rx->rx_ring_front = mod_n(rx->rx_ring_front + 1, OIPC_RX_RING_SIZE);
             rx->rx_ring_alloc--;
+            RX_HIT(data_block_done);
             return;
         }
     }
@@ -481,6 +497,7 @@ static void process_data_packet(oipc_rx *rx, const uint8_t *buf, size_t size, co
         close_block(rx, ring_idx);
         rx->rx_ring_front = mod_n(rx->rx_ring_front + 1, OIPC_RX_RING_SIZE);
         rx->rx_ring_alloc--;
+        RX_HIT(data_block_done);
     }
 }
 
@@ -495,11 +512,13 @@ static int handle_session(oipc_rx *rx, const uint8_t *buf, size_t size)
 
     if (size < oipc_wsession_hdr_wire_size() + oipc_wsession_data_wire_size() + OIPC_CRYPTO_BOX_MACBYTES ||
         size > OIPC_MAX_SESSION_PACKET) {
+        RX_HIT(session_reject);
         return -1;
     }
 
     st = oipc_wsession_hdr_decode(buf, size, &shdr);
     if (st != OIPC_WIRE_OK || shdr.packet_type != OIPC_WFB_PACKET_SESSION) {
+        RX_HIT(session_reject);
         return -1;
     }
 
@@ -511,11 +530,13 @@ static int handle_session(oipc_rx *rx, const uint8_t *buf, size_t size)
                                   buf + oipc_wsession_hdr_wire_size(),
                                   (unsigned long long)(size - oipc_wsession_hdr_wire_size()),
                                   shdr.session_nonce, rx->tx_publickey, rx->rx_secretkey) != 0) {
+        RX_HIT(session_decrypt_fail);
         return -1;
     }
 
     st = oipc_wsession_data_decode(session_tmp, (size_t)plain_len, &sdata, &tags_len);
     if (st != OIPC_WIRE_OK) {
+        RX_HIT(session_data_bad);
         return -1;
     }
 
@@ -540,17 +561,21 @@ static int handle_session(oipc_rx *rx, const uint8_t *buf, size_t size)
         if (init_fec(rx, (int)sdata.fec_k, (int)sdata.fec_n) != 0) {
             return -1;
         }
+        RX_HIT(session_fec_init);
     }
 
     memcpy(rx->session_packet, buf, size);
     rx->session_packet_len = size;
+    RX_HIT(session_ok);
     return 0;
 }
 
 void oipc_rx_process_packet(oipc_rx *rx, const uint8_t *buf, size_t size, const oipc_wrxfwd *fwd,
                             const struct sockaddr_in *sender)
 {
+    RX_HIT(entry);
     if (size == 0 || size > OIPC_MAX_FORWARDER_PACKET) {
+        RX_HIT(reject_size);
         return;
     }
 
@@ -558,6 +583,7 @@ void oipc_rx_process_packet(oipc_rx *rx, const uint8_t *buf, size_t size, const 
     case OIPC_WFB_PACKET_DATA:
         if (size < oipc_wblock_hdr_wire_size() + OIPC_CRYPTO_AEAD_CHACHA20POLY1305_ABYTES +
                       oipc_wpacket_hdr_wire_size()) {
+            RX_HIT(reject_short_data);
             return;
         }
         process_data_packet(rx, buf, size, fwd, sender);
@@ -574,32 +600,6 @@ void oipc_rx_process_packet(oipc_rx *rx, const uint8_t *buf, size_t size, const 
     default:
         return;
     }
-}
-
-static int open_rx_socket(int port)
-{
-    struct sockaddr_in saddr;
-    int fd;
-    int opt = 1;
-
-    fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0) {
-        return -1;
-    }
-    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) != 0) {
-        close(fd);
-        return -1;
-    }
-    memset(&saddr, 0, sizeof(saddr));
-    saddr.sin_family = AF_INET;
-    /* OpenIPC receiver listens only on loopback, unlike upstream's INADDR_ANY default. */
-    saddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    saddr.sin_port = htons((uint16_t)port);
-    if (bind(fd, (struct sockaddr *)&saddr, sizeof(saddr)) < 0) {
-        close(fd);
-        return -1;
-    }
-    return fd;
 }
 
 oipc_rx *oipc_rx_create(const char *keypair_path, uint64_t epoch, uint32_t channel_id,
@@ -671,6 +671,41 @@ void oipc_rx_destroy(oipc_rx *rx)
         close(rx->out_sock);
     }
     free(rx);
+}
+
+#ifndef OIPC_RX_FUZZ_HARNESS
+
+static uint64_t get_flush_ts(const oipc_rx *rx)
+{
+    if (rx->block_timeout_ms > 0 && rx->rx_ring_alloc > 0) {
+        return rx->rx_ring[rx->rx_ring_front].alloc_ts + (uint64_t)rx->block_timeout_ms;
+    }
+    return UINT64_MAX;
+}
+
+static int open_rx_socket(int port)
+{
+    struct sockaddr_in saddr;
+    int fd;
+    int opt = 1;
+
+    fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) != 0) {
+        close(fd);
+        return -1;
+    }
+    memset(&saddr, 0, sizeof(saddr));
+    saddr.sin_family = AF_INET;
+    saddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    saddr.sin_port = htons((uint16_t)port);
+    if (bind(fd, (struct sockaddr *)&saddr, sizeof(saddr)) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
 }
 
 static int network_loop(oipc_rx *rx, int srv_port)
@@ -831,3 +866,4 @@ int main(int argc, char **argv)
         return rc;
     }
 }
+#endif /* OIPC_RX_FUZZ_HARNESS */
