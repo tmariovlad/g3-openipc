@@ -15,9 +15,9 @@ HDR = ROOT / "include" / "oipc_settings.h"
 
 C_DEFAULTS = {
     "source": "usb",
-    "channel": 36,
+    "channel": 161,
     "width_mhz": "20",
-    "link_id": 0,
+    "link_id": 7669206,
     "codec": "h265",
 }
 
@@ -147,6 +147,14 @@ def main() -> int:
     assert_config_schema(cfg)
     assert_requires_schema(mod)
     assert_menu_schema(mod)
+
+    # the session looks for the key as gs.key in the mod's data directory; without this slot nobody could upload one
+    session = (ROOT / "service" / "oipc_session.c").read_text(encoding="utf-8")
+    key_name = re.search(r'#define\s+OIPC_SESSION_KEY_NAME\s+"([^"]+)"', session).group(1)
+    slot = mod["data"]["key"]
+    assert slot["file"] == key_name
+    assert isinstance(slot["label"], str) and isinstance(slot["accept"], str)
+    assert 0 < slot["max_kb"] <= 1
 
     entry = mod["menu"][0]
     assert entry.get("run") == "oipc_session"

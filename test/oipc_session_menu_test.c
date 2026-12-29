@@ -636,7 +636,7 @@ static void test_invalid_channel_default(const char *fake_bin)
     path_cat(usb_log_path, sizeof usb_log_path, g_case, "/run/child_usb.log");
     usb_log = read_all(usb_log_path);
     assert(usb_log != NULL);
-    assert(strstr(usb_log, "--wifi-channel 36") != NULL);
+    assert(strstr(usb_log, "--wifi-channel 161") != NULL);
     free(usb_log);
     kill(sup, SIGTERM);
     assert(waitpid(sup, NULL, 0) == sup);

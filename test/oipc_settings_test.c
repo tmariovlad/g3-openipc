@@ -134,9 +134,9 @@ static void test_defaults_match_manifest(void)
 
     oipc_settings_defaults(&s);
     assert(s.source == OIPC_SETTINGS_SRC_USB);
-    assert(s.channel == 36);
+    assert(s.channel == 161);
     assert(s.width_mhz == 20);
-    assert(s.link_id == 0u);
+    assert(s.link_id == 7669206u);
     assert(!strcmp(s.codec, "h265"));
 }
 

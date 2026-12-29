@@ -6,12 +6,12 @@
 #include <stdint.h>
 
 /* Defaults match mod.json "config" and oipc_settings_defaults(). */
-#define OIPC_SETTINGS_CHANNEL_DEFAULT 36
+#define OIPC_SETTINGS_CHANNEL_DEFAULT 161 /* as OpenIPC's wfb.yaml */
 #define OIPC_SETTINGS_CHANNEL_MIN 36
 #define OIPC_SETTINGS_CHANNEL_MAX 177
 
 #define OIPC_SETTINGS_WIDTH_DEFAULT 20
-#define OIPC_SETTINGS_LINK_ID_DEFAULT 0u
+#define OIPC_SETTINGS_LINK_ID_DEFAULT 7669206u /* as OpenIPC's wfb.yaml */
 #define OIPC_SETTINGS_LINK_ID_MAX 16777215u
 
 typedef enum {

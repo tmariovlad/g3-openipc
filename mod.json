@@ -93,6 +93,15 @@
       "page_label": "Receive"
     }
   ],
+  "data": {
+    "key": {
+      "label": "Ground station key (gs.key)",
+      "accept": ".key,application/octet-stream",
+      "file": "gs.key",
+      "max_kb": 1,
+      "help": "The 64-byte gs.key that belongs to the air unit's drone.key. Nothing is received without it."
+    }
+  },
   "config": {
     "source": {
       "type": "enum",
@@ -105,12 +114,12 @@
     "channel": {
       "type": "int",
       "label": "Wi-Fi channel",
-      "default": 36,
+      "default": 161,
       "min": 36,
       "max": 177,
       "step": 1,
       "live": true,
-      "help": "5 GHz Wi-Fi channel for the wfb-ng link. The onboard radio needs channel 94 or higher."
+      "help": "5 GHz Wi-Fi channel for the wfb-ng link; OpenIPC starts on 161. The onboard radio needs channel 94 or higher."
     },
     "width_mhz": {
       "type": "enum",
@@ -123,12 +132,12 @@
     "link_id": {
       "type": "int",
       "label": "Link ID",
-      "default": 0,
+      "default": 7669206,
       "min": 0,
       "max": 16777215,
       "step": 1,
       "live": true,
-      "help": "wfb-ng link domain (24-bit); must match the air unit."
+      "help": "wfb-ng link domain (24-bit); must match the air unit. 7669206 is OpenIPC's."
     },
     "codec": {
       "type": "enum",

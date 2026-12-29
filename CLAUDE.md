@@ -77,8 +77,8 @@ mode behind `tools/run_wfb_tx_guard.sh`, and `tools/make_ofdm_vectors.py` turns 
 - **`oipc_onboard` exists, although some text says it does not.** `service/oipc_onboard.c` is on `main` and
   `test/lane-o-onb-wfb.sh` builds and tests it. `docs/device-build.md`, the `mod.json` description and the two checks
   above still say otherwise; update them together.
-- **`oipc_onboard` rejects the default channel.** It accepts only 5470-5969 MHz, and the default channel 36 is
-  5180 MHz. The width is always 10 MHz for onboard, and USB turns 10 into 20.
+- **`oipc_onboard` rejects channels below 94.** It accepts only 5470-5969 MHz; the setting allows 36 and up, for USB.
+  The defaults, channel 161 and link ID 7669206, are OpenIPC's. The width is always 10 MHz for onboard, and USB turns 10 into 20.
 - Nothing transmits yet: `host-tests.sh` fails if a transmit call name (such as `pcap_inject` or `AF_PACKET`) appears anywhere in `service/`,
   `usb/` or `include/`, comments included, or if any `*.key` file is in the tree.
 - Copied code (`third_party/`, `service/onboard/`, the `fpvos_*` files) has its origin and commit recorded in
