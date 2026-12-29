@@ -157,7 +157,11 @@ def main() -> int:
     subtitle = entry.get("subtitle", "")
     assert "progress" in subtitle.lower() or "skeleton" in subtitle.lower()
     help_src = cfg["source"].get("help", "")
-    assert "not available" in help_src.lower() or "not ported" in help_src.lower()
+    assert (
+        "not available" in help_src.lower()
+        or "unavailable" in help_src.lower()
+        or "not ported" in help_src.lower()
+    )
 
     print("oipc_mod_manifest_test: ok")
     return 0

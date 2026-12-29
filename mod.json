@@ -38,7 +38,7 @@
   "menu": [
     {
       "label": "OpenIPC",
-      "subtitle": "Work in progress: receive skeleton (USB only for now)",
+      "subtitle": "Work in progress: not receiving yet (onboard unavailable)",
       "run": "oipc_session",
       "args": ["toggle"],
       "priority": 200,
@@ -54,7 +54,7 @@
       "default": "usb",
       "options": ["usb", "onboard"],
       "live": true,
-      "help": "USB RTL8812EU adapter when built. Onboard radio is not available in this release yet."
+      "help": "Not receiving yet in this release. Onboard radio is unavailable; USB path is still bring-up work."
     },
     "channel": {
       "type": "int",

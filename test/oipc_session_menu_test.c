@@ -253,9 +253,17 @@ static pid_t start_supervisor(void)
 
 static int run_toggle(void)
 {
+    pid_t pid = fork();
+    int st = 0;
     char *argv[] = {(char *)"oipc_session", (char *)"toggle", NULL};
 
-    return oipc_session_main(2, argv);
+    assert(pid >= 0);
+    if (pid == 0) {
+        _exit(oipc_session_main(2, argv));
+    }
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFEXITED(st));
+    return WEXITSTATUS(st);
 }
 
 static pid_t read_state_supervisor_pid(void)
@@ -439,6 +447,12 @@ static void test_menu_toggle_start_stop(const char *fake_bin)
     assert(usb_pid > 0 && rx_pid > 0);
     sup = read_state_supervisor_pid();
     assert(sup > 0 && kill(sup, 0) == 0);
+    for (int i = 0; i < 10; i++) {
+        usleep(30000);
+        assert(kill(sup, 0) == 0);
+        assert(kill(usb_pid, 0) == 0);
+        assert(kill(rx_pid, 0) == 0);
+    }
 
     state_file_path(state_path, sizeof state_path);
     stop_begin = now_ms();

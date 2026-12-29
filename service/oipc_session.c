@@ -438,7 +438,7 @@ static int pid_running(pid_t pid)
 static int session_toggle(void)
 {
     char state_path[PATH_MAX];
-    pid_t old_pid;
+    pid_t old_pid = 0;
 
     if (state_file_path(state_path, sizeof state_path) != 0) {
         return 1;
@@ -588,10 +588,8 @@ static int session_toggle(void)
         }
 #ifdef __linux__
         (void)prctl(PR_SET_NAME, "oipc_session", 0, 0, 0);
-        (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
 #endif
         install_stop_handlers();
-        alarm(7200);
         {
             int nullfd = open("/dev/null", O_RDWR | O_CLOEXEC);
 
