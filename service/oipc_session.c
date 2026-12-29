@@ -755,6 +755,7 @@ static int session_loop(void)
     char adapter_path[PATH_MAX];
     int adapter_attached = 0;
     oipc_session_source last_source = OIPC_SESSION_SRC_USB;
+    char last_codec[sizeof ch.codec];
 
     if (width_mhz != 10 && width_mhz != 20 && width_mhz != 40) {
         width_mhz = OIPC_SESSION_WIDTH_DEFAULT;
@@ -770,6 +771,7 @@ static int session_loop(void)
     ch.have_key = key_usable(ch.key_path);
     read_session_settings(&ch);
     last_source = ch.source;
+    (void)snprintf(last_codec, sizeof last_codec, "%s", ch.codec);
 
     log_msg("oipc_session start source=%s codec=%s key_present=%d",
             ch.source == OIPC_SESSION_SRC_ONBOARD ? "onboard" : "usb", ch.codec, ch.have_key);
@@ -799,6 +801,14 @@ static int session_loop(void)
             ch.adapter_id[0] = '\0';
             ch.device_path[0] = '\0';
             last_source = ch.source;
+        }
+        if (strcmp(ch.codec, last_codec) != 0) {
+            log_msg("codec changed to %s", ch.codec);
+            kill_child(&ch.view_pid, SIGTERM);
+            (void)reap_child(&ch.view_pid, &ctr.view_exits, NULL);
+            ch.view_spawn_ms = 0;
+            ch.view_backoff_until_ms = 0;
+            (void)snprintf(last_codec, sizeof last_codec, "%s", ch.codec);
         }
 
         {
@@ -918,7 +928,9 @@ static int session_loop(void)
             int pid;
 
             if (ch.source == OIPC_SESSION_SRC_USB) {
-                pid = spawn_usb(&ch, channel_id, wifi_channel, width_mhz, agg_port);
+                int usb_width_mhz = width_mhz == 10 ? 20 : width_mhz;
+
+                pid = spawn_usb(&ch, channel_id, wifi_channel, usb_width_mhz, agg_port);
             } else {
                 pid = spawn_onboard(channel_id, wifi_channel, width_mhz, agg_port);
             }

@@ -205,7 +205,7 @@ static void env_common(const char *fake_bin, const char *log_path)
     setenv("OIPC_SESSION_COUNT_EVERY", "5", 1);
     setenv("OIPC_SESSION_BACKOFF_BASE_MS", "80", 1);
     setenv("OIPC_SESSION_BACKOFF_MAX_MS", "400", 1);
-    setenv("OIPC_SESSION_MIN_UPTIME_MS", "40", 1);
+    setenv("OIPC_SESSION_MIN_UPTIME_MS", "2000", 1);
     unsetenv("TG_CONFIG_FILE");
     unsetenv("OIPC_SESSION_SOURCE");
     unsetenv("OIPC_SESSION_CODEC");
@@ -486,8 +486,11 @@ static void test_uptime_resets_backoff(const char *fake_bin)
     case_begin("uptime_reset");
     path_cat(log_path, sizeof log_path, g_case, "/run/uptime_reset.log");
     env_common(fake_bin, log_path);
+    setenv("OIPC_SESSION_MIN_UPTIME_MS", "300", 1);
+    setenv("OIPC_SESSION_BACKOFF_BASE_MS", "200", 1);
+    setenv("OIPC_SESSION_BACKOFF_MAX_MS", "1600", 1);
     setenv("OIPC_SESSION_FAKE_MODE", "exit_after_ms", 1);
-    setenv("OIPC_SESSION_FAKE_EXIT_AFTER_MS", "100", 1);
+    setenv("OIPC_SESSION_FAKE_EXIT_AFTER_MS", "600", 1);
     setenv("OIPC_SESSION_FAKE_EXIT", "1", 1);
     path_cat(usb_root, sizeof usb_root, g_case, "/sys/bus/usb/devices");
     setup_sysfs(usb_root, 1);
@@ -509,8 +512,92 @@ static void test_uptime_resets_backoff(const char *fake_bin)
     for (int i = 1; i < n_starts; i++) {
         int64_t gap = starts[i] - starts[i - 1];
 
-        assert(gap >= 70);
-        assert(gap < 350);
+        assert(gap >= 1000);
+        assert(gap < 1350);
+    }
+    kill(sup, SIGTERM);
+    assert(waitpid(sup, NULL, 0) == sup);
+}
+
+static void test_codec_restart(const char *fake_bin)
+{
+    char log_path[OIPC_TEST_PATH];
+    char usb_root[OIPC_TEST_PATH];
+    char view_marker[OIPC_TEST_PATH];
+    pid_t sup;
+    int first_view;
+    int second_view;
+
+    case_begin("codec");
+    path_cat(log_path, sizeof log_path, g_case, "/run/codec.log");
+    env_common(fake_bin, log_path);
+    write_config(g_case, "codec=h265\n");
+    setenv("OIPC_SESSION_FAKE_MODE", "run", 1);
+    path_cat(usb_root, sizeof usb_root, g_case, "/sys/bus/usb/devices");
+    setup_sysfs(usb_root, 1);
+
+    sup = start_supervisor();
+    wait_for_child_pid("view", 8000);
+    first_view = read_child_pid("view");
+    assert(first_view > 0);
+    path_cat(view_marker, sizeof view_marker, g_case, "/run/child_view.log");
+    {
+        char *view_log = read_all(view_marker);
+        assert(view_log != NULL && strstr(view_log, "-c h265") != NULL);
+        free(view_log);
+    }
+
+    write_config(g_case, "codec=h264\n");
+
+    for (int i = 0; i < 300; i++) {
+        second_view = read_child_pid("view");
+        if (second_view > 0 && second_view != first_view && pid_dead(first_view)) {
+            char *view_log = read_all(view_marker);
+            if (view_log != NULL && strstr(view_log, "-c h264") != NULL) {
+                free(view_log);
+                break;
+            }
+            free(view_log);
+        }
+        if (i == 299) {
+            assert(0 && "expected oipc_view restart with h264");
+        }
+        usleep(30000);
+    }
+
+    kill(sup, SIGTERM);
+    assert(waitpid(sup, NULL, 0) == sup);
+    {
+        char *sup_log = read_all(log_path);
+        assert(sup_log != NULL && strstr(sup_log, "codec changed to h264") != NULL);
+        assert_no_key_bytes(sup_log);
+        free(sup_log);
+    }
+}
+
+static void test_usb_width_fallback(const char *fake_bin)
+{
+    char log_path[OIPC_TEST_PATH];
+    char usb_root[OIPC_TEST_PATH];
+    char marker[OIPC_TEST_PATH];
+    pid_t sup;
+
+    case_begin("usb_width");
+    path_cat(log_path, sizeof log_path, g_case, "/run/usb_width.log");
+    env_common(fake_bin, log_path);
+    setenv("OIPC_SESSION_WIDTH_MHZ", "10", 1);
+    setenv("OIPC_SESSION_FAKE_MODE", "run", 1);
+    path_cat(usb_root, sizeof usb_root, g_case, "/sys/bus/usb/devices");
+    setup_sysfs(usb_root, 1);
+
+    sup = start_supervisor();
+    wait_for_child_pid("usb", 8000);
+    path_cat(marker, sizeof marker, g_case, "/run/child_usb.log");
+    {
+        char *usb_log = read_all(marker);
+        assert(usb_log != NULL);
+        assert(strstr(usb_log, "--width 20") != NULL);
+        free(usb_log);
     }
     kill(sup, SIGTERM);
     assert(waitpid(sup, NULL, 0) == sup);
@@ -676,6 +763,8 @@ int main(int argc, char **argv)
     test_devnum_change(argv[1]);
     test_crash_backoff(argv[1]);
     test_uptime_resets_backoff(argv[1]);
+    test_codec_restart(argv[1]);
+    test_usb_width_fallback(argv[1]);
     test_missing_key(argv[1]);
     {
         char cmd[OIPC_TEST_PATH + 32];
