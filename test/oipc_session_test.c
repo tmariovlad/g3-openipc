@@ -889,6 +889,45 @@ static void test_child_errors_in_log(const char *fake_bin)
     }
 }
 
+/* tinkerglass kills every program of a mod 3 s after it asked them to stop. Giving the radio back and closing the
+ * decoder take most of that, so they get it, and one that hangs must not use up the rest. */
+static void test_stop_budget(const char *fake_bin, const char *stop_ms, const char *hanging_role)
+{
+    char log_path[OIPC_TEST_PATH];
+    char *sup_log;
+    pid_t sup;
+    int64_t begin;
+    int64_t took;
+
+    case_begin("stop_budget");
+    path_cat(log_path, sizeof log_path, g_case, "/run/stop.log");
+    env_common(fake_bin, log_path);
+    write_config(g_case, "source=onboard\n");
+    setenv("OIPC_SESSION_FAKE_MODE", "run", 1);
+    setenv("OIPC_SESSION_FAKE_STOP_MS", stop_ms, 1);
+    if (hanging_role != NULL) {
+        setenv("OIPC_SESSION_FAKE_IGNORE_TERM_ROLE", hanging_role, 1);
+    }
+    sup = start_supervisor();
+    {
+        const char *roles[] = {"onboard", "rx", "view"};
+        wait_for_children_started(roles, 3, 8000);
+    }
+    usleep(100000);
+    begin = now_ms();
+    kill(sup, SIGTERM);
+    assert(waitpid(sup, NULL, 0) == sup);
+    took = now_ms() - begin;
+    unsetenv("OIPC_SESSION_FAKE_STOP_MS");
+    sup_log = read_all(log_path);
+    assert(sup_log != NULL);
+    if (took >= 2900 || (strstr(sup_log, "signal=9") != NULL) != (hanging_role != NULL)) {
+        fprintf(stderr, "stop took %lld ms\n%s", (long long)took, sup_log);
+        abort();
+    }
+    free(sup_log);
+}
+
 int main(int argc, char **argv)
 {
     alarm(180);
@@ -905,6 +944,8 @@ int main(int argc, char **argv)
     test_missing_key(argv[1]);
     test_children_next_to_program(argv[1]);
     test_child_errors_in_log(argv[1]);
+    test_stop_budget(argv[1], "2200", NULL);
+    test_stop_budget(argv[1], "0", "view");
     {
         char cmd[OIPC_TEST_PATH + 32];
         snprintf(cmd, sizeof cmd, "rm -rf '%s'", g_root);

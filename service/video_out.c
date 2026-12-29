@@ -1339,7 +1339,7 @@ void fpvos_video_close(fpvos_video_out *v) {
     pthread_cond_broadcast(&v->big_cv);
     struct timespec dl;
     clock_gettime(CLOCK_REALTIME, &dl);
-    dl.tv_sec += 3; /* should the 2D engine or the panel hang: the radio must be given back all the same */
+    dl.tv_sec += 1; /* should the 2D engine or the panel hang: the session kills us 2.5 s after asking us to stop */
     while (v->helpers && pthread_cond_timedwait(&v->big_cv, &v->mu, &dl) == 0) { }
     const int hangs = v->helpers;
     pthread_mutex_unlock(&v->mu);

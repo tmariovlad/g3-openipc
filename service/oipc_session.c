@@ -33,6 +33,11 @@
 #define OIPC_SESSION_KEY_NAME "gs.key"
 #define OIPC_SESSION_LOG_NAME "openipc.log"
 #define OIPC_SESSION_LOG_MAX_DEFAULT (512 * 1024)
+/* tinkerglass sends SIGTERM to every program of a mod and SIGKILL 3 s later. Within that the radio must be given back
+ * and the decoder closed (up to about 2 s), then the session ends; the toggle waits a little longer than the session. */
+#define OIPC_SESSION_CHILD_STOP_MS 2500
+#define OIPC_SESSION_VIEW_STOP_MS 2000
+#define OIPC_SESSION_TOGGLE_STOP_MS 2900
 #define OIPC_SESSION_AGG_PORT_DEFAULT 5602
 #define OIPC_SESSION_CLIENT_PORT_DEFAULT 5600
 #define OIPC_SESSION_RADIO_PORT_DEFAULT 0u
@@ -485,7 +490,7 @@ static int session_toggle(void)
                 may_kill = pid_is_session_supervisor(old_pid);
             }
             if (may_kill) {
-                const int stop_wait_ms = env_ms("OIPC_SESSION_TOGGLE_STOP_MS", 800, 100);
+                const int stop_wait_ms = env_ms("OIPC_SESSION_TOGGLE_STOP_MS", OIPC_SESSION_TOGGLE_STOP_MS, 100);
 
                 kill(old_pid, SIGTERM);
                 for (int waited = 0; waited < stop_wait_ms; waited += 10) {
@@ -989,26 +994,27 @@ static uint64_t *radio_exit_counter(oipc_session_counters *ctr, oipc_settings_so
 static void stop_children(oipc_session_children *ch, oipc_session_counters *ctr)
 {
     uint64_t *radio_exits = radio_exit_counter(ctr, ch->radio_source);
-    const int term_loops = g_stop ? 15 : 50;
 
     kill_child(&ch->radio_pid, SIGTERM);
     kill_child(&ch->rx_pid, SIGTERM);
     kill_child(&ch->view_pid, SIGTERM);
-    for (int i = 0; i < term_loops; i++) {
+    for (int waited_ms = 0;; waited_ms += 10) {
         reap_child(&ch->radio_pid, radio_exits, NULL);
         reap_child(&ch->rx_pid, &ctr->rx_exits, NULL);
         reap_child(&ch->view_pid, &ctr->view_exits, NULL);
         if (ch->radio_pid <= 0 && ch->rx_pid <= 0 && ch->view_pid <= 0) {
             return;
         }
+        if (waited_ms == OIPC_SESSION_CHILD_STOP_MS) {
+            kill_child(&ch->radio_pid, SIGKILL);
+            kill_child(&ch->rx_pid, SIGKILL);
+            kill_child(&ch->view_pid, SIGKILL);
+        }
+        if (waited_ms >= OIPC_SESSION_CHILD_STOP_MS + 200) {
+            return;
+        }
         usleep(10000);
     }
-    kill_child(&ch->radio_pid, SIGKILL);
-    kill_child(&ch->rx_pid, SIGKILL);
-    kill_child(&ch->view_pid, SIGKILL);
-    reap_child(&ch->radio_pid, radio_exits, NULL);
-    reap_child(&ch->rx_pid, &ctr->rx_exits, NULL);
-    reap_child(&ch->view_pid, &ctr->view_exits, NULL);
 }
 
 /* The programs of the mod are installed in one directory, which is not in the PATH the menu starts us with. */
@@ -1260,8 +1266,8 @@ static int session_loop(void)
         } else if (ch.channel != last_channel || ch.width_mhz != last_width_mhz || ch.link_id != last_link_id) {
             log_msg("radio settings changed channel=%d width=%d link_id=%u", ch.channel, ch.width_mhz,
                     (unsigned)ch.link_id);
-            stop_child_sync(&ch.radio_pid, radio_exit_counter(&ctr, ch.radio_source), 500);
-            stop_child_sync(&ch.rx_pid, &ctr.rx_exits, 500);
+            stop_child_sync(&ch.radio_pid, radio_exit_counter(&ctr, ch.radio_source), OIPC_SESSION_CHILD_STOP_MS);
+            stop_child_sync(&ch.rx_pid, &ctr.rx_exits, OIPC_SESSION_CHILD_STOP_MS);
             ch.radio_failures = 0;
             ch.rx_failures = 0;
             ch.radio_backoff_until_ms = 0;
@@ -1272,7 +1278,7 @@ static int session_loop(void)
         }
         if (strcmp(ch.codec, last_codec) != 0) {
             log_msg("codec changed to %s", ch.codec);
-            stop_child_sync(&ch.view_pid, &ctr.view_exits, 500);
+            stop_child_sync(&ch.view_pid, &ctr.view_exits, OIPC_SESSION_VIEW_STOP_MS);
             ch.view_failures = 0;
             ch.view_spawn_ms = 0;
             ch.view_backoff_until_ms = 0;

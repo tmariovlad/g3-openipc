@@ -121,5 +121,8 @@ int main(int argc, char **argv)
     while (!g_stop) {
         usleep(20000);
     }
+    if (getenv("OIPC_SESSION_FAKE_STOP_MS") != NULL) {
+        usleep((useconds_t)atoi(getenv("OIPC_SESSION_FAKE_STOP_MS")) * 1000u);
+    }
     return 0;
 }
