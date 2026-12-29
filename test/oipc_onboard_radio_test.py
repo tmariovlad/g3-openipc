@@ -293,6 +293,40 @@ def test_20_refused(binary: Path, tmp: str) -> None:
         assert steps(run)[-1] == "put back 0", steps(run)
 
 
+# What this mod's radio program refuses to write: the pads and converters, the other cores' reset, the modem.
+REFUSED = {"PADS": (0x40005000, 0x40006000), "AFE": (0x48058000, 0x4805A000),
+           "CORE_REL": (0x50013150, 0x50013160), "MODEM": (0x52000000, 0x53000000)}
+
+
+def written(run: Run) -> list[int]:
+    """The addresses of all writes that went to the radio's program."""
+    found = []
+    for line in run.log():
+        if line.startswith(("out ", "bulk ")):
+            words = [w[0] for w in struct.iter_unpack("<I", bytes.fromhex(line.split()[1]))]
+            if words[1] == CMD_WRITE:
+                found += words[6::2]
+    return found
+
+
+def test_20_writes(binary: Path, tmp: str) -> None:
+    """Parking, tuning, the gain before and during the stream: nothing the radio's program would refuse."""
+    rule = Path(__file__).parent.parent / "fw/hook/g3_fw.h"
+    if rule.exists():
+        text = rule.read_text()
+        for name, ends in REFUSED.items():
+            for end, value in zip(("FIRST", "END"), ends):
+                assert int(re.search(rf"#define G3_{name}_{end}\s+(0x\w+?)u", text)[1], 0) == value, name
+    run = Run(binary, tmp, 20, peak=127, us=100)
+    run.env["FALCON_SDR_AGC"] = "1"
+    run.start().wait_outs(40)
+    assert run.end(stop=True) == 0, run.err
+    addresses = written(run)
+    assert len(addresses) >= 4 + 19 + 19, addresses
+    bad = [hex(a) for a in addresses if any(first <= a < end for first, end in REFUSED.values())]
+    assert not bad, f"refused by the radio's program: {bad}"
+
+
 def test_20_faults(binary: Path, tmp: str) -> None:
     for fault in ("length", "magic", "count", "short", "stall"):
         expect_stream_failure(Run(binary, tmp, 20, fault=fault), requests_20()[0])
