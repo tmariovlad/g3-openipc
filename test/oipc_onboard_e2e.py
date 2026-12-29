@@ -144,7 +144,7 @@ def run_pipeline(
     agg_port: int,
     client_port: int,
     wrong_key: bool,
-) -> list[bytes]:
+) -> tuple[list[bytes], str]:
     key = gs_key
     if wrong_key:
         key = gs_key.parent / "bad_gs.key"
@@ -212,7 +212,7 @@ def run_pipeline(
     stop_proc(rx)
     done.set()
     cap_t.join(timeout=2.0)
-    return captured
+    return captured, err.decode(errors="replace")
 
 
 def build_case(
@@ -271,8 +271,8 @@ def build_case(
         snr_db=28.0,
         cfo_hz=0.0,
         amp_scale=36.0,
-        lead_gap=400,
-        trail_gap=400,
+        lead_gap=640,
+        trail_gap=320,
         scrambler_seed=0x5D,
     )
     m.process_wfb_dir(case, ofdm_out, argv)
@@ -299,7 +299,7 @@ def build_case(
         sess_air = pkts[1][WRXFWD_SIZE:] if len(pkts) > 1 else pkts[0][WRXFWD_SIZE:]
         psdu = m.build_psdu(sess_air, foreign_cid, 99)
         iq, total, _, _ = m.synthesize_capture(
-            psdu, 2, scrambler_seed=0x5D, snr_db=28.0, cfo_hz=0.0, amp_scale=36.0, fmt=4, lead_gap=400, trail_gap=400,
+            psdu, 2, scrambler_seed=0x5D, snr_db=28.0, cfo_hz=0.0, amp_scale=36.0, fmt=4, lead_gap=640, trail_gap=320,
             rng=np.random.default_rng(99),
         )
         foreign = work / "foreign.fiq1"
@@ -337,7 +337,7 @@ def main() -> int:
         foreign_cid=None,
     )
     agg_port1, client_port = distinct_ports()
-    got = run_pipeline(
+    got, onb_log = run_pipeline(
         onboard=Path(args.onboard_bin),
         oipc_rx=Path(args.oipc_rx_bin),
         gs_key=work / "case" / "gs.key",
@@ -350,7 +350,12 @@ def main() -> int:
         wrong_key=False,
     )
     if got != expected:
-        raise AssertionError(f"in_order: expected {len(expected)} payloads got {len(got)}")
+        if onb_log.strip():
+            sys.stderr.write(onb_log if onb_log.endswith("\n") else onb_log + "\n")
+        raise AssertionError(
+            f"in_order: expected {len(expected)} payloads got {len(got)}"
+            + (f"; transport: {onb_log.strip()}" if onb_log.strip() else "")
+        )
     print("ok in_order", flush=True)
 
     iq2, expected2 = build_case(
@@ -365,7 +370,7 @@ def main() -> int:
         foreign_cid=None,
     )
     agg_port2, client_port2 = distinct_ports()
-    got2 = run_pipeline(
+    got2, _onb2 = run_pipeline(
         onboard=Path(args.onboard_bin),
         oipc_rx=Path(args.oipc_rx_bin),
         gs_key=work / "fec" / "case" / "gs.key",
@@ -378,7 +383,9 @@ def main() -> int:
         wrong_key=False,
     )
     if got2 != expected2:
-        raise AssertionError("fec recovery payload mismatch")
+        if _onb2.strip():
+            sys.stderr.write(_onb2 if _onb2.endswith("\n") else _onb2 + "\n")
+        raise AssertionError("fec recovery payload mismatch" + (f"; {_onb2.strip()}" if _onb2.strip() else ""))
     print("ok fec_recovery", flush=True)
 
     iq3, expected3 = build_case(
@@ -393,7 +400,7 @@ def main() -> int:
         foreign_cid=0x00FF00FF,
     )
     agg_port3, client_port3 = distinct_ports()
-    got3 = run_pipeline(
+    got3, _onb3 = run_pipeline(
         onboard=Path(args.onboard_bin),
         oipc_rx=Path(args.oipc_rx_bin),
         gs_key=work / "foreign" / "case" / "gs.key",
@@ -406,6 +413,8 @@ def main() -> int:
         wrong_key=False,
     )
     if got3 != expected3:
+        if _onb3.strip():
+            sys.stderr.write(_onb3 if _onb3.endswith("\n") else _onb3 + "\n")
         raise AssertionError("foreign frame changed accepted payloads")
     print("ok foreign_dropped", flush=True)
 
@@ -421,7 +430,7 @@ def main() -> int:
         foreign_cid=None,
     )
     agg_port4, client_port4 = distinct_ports()
-    got4 = run_pipeline(
+    got4, _onb4 = run_pipeline(
         onboard=Path(args.onboard_bin),
         oipc_rx=Path(args.oipc_rx_bin),
         gs_key=work / "badkey" / "case" / "gs.key",

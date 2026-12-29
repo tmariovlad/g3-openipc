@@ -92,6 +92,18 @@ cc -std=gnu99 -Wall -Wextra -Werror -O2 \
 
 "$work/oipc_onboard_fwd_test"
 
+cc -std=gnu11 -Wall -Wextra -Werror -O2 \
+  -I"$ONB" \
+  "${OFDM_SRCS[@]}" \
+  "$ONB/ofdm_bench_main.c" \
+  -lm -lpthread \
+  -o "$work/onboard_ofdm_bench"
+
+timeout "${TEST_TIMEOUT_SEC}" python3 -u test/oipc_onboard_vector_decode.py \
+  "$work/onboard_ofdm_bench" \
+  "$work/oipc_wfb_emit" \
+  "$work/wfb_keygen"
+
 timeout "${TEST_TIMEOUT_SEC}" python3 -u test/oipc_onboard_e2e.py \
   "$work" \
   "$work/oipc_onboard" \

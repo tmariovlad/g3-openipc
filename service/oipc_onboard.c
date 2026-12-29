@@ -177,6 +177,16 @@ int main(int argc, char **argv)
         break;
     }
 
+    {
+        char stats[512];
+        if (falcon_transport_sparrow2_sdr.format_stats != NULL &&
+            falcon_transport_sparrow2_sdr.format_stats(&transport, stats, sizeof(stats)) > 0) {
+            fprintf(stderr, "oipc_onboard: transport %s\n", stats);
+        }
+        fprintf(stderr, "oipc_onboard: forwarded=%llu filtered=%llu\n",
+                (unsigned long long)run.forwarded, (unsigned long long)run.filtered);
+    }
+
     falcon_transport_sparrow2_sdr.close(&transport);
     oipc_onboard_fwd_close(run.fwd);
     return 0;
