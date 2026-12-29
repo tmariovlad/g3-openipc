@@ -102,6 +102,13 @@
         "include": ["include"],
         "libs": ["dl", "m"]
       }
+    },
+    "images": {
+      "openipc_radio_hook.bin": {
+        "src": "fw/hook/hook.c",
+        "ld": "fw/hook/hook.ld",
+        "max": 24576
+      }
     }
   },
   "menu": [
