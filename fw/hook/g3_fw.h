@@ -114,6 +114,28 @@
 #define G3_DUMP_FIRST         0x50000000u
 #define G3_DUMP_LAST          0x53000000u
 
+/* ---- Never written for a request (write_rule.h): everything the transmitter and its power amplifiers hang on ----
+ * Origin: fw/ant4w/hook/l1c/rfic.c of the project above, and dsp/m7/l1c/ and docs/tx_power_and_cal.md of
+ * https://github.com/bkleiner/tinkerglass-mod-fpvos at commit 544bb5f. */
+/* The pads: whether the amplifiers' pins (0x400050d0..0x400051dc) are the radio's at all */
+#define G3_PADS_FIRST         0x40005000u
+#define G3_PADS_END           0x40006000u
+/* The converters: the transmit ones at 0x480580a0 and 0x48059400..0x480597ff, among the receive ones */
+#define G3_AFE_FIRST          0x48058000u
+#define G3_AFE_END            0x4805a000u
+/* The whole modem block. In it: the amplifiers' enable bits, 0x5200c814, with the antenna switches (..c810, ..c818) and
+ * the pins' output drivers (..c82c, ..c834, ..c868 to ..c870); the timed sequencer (0x52000800, 0x52000c10) and its
+ * memory (0x5200d000, 0x5200d800), which can set those bits by itself; the buses to the radio chip and its power supply
+ * (0x52008800 and on, 0x52100000); the transmit front end (0x52080000..0x5209ffff) */
+#define G3_MODEM_FIRST        0x52000000u
+#define G3_MODEM_END          0x53000000u
+
+/* The capture engine's registers, the only ones in that block a stream writes: a page in one of two windows of 64 KiB.
+ * Origin: fw/ant4/hook/s2/s2_rxdfe.h of the first project. */
+#define G3_DUMP_A             0x50020000u
+#define G3_DUMP_B             0x52040000u
+#define G3_DUMP_MASK          0xffff0fffu
+
 /* ---- Two registers the ping answer shows ---- */
 #define G3_PING_REG0          0x52040000u
 #define G3_PING_REG1          0x5200c000u
