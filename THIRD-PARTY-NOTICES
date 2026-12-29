@@ -37,4 +37,14 @@ tinkerglass-mod-fpvos (derived C sources)
 
 Referenced, not bundled:
   tinkerglass (AGPL-3.0-or-later) https://github.com/tinkerglass-org/tinkerglass
-  devourer (GPL-2.0) https://github.com/OpenIPC/devourer
+  devourer (GPL-2.0) https://github.com/OpenIPC/devourer, pinned at commit
+    8bb97044b9d59fd167ec3f3cd0c84fd76f72b816 and fetched at build time.
+    It embeds Realtek firmware as C arrays; hal/hal8822e_fw.c says it was
+    extracted from OpenHD/rtl88x2eu. No separate redistribution terms for the
+    firmware were found. Nothing containing it is published from this
+    repository.
+  Tinkerglass-Mod-Falcon (AGPL-3.0-or-later, Copyright (c) 2026 Falcon Project
+    Contributors) https://github.com/djedenn/Tinkerglass-Mod-Falcon, commit
+    6511e516c225375950d3e0d9d5ceb6f2df4fd497, the source for the onboard radio
+    path. Its NOTICE and THIRD_PARTY_NOTICES.md apply to anything copied from
+    it. Its third_party/falcon-link (GPL-2.0) is not used.

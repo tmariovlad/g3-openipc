@@ -1,0 +1,28 @@
+# Host tests, then tinkerglass's reusable NDK build. No release job: nothing is published from here.
+name: Build and release
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container: debian:bookworm-slim
+    steps:
+      - name: Install test tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates gcc g++ libc6-dev libsodium-dev libpcap-dev python3 python3-numpy make git
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: tinkerglass-org/tinkerglass
+          ref: eb2565f912d19e5fab2853eb9e11d4b196644c86
+          path: tinkerglass
+      - name: Run host tests
+        run: bash test/host-tests.sh
+  build:
+    uses: tinkerglass-org/tinkerglass/.github/workflows/mod-build.yaml@eb2565f912d19e5fab2853eb9e11d4b196644c86
