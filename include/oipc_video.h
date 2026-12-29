@@ -1,0 +1,34 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+#ifndef OIPC_VIDEO_H
+#define OIPC_VIDEO_H
+
+#include "oipc_rtp.h"
+#include "video_out.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct oipc_video;
+
+/*
+ * RTP depacketiser feeding Annex-B access units into the hardware video_out
+ * path (VC8000D + VIDEO0). hide_gui: acquire core.display gui_hide lease.
+ * strips: 0 for whole pictures, 2..4 for strip decoders (fpvos video_out).
+ * Reorder depth matches oipc_rtp (0 => default 64).
+ */
+struct oipc_video *oipc_video_create(enum oipc_rtp_codec codec, int width, int height, int hide_gui,
+                                   int strips, unsigned reorder_depth);
+void oipc_video_destroy(struct oipc_video *v);
+
+struct fpvos_video_out *oipc_video_decoder(struct oipc_video *v);
+
+int oipc_video_rtp_input(struct oipc_video *v, const uint8_t *pkt, size_t len);
+void oipc_video_rtp_reset(struct oipc_video *v);
+void oipc_video_rtp_flush(struct oipc_video *v);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
