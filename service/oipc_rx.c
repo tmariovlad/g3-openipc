@@ -153,8 +153,10 @@ static void apply_fec(oipc_rx *rx, int ring_idx)
     unsigned index[256];
     uint8_t *in_blocks[256];
     uint8_t *out_blocks[256];
+    int repaired_idx[256];
     int j = rx->fec_k;
     int ob_idx = 0;
+    int repaired_count = 0;
     size_t max_packet_size = 0;
     size_t block_sz;
     oipc_rx_ring_item *ring = &rx->rx_ring[ring_idx];
@@ -175,6 +177,7 @@ static void apply_fec(oipc_rx *rx, int ring_idx)
                                                                       : ring->fragment_map[j];
             in_blocks[i] = ring->fragments[j];
             out_blocks[ob_idx++] = ring->fragments[i];
+            repaired_idx[repaired_count++] = i;
             index[i] = (unsigned)j++;
         }
     }
@@ -186,6 +189,9 @@ static void apply_fec(oipc_rx *rx, int ring_idx)
     if (fec_decode_simd(rx->fec_p, (const gf **)in_blocks, out_blocks, index, block_sz) !=
         ZFEX_SC_OK) {
         return;
+    }
+    for (i = 0; i < repaired_count; i++) {
+        ring->fragment_map[repaired_idx[i]] = max_packet_size;
     }
     RX_HIT(data_fec_apply);
 }
