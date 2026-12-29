@@ -669,8 +669,17 @@ static int decode_burst_mrc(ofdm_rx_t *rx,
     return 0;
 }
 
-int ofdm_rx_decode_burst(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q_raw,
-                         size_t n_raw, uint8_t ant_used)
+/* A frame that follows another one closely comes in the same burst. Samples from the start of the burst to the end of the
+ * frame just decoded, or 0 when nothing the size of a frame is left. */
+static size_t next_frame_raw(const ofdm_rx_t *rx, size_t n_raw)
+{
+    const size_t end = rx->frame_end_10m * 192u / 125u;
+    /* An HT preamble with one data symbol: 40 us at 20 MHz */
+    return end && end + 1228u <= n_raw ? end : 0u;
+}
+
+static int decode_frame(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q_raw,
+                        size_t n_raw, uint8_t ant_used)
 {
     if (!rx || !i_raw || !q_raw || n_raw < 640u) return -1;
     if (n_raw > OFDM_MAX_BURST_RAW) n_raw = OFDM_MAX_BURST_RAW;
@@ -681,14 +690,26 @@ int ofdm_rx_decode_burst(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q_raw
     return 0;
 }
 
-int ofdm_rx_decode_burst_div(ofdm_rx_t *rx,
-                             const int8_t *i1, const int8_t *q1,
-                             const int8_t *i2, const int8_t *q2,
-                             size_t n_raw, uint8_t ant1, uint8_t ant2)
+int ofdm_rx_decode_burst(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q_raw,
+                         size_t n_raw, uint8_t ant_used)
+{
+    int rc = -1;
+    for (size_t step = 1u; rx && step; i_raw += step, q_raw += step, n_raw -= step) {
+        rx->frame_end_10m = 0;
+        if (decode_frame(rx, i_raw, q_raw, n_raw, ant_used) == 0) rc = 0;
+        step = next_frame_raw(rx, n_raw);
+    }
+    return rc;
+}
+
+static int decode_frame_div(ofdm_rx_t *rx,
+                            const int8_t *i1, const int8_t *q1,
+                            const int8_t *i2, const int8_t *q2,
+                            size_t n_raw, uint8_t ant1, uint8_t ant2)
 {
     if (!rx || !i1 || !q1 || n_raw < 640u) return -1;
     if (n_raw > OFDM_MAX_BURST_RAW) n_raw = OFDM_MAX_BURST_RAW;
-    if (!i2 || !q2 || ant2 == ant1) return ofdm_rx_decode_burst(rx, i1, q1, n_raw, ant1);
+    if (!i2 || !q2 || ant2 == ant1) return decode_frame(rx, i1, q1, n_raw, ant1);
 
     const ofdm_stage_stats_t pre = rx->stats;
     ofdm_pkt_meta_t m1;
@@ -858,6 +879,24 @@ int ofdm_rx_decode_burst_div(ofdm_rx_t *rx,
     return -1;
 }
 
+int ofdm_rx_decode_burst_div(ofdm_rx_t *rx,
+                             const int8_t *i1, const int8_t *q1,
+                             const int8_t *i2, const int8_t *q2,
+                             size_t n_raw, uint8_t ant1, uint8_t ant2)
+{
+    int rc = -1;
+    for (size_t step = 1u; rx && step; i1 += step, q1 += step, n_raw -= step) {
+        rx->frame_end_10m = 0;
+        if (decode_frame_div(rx, i1, q1, i2, q2, n_raw, ant1, ant2) == 0) rc = 0;
+        step = next_frame_raw(rx, n_raw);
+        if (i2 && q2) {
+            i2 += step;
+            q2 += step;
+        }
+    }
+    return rc;
+}
+
 static uint32_t extract_ant_from_iq8x4(const int8_t *raw_iq8x4, size_t n_raw, uint8_t ant,
                                         int8_t *out_i, int8_t *out_q)
 {
@@ -993,14 +1032,14 @@ static int decode_burst_mrc4(ofdm_rx_t *rx, const int8_t *raw_iq8x4, size_t n_ra
     return 0;
 }
 
-int ofdm_rx_decode_burst_div4(ofdm_rx_t *rx,
-                              const int8_t *i1, const int8_t *q1,
-                              const int8_t *raw_iq8x4, size_t n_raw,
-                              uint8_t ant1, uint8_t ant2)
+static int decode_frame_div4(ofdm_rx_t *rx,
+                             const int8_t *i1, const int8_t *q1,
+                             const int8_t *raw_iq8x4, size_t n_raw,
+                             uint8_t ant1, uint8_t ant2)
 {
     if (!rx || !i1 || !q1 || n_raw < 640u) return -1;
     if (n_raw > OFDM_MAX_BURST_RAW) n_raw = OFDM_MAX_BURST_RAW;
-    if (!raw_iq8x4) return ofdm_rx_decode_burst(rx, i1, q1, n_raw, ant1);
+    if (!raw_iq8x4) return decode_frame(rx, i1, q1, n_raw, ant1);
 
     const ofdm_stage_stats_t pre = rx->stats;
     ofdm_pkt_meta_t m1;
@@ -1170,6 +1209,21 @@ int ofdm_rx_decode_burst_div4(ofdm_rx_t *rx,
         rx->stats.ns_viterbi += d1_vit + dm_vit;
     }
     return -1;
+}
+
+int ofdm_rx_decode_burst_div4(ofdm_rx_t *rx,
+                              const int8_t *i1, const int8_t *q1,
+                              const int8_t *raw_iq8x4, size_t n_raw,
+                              uint8_t ant1, uint8_t ant2)
+{
+    int rc = -1;
+    for (size_t step = 1u; rx && step; i1 += step, q1 += step, n_raw -= step) {
+        rx->frame_end_10m = 0;
+        if (decode_frame_div4(rx, i1, q1, raw_iq8x4, n_raw, ant1, ant2) == 0) rc = 0;
+        step = next_frame_raw(rx, n_raw);
+        if (raw_iq8x4) raw_iq8x4 += step * 8u;
+    }
+    return rc;
 }
 
 static void single_thread_burst_cb(const int8_t *i_raw, const int8_t *q_raw,

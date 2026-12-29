@@ -64,6 +64,12 @@ start all_arrive mcs0_long_slow 2 1 --mcs 0 --bytes 4053 --ppm -40
 start all_arrive mcs0_stbc 4 1 --mcs 0 --stbc --echo 0.5
 start all_arrive mcs0_stbc_4ant 4 4 --mcs 0 --stbc --echo 0.5
 
+# Too little silence for the squelch to end the burst: 4 us at 20 MHz. A frame of another station may come first.
+start all_arrive joined 4 1 --mcs 2 --joined 80
+start all_arrive joined_4ant 4 4 --mcs 2 --joined 80 --bytes 1400
+start all_arrive after_block_ack 4 1 --mcs 2 --block-ack 80
+start all_arrive after_block_ack_4ant 4 4 --mcs 4 --block-ack 80
+
 while [ -n "$(jobs -rp)" ]; do wait -n || failed=1; done
 [ "$failed" = 0 ] || { echo "ERROR: packets were lost" >&2; exit 1; }
 echo "OK: onboard modes"

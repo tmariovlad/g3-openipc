@@ -178,6 +178,41 @@ def frame(psdu: bytes, mcs: int, *, chains: int = 1, stbc: bool = False, sgi: bo
     return np.array([np.concatenate(o) for o in out])
 
 
+def block_ack(chains: int = 1) -> np.ndarray:
+    """A legacy frame of 32 bytes at 24 Mb/s, as another station answers with: 16-QAM, rate 1/2."""
+    psdu = bytes([0x94, 0]) + bytes(26)
+    psdu += struct.pack("<I", zlib.crc32(psdu))
+    n_sym = -(-(16 + 8 * len(psdu) + 6) // 96)
+    bits = np.zeros(96 * n_sym, np.uint8)
+    bits[16 : 16 + 8 * len(psdu)] = np.unpackbits(np.frombuffer(psdu, np.uint8), bitorder="little")
+    bits ^= scrambler(len(bits), 0x5D)
+    bits[16 + 8 * len(psdu) :][:6] = 0
+    lsig = [1, 0, 0, 1, 0] + [(len(psdu) >> i) & 1 for i in range(12)]
+    lsig += [sum(lsig) & 1] + [0] * 6
+    out = [[] for _ in range(chains)]
+
+    def send(f, prefix, repeat=None):
+        for c in range(chains):
+            t = np.roll(np.fft.ifft(f) * 64 / np.sqrt(52 * chains), -(0, CHAIN2_LEGACY)[c])
+            out[c].append(t[(np.arange(repeat) - prefix) % 64] if repeat else np.concatenate((t[64 - prefix :], t)))
+
+    send(LSTF, 0, 160)
+    send(LLTF, 32, 160)
+    symbols = [constellation(interleave(convolve(np.array(lsig, np.uint8)), 1, False), 1)]
+    symbols += [constellation(interleave(b, 4, False), 4) for b in convolve(bits).reshape(n_sym, 192)]
+    for s, d in enumerate(symbols):
+        f = grid(d, DATA48)
+        f[PILOTS % 64] = np.array([1, 1, 1, -1]) * POLARITY[s]
+        send(f, 16)
+    return np.array([np.concatenate(o) for o in out])
+
+
+def joined(frames, gap: int) -> np.ndarray:
+    """One waveform of several frames, with so many silent samples between them."""
+    quiet = np.zeros((frames[0].shape[0], gap), complex)
+    return np.concatenate([x for f in frames for x in (f, quiet)], 1)
+
+
 def make_psdu(length: int, seq: int) -> bytes:
     """A data MPDU with the payload that ofdm_bench_main.c expects of this sequence number."""
     head = bytes([8, 1, 0, 0]) + b"\xff" * 6 + b"\x57\x42" + bytes(4) + b"\x57\x42" + bytes(4)
@@ -237,6 +272,8 @@ def main() -> int:
     ap.add_argument("--snr", type=float, default=30.0)
     ap.add_argument("--echo", type=float, default=0.0)
     ap.add_argument("--ppm", type=float, default=0.0)
+    ap.add_argument("--joined", type=int, metavar="GAP", help="all packets in a row, this many samples apart")
+    ap.add_argument("--block-ack", type=int, metavar="GAP", help="a legacy frame this many samples before each packet")
     ap.add_argument("--ht-sig", action="append", default=[], metavar="BIT=VALUE", help="change a bit of HT-SIG only")
     ap.add_argument("--seed", type=int, default=5)
     a = ap.parse_args()
@@ -244,6 +281,10 @@ def main() -> int:
     bits = {int(at): int(v) for at, v in (x.split("=") for x in a.ht_sig)}
     frames = [frame(make_psdu(a.bytes, i), a.mcs, chains=a.chains, stbc=a.stbc, sgi=a.sgi, ht_sig=bits,
                     seed=1 + int(rng.integers(127))) for i in range(a.packets)]
+    if a.block_ack is not None:
+        frames = [joined([block_ack(f.shape[0]), f], a.block_ack) for f in frames]
+    if a.joined is not None:
+        frames = [joined(frames, a.joined)]
     write_capture(a.out, receive(rng, frames, a.antennas, a.snr, a.echo, a.ppm))
     return 0
 

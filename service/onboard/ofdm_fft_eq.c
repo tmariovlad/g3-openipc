@@ -549,6 +549,16 @@ static int decode_lsig(ofdm_rx_t *rx, size_t sym_off, int8_t pol,
     return 0;
 }
 
+/* The L-SIG of any OFDM frame, HT or not, gives the time it takes. */
+static void note_frame_end(ofdm_rx_t *rx, size_t lsig_sym_start, uint8_t rate, uint16_t len)
+{
+    /* Data bits in a symbol by the four RATE bits, first bit lowest */
+    static const uint8_t n_dbps[16] = {[0xB] = 24, [0xF] = 36, [0xA] = 48, [0xE] = 72, [0x9] = 96, [0xD] = 144, [0x8] = 192, [0xC] = 216};
+    if (!n_dbps[rate & 15u]) return;
+    const size_t n_sym = (16u + 8u * (size_t)len + 6u + n_dbps[rate & 15u] - 1u) / n_dbps[rate & 15u];
+    rx->frame_end_10m = lsig_sym_start + (1u + n_sym) * OFDM_SYM_N;
+}
+
 /* arctan by the polynomial 4.4.49 of Abramowitz and Stegun */
 float ofdm_atan2f(float y, float x)
 {
@@ -2006,6 +2016,7 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
         return -1;
     }
     rx->stats.lsig_ok++;
+    note_frame_end(rx, lsig_sym_start, lsig_rate, lsig_len);
 
     /* 6. Detect HT-MF 10 MHz vs Legacy 802.11a 10 MHz */
     data_mode_t md = legacy_mode(lsig_rate, lsig_len);
@@ -3045,6 +3056,7 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
         return -1;
     }
     rx->stats.lsig_ok++;
+    note_frame_end(rx, lsig_sym_start, lsig_rate, lsig_len);
 
     /* 6. HT-MF vs 802.11a detection over the MRC-combined symbols. */
     data_mode_t md = legacy_mode(lsig_rate, lsig_len);

@@ -87,6 +87,7 @@ struct ofdm_rx {
     uint8_t  last_mcs;          /* last decoded HT-SIG MCS, OFDM_MCS_NONE before the first */
     uint8_t  last_htsig_mcs;    /* HT-SIG MCS decoded in current burst (OFDM_MCS_NONE if none) */
     uint8_t  last_pa_compressed;/* 1 if interior burst kurtosis < 1.55 (PA saturation) */
+    size_t   frame_end_10m;     /* where the frame ends by its L-SIG, in resampled samples; 0 if not known */
     uint8_t  used_pa_postdist;  /* 1 if current burst ran through PA post-distorter */
     float    last_kurtosis;     /* measured 4th-moment kurtosis E[|z|^4]/E[|z|^2]^2 */
     int      hdd_budget_disabled;   /* Tier 1+: shed H_dd & redundant 3rd fallback */
