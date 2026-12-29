@@ -152,13 +152,13 @@ cc -std=gnu11 -Wall -Wextra -Werror "${SAN[@]}" \
 "$work/onboard_iq_cap_tests"
 
 cc -std=gnu11 -Wall -Wextra -Werror "${SAN[@]}" \
-  -I"$ONB" -I"$ROOT/test/onboard" \
+  -I"$ONB" \
   "${OFDM_SRCS[@]}" \
   "$ONB/ofdm_bench_main.c" \
   -lm -lpthread -o "$work/onboard_ofdm_bench_san"
 
 cc -std=gnu11 -Wall -Wextra -Werror "${SAN[@]}" \
-  -I"$ONB" -I"$ROOT/test/onboard" \
+  -I"$ONB" \
   "${OFDM_SRCS[@]}" \
   "$ONB/iq_cap_safety.c" \
   "$ONB/transport_sparrow2_sdr.c" \
@@ -217,6 +217,8 @@ ok="$(kv_get_num "$out" "fcs_ok")"
 bad="$(kv_get_num "$out" "fcs_bad")"
 deliv="$(kv_get_num "$out" "mpdu_delivered")"
 require_eq "$deliv" "$ok" "noisy capture mpdu_delivered"
+payload_bad="$(kv_get_num "$out" "payload_bad")"
+require_eq "${payload_bad:-0}" "0" "noisy capture payload bytes mismatch"
 if [ "${bad:-0}" -lt 1 ] || [ "${ok:-0}" -ge 60 ] || [ "${ok:-0}" -le 0 ]; then
   echo "ERROR: noisy capture expected mixed fcs_ok/fcs_bad (ok=$ok bad=$bad)" >&2
   exit 1
@@ -265,6 +267,8 @@ cdeliv="$(kv_get_num "$out" "mpdu_delivered")"
 require_eq "$cok" "$corrupt_expect" "selected-frame corruption preserved good frames"
 require_eq "$cdeliv" "$corrupt_expect" "selected-frame corruption delivered good frames"
 require_ge "${cbad:-0}" 1 "selected-frame corruption should produce bad FCS"
+cpayload_bad="$(kv_get_num "$out" "payload_bad")"
+require_eq "${cpayload_bad:-0}" "0" "selected-frame corruption payload bytes mismatch"
 
 OIPC_ONBOARD_TRANSPORT_IQ="$work/build/synth_ht10_mcs2.iq" \
   "$work/onboard_transport_sparrow2_tests"

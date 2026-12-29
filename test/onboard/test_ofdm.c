@@ -448,7 +448,7 @@ static void encode_r12_frame(const uint8_t *psdu, size_t psdu_len, uint8_t seed,
     free(scr);
 }
 
-static void test_viterbi_r12_ex_early_mac_abort(void)
+static void test_viterbi_r12_ex_no_early_abort(void)
 {
     const size_t psdu_len = 600u;
     uint8_t *psdu = (uint8_t *)calloc(psdu_len, 1);
@@ -474,7 +474,7 @@ static void test_viterbi_r12_ex_early_mac_abort(void)
     assert(seed == 0x2Du && memcmp(packed, psdu, psdu_len) == 0);
 
     free(packed); free(out); free(dec); free(llr); free(psdu);
-    printf("[PASS] Viterbi R=1/2 (MCS1) full decode without MAC early-abort\n");
+    printf("[PASS] Viterbi R=1/2 (MCS1) full decode completes for beacon and data FC\n");
 }
 
 /* Deterministic Gaussian PRNG for the soft-LLR channel simulation. */
@@ -598,7 +598,7 @@ static void test_soft_llr_h2_weighting_gain(void)
            per_w[4] * 100.0f, per_z[4] * 100.0f);
 }
 
-static void test_viterbi_early_mac_abort(void)
+static void test_viterbi_r34_ex_beacon_and_data(void)
 {
     const size_t psdu_len = 1000u;
     uint8_t *psdu = (uint8_t *)calloc(psdu_len, 1);
@@ -607,7 +607,6 @@ static void test_viterbi_early_mac_abort(void)
     uint8_t *out = (uint8_t *)calloc(psdu_len * 10u, 1);
     assert(psdu && punc && dec && out);
 
-    /* Non-Falcon Wi-Fi Beacon (FC=0x80) must abort cleanly with -2 */
     psdu[0] = 0x80;
     psdu[1] = 0x00;
     size_t pi = 0, n_info = 0;
@@ -636,7 +635,7 @@ static void test_viterbi_early_mac_abort(void)
     free(punc);
     free(dec);
     free(out);
-    printf("[PASS] Viterbi R=3/4 decodes beacon and data without MAC early-abort\n");
+    printf("[PASS] Viterbi R=3/4 decodes beacon and data frames to completion\n");
 }
 
 static void test_ofdm_low_amplitude_normalization(void)
@@ -1087,9 +1086,9 @@ int main(void)
     test_resample_1536_to_1000();
     test_viterbi_r12_r34_and_descramble();
     test_viterbi_r34_matches_r12_long();
-    test_viterbi_r12_ex_early_mac_abort();
+    test_viterbi_r12_ex_no_early_abort();
     test_soft_llr_h2_weighting_gain();
-    test_viterbi_early_mac_abort();
+    test_viterbi_r34_ex_beacon_and_data();
     test_ofdm_low_amplitude_normalization();
     test_deint_208_permutation();
     test_ieee80211_fcs32();

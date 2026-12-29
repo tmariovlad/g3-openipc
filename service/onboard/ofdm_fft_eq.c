@@ -1187,7 +1187,7 @@ static size_t eq_llr_deint_pass(ofdm_rx_t *rx, size_t actual_syms,
 }
 
 /* Decode the Viterbi payload for HT MCS1/MCS3 (R=1/2) or MCS2/MCS4/11a (R=3/4) and
- * descramble. Returns the Viterbi status (0/-1/-2/-3) and, on success, the descramble
+ * descramble. Returns the Viterbi status (0 or -1) and, on success, the descramble
  * result in *out_drc. */
 static int viterbi_and_descramble(ofdm_rx_t *rx, size_t llr_pos, size_t total_info_bits,
                                   int is_ht, uint8_t mcs_or_rate, uint16_t psdu_len,
@@ -1219,7 +1219,6 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
     if (!rx || n_10m < 560u) return -1;
     rx->last_sync_valid = 0;
     rx->last_snr_db_x10 = 0;
-    rx->last_mac_reject = 0;
     const uint64_t t_start = ofdm_now_ns();
     memset(meta, 0, sizeof(*meta));
 
@@ -2424,7 +2423,6 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
 {
     if (!rx || !sigs || !meta || sigs->n_ants < 1u ||
         sigs->n_ants > OFDM_MRC_MAX_ANTS) return -2;
-    rx->last_mac_reject = 0;
     const uint64_t t_start = ofdm_now_ns();
     memset(meta, 0, sizeof(*meta));
 

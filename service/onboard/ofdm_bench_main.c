@@ -1,9 +1,10 @@
 /*
  * ofdm_bench_main.c — Standalone ARMv8.2 NEON 10 MHz OFDM Benchmark CLI.
  *
- * NOT linked into falcon_rx until real Sparrow2 .iq Go/No-Go passes.
- * Supports --phy auto|ht10|11a10, --ant 0..3|best, --threads 1|2, --realtime, --max-speed.
- * Host replay benchmark for the ported 10 MHz OFDM receiver (no Falcon packet format).
+ * Copied from Tinkerglass-Mod-Falcon (AGPL-3.0-or-later) and adapted for g3-openipc:
+ * delivers 802.11 MPDUs via on_mpdu instead of falcon-link. Not linked into the
+ * goggles service. Supports --phy auto|ht10|11a10, --ant 0..3|best, --threads 1|2,
+ * --realtime, --max-speed.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -21,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 typedef struct {
     uint64_t mpdu_delivered;
@@ -332,7 +334,7 @@ static void usage(const char *prog)
     fprintf(stderr,
             "Usage: %s <input.iq> [--phy auto|ht10|11a10] [--ant 0|1|2|3|best|auto]\n"
             "          [--ant-pair P,S] [--threads 1|2|3|4] [--realtime | --max-speed] [--iters N]\n"
-            "          [--add-noise-snr DB] [--noise-seed S] [--no-mac-filter]\n",
+            "          [--add-noise-snr DB] [--noise-seed S]\n",
             prog);
 }
 
@@ -353,6 +355,8 @@ static double bench_noise_gauss(uint32_t *st)
 
 int main(int argc, char **argv)
 {
+    alarm(600);
+
     if (argc < 2) {
         usage(argv[0]);
         return 2;
@@ -364,7 +368,6 @@ int main(int argc, char **argv)
     int threads = 1;
     int realtime = 0;
     int iters = 1;
-    int mac_filter = 0;
     int ant_pair_p = -1, ant_pair_s = -1;
     double add_noise_snr = 0.0;
     uint32_t noise_seed = 0x5EED1234u;
@@ -408,8 +411,6 @@ int main(int argc, char **argv)
             add_noise_snr = atof(argv[++i]);
         } else if (strcmp(argv[i], "--noise-seed") == 0 && i + 1 < argc) {
             noise_seed = (uint32_t)strtoul(argv[++i], NULL, 0);
-        } else if (strcmp(argv[i], "--no-mac-filter") == 0) {
-            mac_filter = 0;
         } else if (argv[i][0] == '-') {
             usage(argv[0]);
             return 2;
@@ -490,7 +491,7 @@ int main(int argc, char **argv)
     ofdm_cfg_t ocfg = {
         .phy_mode = phy_mode,
         .ant_sel = ant_sel,
-        .mac_filter = mac_filter,
+        .mac_filter = 0,
         .on_mpdu = on_mpdu,
         .user = &sink,
         .ant_shared = ant_shared,

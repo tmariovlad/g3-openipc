@@ -630,7 +630,7 @@ static int decode_burst_mrc(ofdm_rx_t *rx,
     uint64_t prev_lsig_ok = rx->stats.lsig_ok;
     int sync_rc = ofdm_sync_and_demod_mrc(rx, &sigs, &meta);
     /* -2 means the MRC path was not applicable (truncated/unusable burst length): do not
-     * count it as a coherent retry attempt; -3 is a clean non-Falcon frame (MAC drop). */
+     * count it as a coherent retry attempt. */
     if (sync_rc == -2) return -2;
     int32_t total_cfo = ps + rx->last_cfo_hz;
     if (rx->stats.lsig_ok > prev_lsig_ok && !primary_lsig_ok) {

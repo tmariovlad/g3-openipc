@@ -169,7 +169,7 @@ static void viterbi_traceback(size_t n_info_bits, const uint8_t final_pm[64],
 
 /* Soft-decision Rate-1/2 Viterbi decoder (MCS1 / L-SIG / HT-SIG).
  * llrs: 2 * n_info_bits signed values in [-7..+7] (+ favors bit 1, - favors bit 0).
- * Returns: 0 = full decode complete; -1 = early SERVICE fail; -2 = clean non-Data FC mismatch. */
+ * Returns: 0 = full decode complete; -1 = invalid args or early SERVICE fail. */
 int ofdm_viterbi_decode_r12_ex(const int8_t *llrs, size_t n_info_bits,
                                uint64_t *dec_buf, uint8_t *out_bits, int tail_zero)
 {
@@ -265,7 +265,7 @@ void ofdm_viterbi_decode_r12(const int8_t *llrs, size_t n_info_bits,
 
 /* Direct IEEE 802.11 Fig. 18-9 Rate-3/4 Viterbi decoder (no intermediate depunc buffer).
  * Every 3 info bits consume 4 coded LLRs [r0, r1, r2, r3] -> (r0, r1), (r2, --), (--, r3).
- * Returns: 0 = full decode complete; -1 = early SERVICE fail; -2 = clean non-Data FC mismatch. */
+ * Returns: 0 = full decode complete; -1 = invalid args or early SERVICE fail. */
 int ofdm_viterbi_decode_r34_ex(const int8_t *llrs, size_t n_coded_bits,
                                size_t n_info_bits, uint64_t *dec_buf,
                                uint8_t *out_bits)

@@ -76,7 +76,6 @@ struct ofdm_rx {
     int32_t  last_cfo_hz;
     int32_t  last_pre_shift_hz;
     int32_t  last_snr_db_x10;   /* post-equalization SNR estimate (tenths of dB) */
-    int      last_mac_reject;   /* last decode ended on clean MAC-filter drop (-2/-3) */
     uint8_t  last_mcs;          /* last decoded HT-SIG MCS (1..4) */
     uint8_t  last_htsig_mcs;    /* HT-SIG MCS decoded in current burst (0 if none) */
     uint8_t  last_pa_compressed;/* 1 if interior burst kurtosis < 1.55 (PA saturation) */

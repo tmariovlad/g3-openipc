@@ -4,7 +4,8 @@ The files here were copied from
 [Tinkerglass-Mod-Falcon](https://github.com/djedenn/Tinkerglass-Mod-Falcon) at
 commit `6511e516c225375950d3e0d9d5ceb6f2df4fd497`
 (AGPL-3.0-or-later, Copyright (c) 2026 Falcon Project Contributors), with
-`test/onboard/test_ofdm.c`, `test/onboard/test_iq_cap.c`, and
+`test/onboard/test_ofdm.c`, `test/onboard/test_iq_cap.c`,
+`service/onboard/ofdm_bench_main.c`, `service/onboard/onboard_synth_payload.h`, and
 `tools/onboard_ofdm_forensics.py`. See `NOTICE.falcon` and
 `THIRD_PARTY_NOTICES.falcon.md`.
 
@@ -31,8 +32,10 @@ commit `6511e516c225375950d3e0d9d5ceb6f2df4fd497`
   full (real-time path). After decode, bursts that arrive too late for the
   48-slot reorder window or after a hold timeout are discarded; the 64-slot
   output queue drops the oldest entry when full (`o_drops`).
-- Added `ofdm_bench_main.c` for host offline replay benchmarking (not linked into
-  the goggles service).
+- `ofdm_bench_main.c`: adapted from Falcon's host offline replay benchmark to call
+  `on_mpdu` with full 802.11 PSDUs (not linked into the goggles service).
+- `onboard_synth_payload.h`: shared payload verifier for synthetic replay tests and
+  the bench (matches `tools/onboard_ofdm_forensics.py --synth`).
 - Safety guards, temperature watchdog, flying/service.lock preflight, guardian
   restore of stock radio, and receive-only hook usage are unchanged.
 - Host tests: `test/lane-o-onb-port.sh` (unit tests, `iq_cap_safety`, synthetic

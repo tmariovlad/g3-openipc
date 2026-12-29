@@ -1,15 +1,13 @@
 /*
- * falcon_rx_transport.h — pluggable Falcon SBI frame source for falcon_rx.
+ * falcon_rx_transport.h — pluggable 802.11 receive source for the onboard service.
  *
- * A transport yields raw received falcon-link SBI packets (each a multiple of 256 bytes,
- * max FALCON_RX_MAX_PACKET) with a millisecond timestamp. Working transports:
- *   sparrow2_sdr live onboard Goggles 3 Sparrow2 10 MHz OFDM receiver (I12-safe, default)
- *   usb_bulk    Tinkerglass SDK 1.5.0 link-stream listener ($TG_RUN_ROOT/falcon/stream.sock)
- *               fed by core.link over USB links-v1 (0x2CA3:0x0020, ff/54/01) — zero adb
- *   tcp_bridge  receives length-prefixed SBI frames over TCP (127.0.0.1:47800, host tests)
- *   flc_replay  reads the frozen FLC2 .flc capture container record by record
- * Stub (open fails with ENOTSUP):
- *   devourer_usb
+ * The only transport implemented in this tree is sparrow2_sdr: live onboard Goggles 3
+ * Sparrow2 10 MHz OFDM (and host FIQ1 IQ replay via FALCON_SPARROW2_IQ_FILE).
+ *
+ * read() delivers complete 802.11 PSDUs (MAC header and FCS included) with a
+ * millisecond timestamp. Each buffer is one frame, length in *len (not padded;
+ * synthetic replay frames are typically 1308 bytes). Cap must be at least 2048 bytes.
+ * Optional onboard_frame_cb receives the same frames in the same order as read().
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -105,10 +103,6 @@ int falcon_rx_transport_format_stats(falcon_rx_transport_t *t, char *out, size_t
 /* Structured diagnostics (zeroed with fcs_ok_pct=-1 when the transport has none). */
 void falcon_rx_transport_get_diag(falcon_rx_transport_t *t, falcon_rx_transport_diag_t *out);
 
-extern const falcon_rx_transport_ops_t falcon_transport_flc;
-extern const falcon_rx_transport_ops_t falcon_transport_tcp;
-extern const falcon_rx_transport_ops_t falcon_transport_usb;
-extern const falcon_rx_transport_ops_t falcon_transport_devourer_usb;
 extern const falcon_rx_transport_ops_t falcon_transport_sparrow2_sdr;
 
 #ifdef __cplusplus
