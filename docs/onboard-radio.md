@@ -12,7 +12,7 @@ immediately below.
 |----------|--------|
 | Does **stock** OpenIPC firmware transmit **10 MHz** channels? | **No.** `wfb.yaml` sets `width: 20`; `wifibroadcast` maps width only to **HT20** or **HT40+** (quotes under **Stock OpenIPC**). |
 | Can a **configured** OpenIPC air unit transmit **10 MHz**? | **Driver-dependent.** The **`8812eu`** driver (rtl88x2eu) maps `NL80211_CHAN_WIDTH_10` to `CHANNEL_WIDTH_10` and documents **`iw … 10MHz`** injection; the OpenIPC **`88XXau`** fork can report 10 MHz width but its cfg80211 setter treats `NL80211_CHAN_WIDTH_10` as unsupported (falls back to 20 MHz). **`8733bu`** has **no** recipe in the pinned firmware tree — **10 MHz unverified**. Stock `wifibroadcast` never sets 10 MHz. End-to-end decode on goggles is **not** confirmed on hardware. |
-| What must match the goggles onboard decoder? | **10 MHz** half-band PHY, **HT mixed (HT-MF)** with **MCS 1–4** *or* legacy **802.11a** at **QPSK R=3/4**, **BCC**, **no STBC**, **long guard interval**, **LDPC off** — plus Falcon’s MAC filter: `FC0 == 0x08`, `FC1 & 0x04 == 0`, and both Falcon address copies. Stock wfb-ng usually mismatches on addresses (not FC). The receiver is ported and tested on the host only; the port turns that MAC filter off ([`service/onboard/README.md`](../service/onboard/README.md)). |
+| What must match the goggles onboard decoder? | **10 MHz** half-band PHY, or **20 MHz** HT20 with the width set to 20 (this mod only, not Falcon; host tests only), **HT mixed (HT-MF)** with **MCS 1–4** *or* legacy **802.11a** at **QPSK R=3/4**, **BCC**, **no STBC**, **long guard interval**, **LDPC off** — plus Falcon’s MAC filter: `FC0 == 0x08`, `FC1 & 0x04 == 0`, and both Falcon address copies. Stock wfb-ng usually mismatches on addresses (not FC). The receiver is ported and tested on the host only; the port turns that MAC filter off ([`service/onboard/README.md`](../service/onboard/README.md)). |
 
 ---
 
@@ -350,7 +350,7 @@ On Sparrow2 capture Falcon's transport enables **`mac_filter = 1`** (`transport_
 
 | Air setting (stock / typical) | Falcon onboard |
 |------------------------------|----------------|
-| **20 MHz** HT20 (`width: 20`) | **Unsupported** (decoder targets **10 MHz** only: `ofdm_types.h` lines 6–10; `OFDM_SAMPLE_RATE_10M` line 27). |
+| **20 MHz** HT20 (`width: 20`) | **Unsupported in Falcon**. This mod takes it with the setting `width_mhz` = 20, from 30.72 MS/s samples of its own radio program; tested **on the host only** ([`service/onboard/README.md`](../service/onboard/README.md), section "20 MHz"). |
 | **MCS 1** | **Supported but payload-limited** by burst duration (about **1330 B PSDU** max at 10 MHz; details below), so not suitable for ordinary 1500-byte payloads. |
 | **MCS 2** (default) | **Supported** and fits ordinary 1500-byte payloads (about **2005 B PSDU** burst budget at 10 MHz; hard cap **2048 B**). |
 | **MCS 3 / 4** | **Supported** (MCS gate) with PSDU **≤ 2048 B** only ([`ofdm_types.h`](../service/onboard/ofdm_types.h) line 35; [`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c), `check_and_decode_htsig`). |
@@ -382,6 +382,8 @@ Using decoder constants/comments (`OFDM_SAMPLE_RATE_10M = 10,000,000`, `OFDM_SYM
 - **MCS 1 (`n_dbps = 52`)**: about **1330–1340 B PSDU max** (below the 2048-byte HT-SIG limit).
 - **MCS 2 (`n_dbps = 78`)**: about **2005 B PSDU max** (burst-limited; still under 2048).
 - **MCS 3 / 4**: burst timing allows more bits per burst, but **PSDU length cannot exceed 2048 B** (HT-SIG check above).
+
+At 20 MHz the same number of samples lasts half as long and carries as many symbols, so these limits are the same.
 
 So the `ofdm_types.h` comment `> 1500 B` is true for MCS 2+ at feasible burst sizes but not for MCS 1, and **no MCS can carry more than 2048-byte PSDUs**. wfb-ng's large-frame ceiling (`WIFI_MTU 4045`) is far above what Falcon can decode at 10 MHz ([`wifibroadcast.hpp`](../third_party/wfb-ng/src/wifibroadcast.hpp) line 115).
 

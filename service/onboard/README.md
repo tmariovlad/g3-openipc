@@ -66,6 +66,8 @@ commit `6511e516c225375950d3e0d9d5ceb6f2df4fd497`
   - DJI's 2.4 GHz module is left alone for the first minute after power-on.
   - A radio that cannot be moved off O4's channels counts as a failed load, and
     the reset pulse is 120 ms instead of 20.
+- `test/lane-o-onb-radio.sh` runs the goggles build of the stream client against a
+  radio behind faked USB calls: requests, faults, gain, stop, decoding.
 - Host tests: `test/lane-o-onb-port.sh` (unit tests, `iq_cap_safety`, synthetic
   10 MHz replay for MCS1–MCS4 and 802.11a, noise/CFO/truncated/corrupt checks).
 - `test/onboard/test_ofdm.c`: Falcon MAC filter, salvage, and early-abort tests
@@ -78,5 +80,48 @@ commit `6511e516c225375950d3e0d9d5ceb6f2df4fd497`
   Fixing the index restored non-zero `bursts` and full payload recovery in
   `test/lane-o-onb-wfb.sh`.
 
-Radio hook loading still comes from the installed analog mod at runtime; this
-tree does not ship `radio_hook.bin`.
+## 20 MHz
+
+`oipc_onboard --width 20` receives HT20. **Host results only: the radio in these
+tests is `test/onboard/fake_radio.c`; nothing has run on goggles.**
+
+- **Radio program.** `openipc_radio_hook.bin`, looked for in `../assets` next to
+  the program's own directory, then where the mod is installed. It has to answer
+  a ping with `OIPC_HOOK_PROTO` (`include/oipc_radio_hook.h`); any other answer
+  ends the start before the radio is tuned, and the guardian puts DJI's firmware
+  back. All checks of the 10 MHz start apply, also the Analog mod's armed state.
+- **Stream.** The request, frames and flags are those of OpenOFDM's IQ recorder
+  (`RADIO_FLAGS_IQ88`): one antenna, int8 I and Q, 30.72 MS/s, 61.4 MB/s, frames
+  of 31744 bytes with 15864 samples (0.516 ms), 48 frames to a request.
+- **What the decoder gets.** `FIQ1_FMT_IQ8` samples in stream order, through
+  `ofdm_squelch_feed_cb`. HT20 at 30.72 MS/s has the same samples as
+  half-clocked HT10 at 15.36 MS/s, so the decoder is unchanged: every
+  frequency it names (`cfo_hz`) is half the real one, every time twice the real
+  one. A burst holds 0.87 ms, so the PSDU limits per MCS are those of 10 MHz.
+- **Level.** The radio picks a packing shift from 0 to 8 per frame. The client
+  brings all frames to the scale of shift 8 (the top 8 bits of 16), the scale of
+  the 10 MHz stream; a smaller shift can still clip a packet that starts in its
+  frame, before the client sees it.
+- **Frequency offset.** The radio's tuning steps are 500 kHz above the channels,
+  so the signal should come at -500 kHz; its oscillator can move it back
+  (`IQP_F_NCO_500K`, which OpenOFDM uses). Others measured the opposite once: the
+  samples centred without the shift, 481 kHz off with it. The decoder must
+  therefore tolerate 500 kHz to either side plus both crystals, about 730 kHz; it
+  does in the tests. The shift is off by default: the decoder subtracts each
+  packet's mean, which removes the tuner's own leak only while that is at 0 Hz.
+  With the leak 15 dB under the signal, synthetic MCS 2 packets at 24 dB SNR gave
+  79 of 80 good ones without the shift and none with it.
+- **For the first recording**, environment variables of `oipc_onboard`:
+
+  | Variable | Values | Default at 20 MHz |
+  |---|---|---|
+  | `OIPC_ONBOARD_NCO` | `1`: the radio shifts the samples by 500 kHz | off |
+  | `FALCON_SDR_ANT` | antenna 0 to 3 | 2 |
+  | `FALCON_GAIN_DB` | -20 to 31 | -5 |
+  | `FALCON_SDR_AGC` | `1`: the gain follows the signal | off: fixed gain |
+
+- **Not known:** whether the goggles' processor decodes 20 MHz in real time, how
+  well one antenna receives compared with four, and the right gain.
+
+The 10 MHz stream still uses the installed Analog mod's `radio_hook.bin`, which
+this tree does not ship.

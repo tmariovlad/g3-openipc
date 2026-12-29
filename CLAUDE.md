@@ -57,10 +57,11 @@ oipc_onboard  (service/onboard/)    --+    wrxfwd_t     decrypt,    RTP         
   libsodium. `lane-o-rx.sh` compares its output with the real `wfb_rx`.
 - **`oipc_view`** goes `oipc_rtp` (RTP to Annex-B) -> `oipc_video` -> `video_out`, which `dlopen`s the DJI vendor
   libraries at run time. Host tests replace them through `test/oipc_video_hal_fake.c`, so the vendor ABI is untested.
-- **`service/onboard/`** is a 10 MHz OFDM receiver copied from Tinkerglass-Mod-Falcon. Its capture code has safety
+- **`service/onboard/`** is an OFDM receiver for 10 and 20 MHz, copied from Tinkerglass-Mod-Falcon. Its capture code has safety
   guards (armed check, locks, temperature watchdog, a guardian process that restores the stock radio), decided in
   `radio_guard.c` and tested by `lane-o-onb-guard.sh`. Do not remove or bypass them. The radio is restored only by the
-  guardian: never add a second place that resets it. It needs the Analog mod installed and on (radio hook, armed state).
+  guardian: never add a second place that resets it. It needs the Analog mod installed and on (radio hook
+  at 10 MHz, armed state). At 20 MHz it loads our own `openipc_radio_hook.bin` and checks its answer to a ping.
 
 Test vectors are generated on every run and never stored: `tools/make_vectors.sh` runs the real `wfb_tx` in debug
 mode behind `tools/run_wfb_tx_guard.sh`, and `tools/make_ofdm_vectors.py` turns those packets into radio samples.
@@ -76,11 +77,13 @@ mode behind `tools/run_wfb_tx_guard.sh`, and `tools/make_ofdm_vectors.py` turns 
   its `description` ("has never run on them", to be changed after the first run on goggles), require `oipc_onboard` with
   every source of `service/onboard/` in `build.bins`, and require that `oipc_usb` is absent. One `.cpp` entry there breaks
   the whole device build, because the tinkerglass builder compiles only C.
-- **The host tests do not compile `__ANDROID__` code** (`service/onboard/iq_cap_radio.c`, parts of
-  `transport_sparrow2_sdr.c`). Cross-compile with an NDK after every change there. Decisions that can be tested belong in
-  `radio_guard.c` or `iq_cap_safety.c`.
+- **Only `lane-o-onb-radio.sh` runs `__ANDROID__` code** (`transport_sparrow2_sdr.c`, the ping of `iq_cap_radio.c`), against
+  the USB calls of `test/onboard/fake_radio.c`; loading, tuning and restoring the radio are faked there. Cross-compile
+  with an NDK after every change. Decisions that can be tested belong in `radio_guard.c` or `iq_cap_safety.c`.
+- **The 10 MHz requests are frozen** in `test/oipc_onboard_radio_test.py`: the Analog mod's program has to understand them.
 - **`oipc_onboard` rejects channels below 94.** It accepts only 5470-5969 MHz; the setting allows 36 and up, for USB.
-  The defaults, channel 161 and link ID 7669206, are OpenIPC's. The width is always 10 MHz for onboard, and USB turns 10 into 20.
+  The defaults, channel 161 and link ID 7669206, are OpenIPC's. The default width is 10: onboard takes 10 or
+  20 and turns 40 into 10, USB turns 10 into 20. `OIPC_ONBOARD_20MHZ` in `service/oipc_onboard.c` switches 20 MHz off.
 - Nothing transmits yet: `host-tests.sh` fails if a transmit call name (such as `pcap_inject` or `AF_PACKET`) appears anywhere in `service/`,
   `usb/` or `include/`, comments included, or if any `*.key` file is in the tree.
 - Copied code (`third_party/`, `service/onboard/`, the `fpvos_*` files) has its origin and commit recorded in
@@ -94,12 +97,13 @@ mode behind `tools/run_wfb_tx_guard.sh`, and `tools/make_ofdm_vectors.py` turns 
 - [docs/usb-probe.md](docs/usb-probe.md): `tools/usb_probe.sh`, which checks on the goggles whether the USB-C port can
   be a host (OTG) for the RTL8812EU adapter.
 - [docs/onboard-radio.md](docs/onboard-radio.md): what an OpenIPC air unit must transmit for the onboard decoder
-  (10 MHz, MCS 1-4, no STBC or LDPC); stock firmware does not.
+  (10 or 20 MHz, MCS 1-4, no STBC or LDPC); stock firmware does not.
 - [docs/air-unit-10mhz.md](docs/air-unit-10mhz.md): commands that set an OpenIPC air unit (RunCam WiFiLink, RTL8812EU) to
   10 MHz, MCS 2, no STBC, LDPC or adaptive link, and back.
 - [docs/onboard-dsp.md](docs/onboard-dsp.md): cost of moving the onboard receiver to the radio's CEVA DSP; the FFT
   kernel in `dsp/` runs only in the simulator.
-- [service/onboard/README.md](service/onboard/README.md): changes from Falcon and which frames are dropped.
+- [service/onboard/README.md](service/onboard/README.md): changes from Falcon, which frames are dropped, and the 20 MHz stream: request,
+  sample format and level, frequency offset (500 kHz shift, NCO), choice of antenna and gain for the first recording.
 - [tools/VECTOR_FORMAT.md](tools/VECTOR_FORMAT.md) and [tools/OFDM_VECTOR_FORMAT.md](tools/OFDM_VECTOR_FORMAT.md):
   file formats of the wfb-ng packet vectors and the OFDM sample vectors.
 - [third_party/ceva-sdk/README.md](third_party/ceva-sdk/README.md): origin of the CEVA-XC assembler and simulator.
