@@ -17,7 +17,7 @@ The builder in upstream tinkerglass at commit `eb2565f9` (`host/cli/src/build.ts
 - Has **no** `build.fetch`, **no** C++ driver, and **no** `libc++_static` link mode.
 
 So **`oipc_usb` cannot be produced by stock tinkerglass yet**: it is C++17, links devourer (GPL-2.0,
-fetched at the pinned commit in `mod.json`, embedding Realtek firmware), and needs **static libc++**
+to be fetched at the pinned commit in `mod.json`, embedding Realtek firmware), and needs **static libc++**
 plus a **static libusb** built from the pinned libusb commit. That stays a separate program from
 AGPL/GPL-3.0 code (`AGENTS.md`).
 

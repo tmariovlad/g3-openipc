@@ -20,10 +20,14 @@ def main() -> int:
 
     desc = mod.get("description", "")
     assert re.search(
-        r"\(oipc_onboard\)\s+is\s+not\s+ported\s+or\s+built\s+yet",
+        r"onboard radio code is ported in service/onboard/ and tested on the host only;\s+"
+        r"there is no oipc_onboard program yet",
         desc,
         re.I,
-    ), "description must state oipc_onboard is not ported or built yet"
+    ), (
+        "description must state onboard is ported in service/onboard/ (host only) "
+        "and that oipc_onboard is not built yet"
+    )
 
     for name in ("devourer", "libusb"):
         ent = fetch.get(name)
