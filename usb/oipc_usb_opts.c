@@ -19,10 +19,35 @@ static int parse_u16(const char *s, uint16_t *out)
 {
     char *end = NULL;
     unsigned long v = strtoul(s, &end, 10);
-    if (end == s || *end != '\0' || v > 0xfffful) {
+    if (end == s || *end != '\0' || v == 0 || v > 0xfffful) {
         return -1;
     }
     *out = (uint16_t)v;
+    return 0;
+}
+
+static int parse_u8(const char *s, uint8_t *out)
+{
+    char *end = NULL;
+    unsigned long v = strtoul(s, &end, 10);
+    if (end == s || *end != '\0' || v == 0 || v > 0xfful) {
+        return -1;
+    }
+    *out = (uint8_t)v;
+    return 0;
+}
+
+static int parse_width_mhz(const char *s, unsigned *out)
+{
+    char *end = NULL;
+    unsigned long v = strtoul(s, &end, 10);
+    if (end == s || *end != '\0') {
+        return -1;
+    }
+    if (v != 20ul && v != 40ul) {
+        return -1;
+    }
+    *out = (unsigned)v;
     return 0;
 }
 
@@ -50,17 +75,13 @@ int oipc_usb_opts_parse(int argc, char **argv, oipc_usb_opts *out, int *usage_re
             }
             out->have_channel_id = 1;
         } else if (strcmp(argv[i], "--wifi-channel") == 0 && i + 1 < argc) {
-            unsigned long ch = strtoul(argv[++i], NULL, 10);
-            if (ch == 0 || ch > 255) {
+            if (parse_u8(argv[++i], &out->wifi_channel) != 0) {
                 return 2;
             }
-            out->wifi_channel = (uint8_t)ch;
         } else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
-            unsigned long w = strtoul(argv[++i], NULL, 10);
-            if (w != 20 && w != 40) {
+            if (parse_width_mhz(argv[++i], &out->width_mhz) != 0) {
                 return 2;
             }
-            out->width_mhz = (unsigned)w;
         } else if (strcmp(argv[i], "--udp-port") == 0 && i + 1 < argc) {
             if (parse_u16(argv[++i], &out->udp_port) != 0) {
                 return 2;

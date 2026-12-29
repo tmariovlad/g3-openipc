@@ -2,6 +2,8 @@
 #ifndef OIPC_USB_DEVOURER_H
 #define OIPC_USB_DEVOURER_H
 
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif

@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * Receive-only devourer backend for RTL8812EU (0bda:a81a). Built and linked
- * against devourer at the pinned commit by the mod builder; not compiled by
- * host lane tests.
+ * Receive-only devourer backend for RTL8812EU (0bda:a81a). This source expects
+ * devourer headers and libraries from the pinned commit, but the current mod
+ * manifest does not yet build this binary.
  */
 #include "oipc_usb_devourer.h"
 

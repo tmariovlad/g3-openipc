@@ -4,7 +4,7 @@
 #include <string.h>
 
 enum {
-    WRXFWD_WIRE_SIZE = 1u + OIPC_USB_RX_ANT_MAX + OIPC_USB_RX_ANT_MAX + OIPC_USB_RX_ANT_MAX + 2u + 1u + 1u,
+    WRXFWD_WIRE_SIZE = 1u + OIPC_USB_RX_ANT_MAX + OIPC_USB_RX_ANT_MAX + OIPC_USB_RX_ANT_MAX + 2u + 1u + 1u
 };
 
 static void write_be16(uint8_t *p, uint16_t v)
@@ -16,6 +16,58 @@ static void write_be16(uint8_t *p, uint16_t v)
 static uint32_t load_be32(const uint8_t *p)
 {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+enum {
+    IEEE80211_HDR_LEN = 24u,
+    IEEE80211_ADDR_LEN = 6u,
+    IEEE80211_FC0_DATA = 0x08u,
+    IEEE80211_FC0_RTS = 0xb4u,
+    IEEE80211_FC1_TODS = 0x01u,
+    WFB_PREFIX_0 = 0x57u,
+    WFB_PREFIX_1 = 0x42u
+};
+
+typedef struct {
+    uint8_t fc0;
+    uint8_t fc1;
+    const uint8_t *receiver;
+    const uint8_t *source;
+    const uint8_t *bssid;
+} ieee80211_addrs;
+
+static int ieee80211_split(const uint8_t *buf, size_t len, ieee80211_addrs *out)
+{
+    if (len < IEEE80211_HDR_LEN || out == NULL) {
+        return 0;
+    }
+    out->fc0 = buf[0];
+    out->fc1 = buf[1];
+    out->receiver = buf + 4;
+    out->source = buf + 10;
+    out->bssid = buf + 16;
+    return 1;
+}
+
+static int ieee80211_receiver_is_broadcast(const uint8_t *receiver)
+{
+    unsigned i;
+    for (i = 0; i < IEEE80211_ADDR_LEN; ++i) {
+        if (receiver[i] != 0xffu) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int ieee80211_fc_allowed(uint8_t fc0, uint8_t fc1)
+{
+    return fc1 == IEEE80211_FC1_TODS && (fc0 == IEEE80211_FC0_DATA || fc0 == IEEE80211_FC0_RTS);
+}
+
+static uint32_t channel_id_from_mac(const uint8_t *mac)
+{
+    return load_be32(mac + 2);
 }
 
 size_t oipc_usb_wrxfwd_wire_size(void)
@@ -40,45 +92,30 @@ size_t oipc_usb_wrxfwd_encode(uint8_t *buf, size_t cap, const oipc_usb_wrxfwd *f
 
 static int wfb_fc_accepted(uint8_t fc0, uint8_t fc1)
 {
-    if (fc1 != OIPC_USB_IEEE80211_FC1_TODS) {
-        return 0;
-    }
-    return fc0 == OIPC_USB_IEEE80211_FC0_DATA || fc0 == OIPC_USB_IEEE80211_FC0_RTS;
+    return ieee80211_fc_allowed(fc0, fc1);
 }
 
-static int mac_all(uint8_t b0, uint8_t b1)
+static int src_has_wfb_prefix(const uint8_t *source)
 {
-    return b0 == OIPC_USB_IEEE80211_MAC_PREFIX_0 && b1 == OIPC_USB_IEEE80211_MAC_PREFIX_1;
-}
-
-static int dst_is_broadcast(const uint8_t *frame)
-{
-    const uint8_t *da = frame + 4;
-    for (unsigned i = 0; i < 6u; ++i) {
-        if (da[i] != 0xffu) {
-            return 0;
-        }
-    }
-    return 1;
+    return source[0] == WFB_PREFIX_0 && source[1] == WFB_PREFIX_1;
 }
 
 oipc_usb_wire_status oipc_usb_ieee80211_match(const uint8_t *buf, size_t len, uint32_t channel_id)
 {
-    if (len < OIPC_USB_IEEE80211_HDR_LEN) {
+    ieee80211_addrs f;
+    if (!ieee80211_split(buf, len, &f)) {
         return OIPC_USB_WIRE_TRUNCATED;
     }
-    if (!wfb_fc_accepted(buf[0], buf[1])) {
+    if (!wfb_fc_accepted(f.fc0, f.fc1)) {
         return OIPC_USB_WIRE_BAD_FRAME;
     }
-    if (!dst_is_broadcast(buf)) {
+    if (!ieee80211_receiver_is_broadcast(f.receiver)) {
         return OIPC_USB_WIRE_BAD_FRAME;
     }
-    if (!mac_all(buf[OIPC_USB_IEEE80211_SRC_MAC_PREFIX_OFF],
-                 buf[OIPC_USB_IEEE80211_SRC_MAC_PREFIX_OFF + 1u])) {
+    if (!src_has_wfb_prefix(f.source)) {
         return OIPC_USB_WIRE_BAD_MAC;
     }
-    if (load_be32(buf + OIPC_USB_IEEE80211_CHANNEL_ID_OFF) != channel_id ||
-        load_be32(buf + OIPC_USB_IEEE80211_BSSID_CHANNEL_ID_OFF) != channel_id) {
+    if (channel_id_from_mac(f.source) != channel_id || channel_id_from_mac(f.bssid) != channel_id) {
         return OIPC_USB_WIRE_BAD_CHANNEL;
     }
     return OIPC_USB_WIRE_OK;
@@ -91,14 +128,14 @@ oipc_usb_wire_status oipc_usb_ieee80211_payload(const uint8_t *buf, size_t len, 
     if (st != OIPC_USB_WIRE_OK) {
         return st;
     }
-    if (len <= OIPC_USB_IEEE80211_HDR_LEN) {
+    if (len <= IEEE80211_HDR_LEN) {
         return OIPC_USB_WIRE_BAD_FRAME;
     }
     if (payload != NULL) {
-        *payload = buf + OIPC_USB_IEEE80211_HDR_LEN;
+        *payload = buf + IEEE80211_HDR_LEN;
     }
     if (payload_len != NULL) {
-        *payload_len = len - OIPC_USB_IEEE80211_HDR_LEN;
+        *payload_len = len - IEEE80211_HDR_LEN;
     }
     return OIPC_USB_WIRE_OK;
 }

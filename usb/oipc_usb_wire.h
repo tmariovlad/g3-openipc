@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * wrxfwd wire layout and wfb-ng air-frame filter for the GPL-2.0 usb forwarder.
- * wrxfwd layout matches wfb-ng wrxfwd_t; this header must not include any AGPL
- * or GPL-3.0 file from this repository.
+ * wrxfwd wire layout plus a local 802.11 frame gate for the GPL-2.0 usb
+ * forwarder. This file intentionally stands alone and does not include AGPL or
+ * GPL-3.0 headers from this repository.
  */
 #ifndef OIPC_USB_WIRE_H
 #define OIPC_USB_WIRE_H
@@ -15,16 +15,6 @@ extern "C" {
 #endif
 
 #define OIPC_USB_RX_ANT_MAX 4u
-
-#define OIPC_USB_IEEE80211_HDR_LEN 24u
-#define OIPC_USB_IEEE80211_MAC_PREFIX_0 0x57u
-#define OIPC_USB_IEEE80211_MAC_PREFIX_1 0x42u
-#define OIPC_USB_IEEE80211_FC0_DATA 0x08u
-#define OIPC_USB_IEEE80211_FC0_RTS 0xb4u
-#define OIPC_USB_IEEE80211_FC1_TODS 0x01u
-#define OIPC_USB_IEEE80211_SRC_MAC_PREFIX_OFF 10u
-#define OIPC_USB_IEEE80211_CHANNEL_ID_OFF 12u
-#define OIPC_USB_IEEE80211_BSSID_CHANNEL_ID_OFF 18u
 
 typedef enum {
     OIPC_USB_WIRE_OK = 0,

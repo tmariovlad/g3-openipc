@@ -55,6 +55,7 @@ int main(void)
     const uint32_t channel_id = 0x12345678u;
     const char payload[] = {0xaa, 0xbb};
     uint8_t ieee[64];
+    uint8_t pkt[64];
     oipc_usb_rx_phy phy = {
         .data_rate = 0x11u,
         .bw = 1,
@@ -63,13 +64,27 @@ int main(void)
     };
 
     const uint16_t port_n = bind_udp_loopback(46001u);
+    int rx = socket(AF_INET, SOCK_DGRAM, 0);
+    assert(rx >= 0);
+    struct sockaddr_in bind_addr;
+    memset(&bind_addr, 0, sizeof(bind_addr));
+    bind_addr.sin_family = AF_INET;
+    bind_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind_addr.sin_port = htons(port_n);
+    assert(bind(rx, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) == 0);
+
     oipc_usb_fwd *fwd = oipc_usb_fwd_open(channel_id, port_n);
     assert(fwd != NULL);
 
     build_wfb_frame(ieee, sizeof(ieee), channel_id, payload, sizeof(payload));
     assert(oipc_usb_pkt_forward(fwd, &phy, 36, 40, ieee, 24 + sizeof(payload), 0, 0, 0) == 1);
+    assert(recv(rx, pkt, sizeof(pkt), 0) == (ssize_t)(17 + sizeof(payload)));
+    assert(memcmp(pkt + 17, payload, sizeof(payload)) == 0);
     assert(oipc_usb_pkt_forward(fwd, &phy, 36, 40, ieee, 24 + sizeof(payload), 0, 1, 0) == 0);
+    assert(oipc_usb_pkt_forward(fwd, &phy, 36, 40, ieee, 24 + sizeof(payload), 0, 0, 1) == 0);
+    assert(recv(rx, pkt, sizeof(pkt), MSG_DONTWAIT) < 0);
 
     oipc_usb_fwd_close(fwd);
+    close(rx);
     return 0;
 }
