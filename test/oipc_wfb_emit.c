@@ -75,7 +75,6 @@ static void write_datagram(emitter_t *e, const uint8_t *air, size_t air_len)
     len_be[1] = (uint8_t)(total >> 16);
     len_be[2] = (uint8_t)(total >> 8);
     len_be[3] = (uint8_t)total;
-    fwrite(WFBV_MAGIC, 1, sizeof(WFBV_MAGIC), e->out);
     fwrite(len_be, 1, 4, e->out);
     fwrite(wire, 1, total, e->out);
 }
@@ -279,6 +278,11 @@ int main(int argc, char **argv)
     e.out = fopen(out_path, "wb");
     if (e.out == NULL) {
         perror("fopen");
+        return 1;
+    }
+    if (fwrite(WFBV_MAGIC, 1, sizeof(WFBV_MAGIC), e.out) != sizeof(WFBV_MAGIC)) {
+        fprintf(stderr, "oipc_wfb_emit: failed to write WFBV magic\n");
+        fclose(e.out);
         return 1;
     }
 

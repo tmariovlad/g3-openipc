@@ -21,6 +21,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 WRXFWD_SIZE = 17
 WFB_PACKET_DATA = 0x1
+FIQ1_HDR_FMT = "<IHHIIBBBBiQQQQ8s"
+FIQ1_HDR_SIZE = 64
 TEST_TIMEOUT = 300
 # Sparrow2 onboard Band-4 (see transport_sparrow2_sdr open); vectors must match wrxfwd freq.
 ONBOARD_WIFI_CH = 149
@@ -63,6 +65,26 @@ def fragment_index(pkt: bytes) -> int:
     return int(nonce & 0xFF)
 
 
+def merge_fiq1(frame_paths: list[Path], out_path: Path) -> None:
+    if not frame_paths:
+        raise ValueError("no frames")
+    first = frame_paths[0].read_bytes()
+    if len(first) < FIQ1_HDR_SIZE:
+        raise ValueError("short fiq1")
+    hdr = first[:FIQ1_HDR_SIZE]
+    body_parts = [first[FIQ1_HDR_SIZE:]]
+    total_samples = struct.unpack(FIQ1_HDR_FMT, hdr)[10]
+    for fp in frame_paths[1:]:
+        blob = fp.read_bytes()
+        if len(blob) <= FIQ1_HDR_SIZE:
+            continue
+        body_parts.append(blob[FIQ1_HDR_SIZE:])
+        total_samples += struct.unpack(FIQ1_HDR_FMT, blob[:FIQ1_HDR_SIZE])[10]
+    merged_hdr = bytearray(hdr)
+    struct.pack_into("<Q", merged_hdr, 24, total_samples)
+    out_path.write_bytes(bytes(merged_hdr) + b"".join(body_parts))
+
+
 def bind_ephemeral() -> tuple[socket.socket, int]:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind(("127.0.0.1", 0))
@@ -73,6 +95,14 @@ def ephemeral_port() -> int:
     sock, port = bind_ephemeral()
     sock.close()
     return port
+
+
+def distinct_ports() -> tuple[int, int]:
+    a = ephemeral_port()
+    b = ephemeral_port()
+    while b == a:
+        b = ephemeral_port()
+    return a, b
 
 
 def capture_udp(port: int, done: threading.Event, out: list[bytes]) -> None:
@@ -107,7 +137,7 @@ def run_pipeline(
     onboard: Path,
     oipc_rx: Path,
     gs_key: Path,
-    iq_paths: list[Path],
+    iq_path: Path,
     channel_id: int,
     link_id: int,
     radio_port: int,
@@ -148,36 +178,35 @@ def run_pipeline(
             "0",
         ],
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
     )
-    time.sleep(0.08)
+    time.sleep(0.25)
+    if rx.poll() is not None:
+        err = rx.stderr.read() if rx.stderr else b""
+        raise AssertionError(f"oipc_rx exited early: {err.decode(errors='replace')}")
 
     ch_hex = f"{channel_id:08x}"
-    if not iq_paths:
-        raise ValueError("no IQ captures to replay")
-    for iq_path in iq_paths:
-        onb = subprocess.Popen(
-            [
-                str(onboard),
-                "--channel-id",
-                ch_hex,
-                "--wifi-channel",
-                str(ONBOARD_WIFI_CH),
-                "--width",
-                "10",
-                "--udp-port",
-                str(agg_port),
-                "--iq-file",
-                str(iq_path),
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
-        rc = onb.wait(timeout=TEST_TIMEOUT)
-        err = onb.stderr.read() if onb.stderr else b""
-        if rc != 0:
-            raise AssertionError(f"oipc_onboard exit {rc}: {err.decode(errors='replace')}")
-        time.sleep(0.02)
+    onb = subprocess.Popen(
+        [
+            str(onboard),
+            "--channel-id",
+            ch_hex,
+            "--wifi-channel",
+            str(ONBOARD_WIFI_CH),
+            "--width",
+            "10",
+            "--udp-port",
+            str(agg_port),
+            "--iq-file",
+            str(iq_path),
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    rc = onb.wait(timeout=TEST_TIMEOUT)
+    err = onb.stderr.read() if onb.stderr else b""
+    if rc != 0:
+        raise AssertionError(f"oipc_onboard exit {rc}: {err.decode(errors='replace')}")
 
     time.sleep(0.35)
     stop_proc(rx)
@@ -197,7 +226,7 @@ def build_case(
     *,
     drop_data_frag: int | None,
     foreign_cid: int | None,
-) -> tuple[list[Path], list[bytes]]:
+) -> tuple[Path, list[bytes]]:
     case = work / "case"
     case.mkdir(parents=True, exist_ok=True)
     subprocess.check_call([str(keygen_bin)], cwd=case)
@@ -241,7 +270,7 @@ def build_case(
         fmt=4,
         snr_db=28.0,
         cfo_hz=0.0,
-        amp_scale=1.0,
+        amp_scale=36.0,
         lead_gap=400,
         trail_gap=400,
         scrambler_seed=0x5D,
@@ -270,7 +299,7 @@ def build_case(
         sess_air = pkts[1][WRXFWD_SIZE:] if len(pkts) > 1 else pkts[0][WRXFWD_SIZE:]
         psdu = m.build_psdu(sess_air, foreign_cid, 99)
         iq, total, _, _ = m.synthesize_capture(
-            psdu, 2, scrambler_seed=0x5D, snr_db=28.0, cfo_hz=0.0, amp_scale=1.0, fmt=4, lead_gap=400, trail_gap=400,
+            psdu, 2, scrambler_seed=0x5D, snr_db=28.0, cfo_hz=0.0, amp_scale=36.0, fmt=4, lead_gap=400, trail_gap=400,
             rng=np.random.default_rng(99),
         )
         foreign = work / "foreign.fiq1"
@@ -279,8 +308,10 @@ def build_case(
 
     if not paths:
         raise ValueError("no OFDM frames for wfb packets")
+    merged = work / "stream.fiq1"
+    merge_fiq1(paths, merged)
     expected = [make_payload(s, plen) for s in seeds]
-    return paths, expected
+    return merged, expected
 
 
 def main() -> int:
@@ -294,7 +325,7 @@ def main() -> int:
     args = ap.parse_args()
     work = Path(args.work_dir)
 
-    iq_paths, expected = build_case(
+    iq, expected = build_case(
         work,
         Path(args.emit_bin),
         Path(args.keygen_bin),
@@ -305,13 +336,12 @@ def main() -> int:
         drop_data_frag=None,
         foreign_cid=None,
     )
-    agg_port1 = ephemeral_port()
-    client_port = ephemeral_port()
+    agg_port1, client_port = distinct_ports()
     got = run_pipeline(
         onboard=Path(args.onboard_bin),
         oipc_rx=Path(args.oipc_rx_bin),
         gs_key=work / "case" / "gs.key",
-        iq_paths=iq_paths,
+        iq_path=iq,
         channel_id=0,
         link_id=0,
         radio_port=0,
@@ -323,7 +353,7 @@ def main() -> int:
         raise AssertionError(f"in_order: expected {len(expected)} payloads got {len(got)}")
     print("ok in_order", flush=True)
 
-    iq_paths2, expected2 = build_case(
+    iq2, expected2 = build_case(
         work / "fec",
         Path(args.emit_bin),
         Path(args.keygen_bin),
@@ -334,13 +364,12 @@ def main() -> int:
         drop_data_frag=1,
         foreign_cid=None,
     )
-    agg_port2 = ephemeral_port()
-    client_port2 = ephemeral_port()
+    agg_port2, client_port2 = distinct_ports()
     got2 = run_pipeline(
         onboard=Path(args.onboard_bin),
         oipc_rx=Path(args.oipc_rx_bin),
         gs_key=work / "fec" / "case" / "gs.key",
-        iq_paths=iq_paths2,
+        iq_path=iq2,
         channel_id=0,
         link_id=0,
         radio_port=0,
@@ -352,7 +381,7 @@ def main() -> int:
         raise AssertionError("fec recovery payload mismatch")
     print("ok fec_recovery", flush=True)
 
-    iq_paths3, expected3 = build_case(
+    iq3, expected3 = build_case(
         work / "foreign",
         Path(args.emit_bin),
         Path(args.keygen_bin),
@@ -363,13 +392,12 @@ def main() -> int:
         drop_data_frag=None,
         foreign_cid=0x00FF00FF,
     )
-    agg_port3 = ephemeral_port()
-    client_port3 = ephemeral_port()
+    agg_port3, client_port3 = distinct_ports()
     got3 = run_pipeline(
         onboard=Path(args.onboard_bin),
         oipc_rx=Path(args.oipc_rx_bin),
         gs_key=work / "foreign" / "case" / "gs.key",
-        iq_paths=iq_paths3,
+        iq_path=iq3,
         channel_id=0,
         link_id=0,
         radio_port=0,
@@ -381,7 +409,7 @@ def main() -> int:
         raise AssertionError("foreign frame changed accepted payloads")
     print("ok foreign_dropped", flush=True)
 
-    iq_paths4, _ = build_case(
+    iq4, _ = build_case(
         work / "badkey",
         Path(args.emit_bin),
         Path(args.keygen_bin),
@@ -392,13 +420,12 @@ def main() -> int:
         drop_data_frag=None,
         foreign_cid=None,
     )
-    agg_port4 = ephemeral_port()
-    client_port4 = ephemeral_port()
+    agg_port4, client_port4 = distinct_ports()
     got4 = run_pipeline(
         onboard=Path(args.onboard_bin),
         oipc_rx=Path(args.oipc_rx_bin),
         gs_key=work / "badkey" / "case" / "gs.key",
-        iq_paths=iq_paths4,
+        iq_path=iq4,
         channel_id=0,
         link_id=0,
         radio_port=0,
