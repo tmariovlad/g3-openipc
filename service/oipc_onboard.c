@@ -95,6 +95,7 @@ int main(int argc, char **argv)
     falcon_rx_transport_t transport;
     onboard_run_t run;
     uint8_t buf[FALCON_RX_MAX_PACKET];
+    int exit_code = 0;
     int i;
 
     signal(SIGINT, on_signal);
@@ -192,6 +193,7 @@ int main(int argc, char **argv)
             break;
         }
         fprintf(stderr, "oipc_onboard: read error: %s\n", strerror(errno));
+        exit_code = 1;
         break;
     }
 
@@ -207,5 +209,5 @@ int main(int argc, char **argv)
 
     falcon_transport_sparrow2_sdr.close(&transport);
     oipc_onboard_fwd_close(run.fwd);
-    return 0;
+    return exit_code;
 }

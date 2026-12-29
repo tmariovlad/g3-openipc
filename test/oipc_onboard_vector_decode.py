@@ -15,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 TEST_TIMEOUT = 300
-# 36 * default --amp-scale compensates for 10 MHz waveform level at the int8 FIQ1 capture.
+# 2.88 * default --amp-scale compensates for 10 MHz waveform level at the int8 FIQ1 capture.
 ONBOARD_AMP_SCALE = 288.0
 ONBOARD_FREQ_MHZ = 5745
 

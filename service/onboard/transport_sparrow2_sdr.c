@@ -1389,9 +1389,22 @@ static void *sp2_fiq_feeder_thread(void *arg)
         uint32_t want = chunk_samps;
         if ((uint64_t)want > s->fiq_remaining) want = (uint32_t)s->fiq_remaining;
         size_t got = fread(buf, bps, want, s->fiq_fp);
-        if (got == 0) break;
+        if (got == 0) {
+            if (!__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
+                if (ferror(s->fiq_fp)) {
+                    sp2_fatal(s, EIO, "sparrow2_sdr: FIQ1 read failed");
+                } else {
+                    sp2_fatal(s, EIO, "sparrow2_sdr: FIQ1 stream ended early");
+                }
+            }
+            break;
+        }
         sp2_squelch_feed(s, sq_rx, (const int8_t *)buf, got, s->fiq_fmt);
         s->fiq_remaining -= got;
+        if (got < want && s->fiq_remaining > 0) {
+            sp2_fatal(s, EIO, "sparrow2_sdr: FIQ1 stream ended early");
+            break;
+        }
     }
     if (!__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
         sp2_squelch_flush(s, sq_rx, s->fiq_fmt);
@@ -1807,10 +1820,10 @@ static int sparrow2_format_stats(falcon_rx_transport_t *t, char *out, size_t cap
     }
 
     int n = snprintf(out, cap,
-                     "sdr: ant=%d gain=%d agc=%d bw=%u bursts=%llu fcs_ok=%llu fcs_bad=%llu "
+                     "sdr: ch=%d ant=%d gain=%d agc=%d bw=%u bursts=%llu fcs_ok=%llu fcs_bad=%llu "
                      "usb_lost=%llu ring_drop=%llu cpu_pct=%.1f q_max=%u p95_ms=%.1f hdd_pct=%.1f "
                      "hdd_skip=%llu mrc_retry=%llu mrc_ok=%llu mrc_skip=%llu reorder_to=%llu reorder_drop=%llu clip=%d",
-                     ant, __atomic_load_n(&s->live_gain_db, __ATOMIC_RELAXED), s->agc_en,
+                     s->channel, ant, __atomic_load_n(&s->live_gain_db, __ATOMIC_RELAXED), s->agc_en,
                      (unsigned)s->bw_code,
                      (unsigned long long)bursts,
                      (unsigned long long)fcs_ok,
