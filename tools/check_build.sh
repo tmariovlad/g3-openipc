@@ -75,9 +75,19 @@ if "oipc_usb" in bins:
         if "*" in src:
             continue
         assert src.startswith("usb/"), f"oipc_usb source must be under usb/: {src}"
+else:
+    mod_dir = os.path.dirname(mod_path)
+    for rel in ("usb/oipc_usb.cpp", "usb/oipc_usb_devourer.cpp"):
+        assert os.path.isfile(os.path.join(mod_dir, rel)), (
+            rel + " must exist while oipc_usb is undeclared in build.bins"
+        )
 
 desc = mod.get("description", "")
-assert "onboard" in desc.lower(), "description must mention onboard path status"
+assert re.search(
+    r"\(oipc_onboard\)\s+is\s+not\s+ported\s+or\s+built\s+yet",
+    desc,
+    re.I,
+), "description must state oipc_onboard is not ported or built yet"
 
 for unit in bins.values():
     for src in unit["src"]:

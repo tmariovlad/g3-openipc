@@ -9,6 +9,7 @@
 #   bash tools/check_build.sh --manifest
 #   cc -std=c11 -Wall -Wextra -Werror test/mod_build_elf_probe.c -o "$work/mod_build_elf_probe"
 #   bash tools/check_build.sh --host "$work/mod_build_elf_probe"
+#   bash tools/check_build.sh "$work/mod_build_elf_probe"  # strict NEEDED; must fail on libc.so.6
 #   echo not-elf > "$work/not_elf"
 #   bash tools/check_build.sh "$work/not_elf"  # must fail
 #   cc -std=c11 -Wall -Wextra -Werror test/mod_build_bad_needed.c -lsodium -o "$work/bad_needed"
@@ -33,6 +34,16 @@ bash tools/check_build.sh --manifest
 
 cc -std=c11 -Wall -Wextra -Werror test/mod_build_elf_probe.c -o "$work/mod_build_elf_probe"
 bash tools/check_build.sh --host "$work/mod_build_elf_probe"
+
+if bash tools/check_build.sh "$work/mod_build_elf_probe" >"$work/strict_needed.log" 2>&1; then
+  echo "check_build.sh strict mode must reject host libc.so.6 NEEDED" >&2
+  exit 1
+fi
+if ! grep -Eq 'disallowed NEEDED libc\.so' "$work/strict_needed.log"; then
+  echo "check_build.sh strict mode must report disallowed libc NEEDED dependency" >&2
+  cat "$work/strict_needed.log" >&2
+  exit 1
+fi
 
 printf 'not an elf\n' >"$work/not_elf"
 if bash tools/check_build.sh "$work/not_elf" >/dev/null 2>&1; then
