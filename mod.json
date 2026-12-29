@@ -28,10 +28,12 @@
   "build": {
     "bins": {
       "openipc_info": {
-        "src": ["service/openipc_info.c"]
+        "src": ["service/openipc_info.c"],
+        "include": ["include"]
       },
       "oipc_session": {
-        "src": ["service/oipc_session.c", "service/oipc_settings.c", "service/oipc_wire.c"]
+        "src": ["service/oipc_session.c", "service/oipc_settings.c", "service/oipc_wire.c"],
+        "include": ["include"]
       }
     }
   },
