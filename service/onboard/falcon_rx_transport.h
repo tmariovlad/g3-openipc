@@ -7,7 +7,8 @@
  * read() delivers complete 802.11 PSDUs (MAC header and FCS included) with a
  * millisecond timestamp. Each buffer is one frame, length in *len (not padded;
  * synthetic replay frames are typically 1308 bytes). Cap must be at least 2048 bytes.
- * Optional onboard_frame_cb receives the same frames in the same order as read().
+ * Optional onboard_frame_cb runs in the same order as read(), but may also see
+ * frames that read() never returns when the 64-slot output queue is full.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */

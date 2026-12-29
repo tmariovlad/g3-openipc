@@ -3,9 +3,10 @@
 The files here were copied from
 [Tinkerglass-Mod-Falcon](https://github.com/djedenn/Tinkerglass-Mod-Falcon) at
 commit `6511e516c225375950d3e0d9d5ceb6f2df4fd497`
-(AGPL-3.0-or-later, Copyright (c) 2026 Falcon Project Contributors), with
+(AGPL-3.0-or-later, Copyright (c) 2026 Falcon Project Contributors), except
+`oipc_onboard.h` and `onboard_synth_payload.h`, with
 `test/onboard/test_ofdm.c`, `test/onboard/test_iq_cap.c`,
-`service/onboard/ofdm_bench_main.c`, `service/onboard/onboard_synth_payload.h`, and
+`service/onboard/ofdm_bench_main.c`, and
 `tools/onboard_ofdm_forensics.py`. See `NOTICE.falcon` and
 `THIRD_PARTY_NOTICES.falcon.md`.
 
@@ -19,8 +20,9 @@ commit `6511e516c225375950d3e0d9d5ceb6f2df4fd497`
 - `transport_sparrow2_sdr.c` preserves MPDU metadata through
   `falcon_rx_transport_opts_t::onboard_frame_cb` and queues good-FCS PSDUs for
   `read()`. The optional callback runs serially, in the same burst sequence
-  order as `read()`, from the reorder/output path under `o_mu` (never from
-  parallel OFDM workers). Host FIQ1 replay via `FALCON_SPARROW2_IQ_FILE` is
+  order as `read()` (and may see frames the output queue drops if `read()`
+  stalls), from the reorder/output path under `o_mu` (never from parallel OFDM
+  workers). Host FIQ1 replay via `FALCON_SPARROW2_IQ_FILE` is
   covered by `test/onboard/test_transport_sparrow2.c`.
 - **Delivery limits:** not every decoded frame reaches `read()` or the callback.
   HT MCS outside 1–4 and PSDUs longer than 2048 bytes are rejected in the OFDM
