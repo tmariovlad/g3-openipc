@@ -11,7 +11,7 @@ range.
 |----------|--------|
 | Does **stock** OpenIPC firmware transmit **10 MHz** channels? | **No.** Defaults and startup script configure **20 MHz or 40 MHz** HT only. |
 | Can a **configured** OpenIPC air unit transmit **10 MHz**? | **Driver-dependent.** Realtek-based USB modules used by OpenIPC expose **10 MHz** via `cfg80211` / `iw` in forked drivers; stock `wifibroadcast` never sets it. End-to-end wfb-ng at 10 MHz on each adapter family is **not verified** in this lane. |
-| What must match the goggles onboard decoder? | **10 MHz** half-band PHY, **HT mixed (HT-MF)** with **MCS 1–4** *or* legacy **802.11a** at **QPSK R=3/4**, **BCC**, **no STBC**, **long guard interval**, **LDPC off** — and the **802.11 MAC header** must pass Falcon’s filter (not wfb-ng’s default addresses). The copied receiver is **not built or ported yet** ([`service/onboard/README.md`](../service/onboard/README.md) lines 10–11). |
+| What must match the goggles onboard decoder? | **10 MHz** half-band PHY, **HT mixed (HT-MF)** with **MCS 1–4** *or* legacy **802.11a** at **QPSK R=3/4**, **BCC**, **no STBC**, **long guard interval**, **LDPC off** — plus Falcon’s MAC filter: `FC0 == 0x08`, `FC1 & 0x04 == 0`, and both Falcon address copies. Stock wfb-ng usually mismatches on addresses (not FC). The copied receiver is **not built or ported yet** ([`service/onboard/README.md`](../service/onboard/README.md) lines 10–11). |
 
 ---
 
@@ -116,18 +116,21 @@ HT-SIG parsing decodes **MCS index and length only**; STBC, LDPC, and short-GI f
 
 ### Falcon MAC filter vs wfb-ng frames
 
-Matching PHY settings alone is **not** enough for onboard decode. Falcon expects **data** frames with **FC = 0x08 0x00** and **SA = BSSID = 57:42:46:41:4C:02** ([`ofdm_tables.c`](../service/onboard/ofdm_tables.c) line 17; [`ofdm_rx.c`](../service/onboard/ofdm_rx.c) lines 41–46; [`ofdm_types.h`](../service/onboard/ofdm_types.h) lines 57–58, 78).
+Matching PHY settings alone is **not** enough for onboard decode. In code, `ofdm_check_falcon_mac_hdr` requires `psdu[0] == 0x08`, `psdu[1] & 0x04 == 0`, and both Falcon address copies (`SA` and `BSSID`) equal `57:42:46:41:4C:02` ([`ofdm_tables.c`](../service/onboard/ofdm_tables.c) line 17; [`ofdm_rx.c`](../service/onboard/ofdm_rx.c) lines 41–47).
 
-wfb-ng’s default 802.11 header uses **FC = 0x08 0x01** (To-DS) and **`57:42` + channel ID** in both address fields, not Falcon’s fixed BSSID ([`third_party/wfb-ng/src/wifibroadcast.hpp`](../third_party/wfb-ng/src/wifibroadcast.hpp) lines 189–193).
+wfb-ng’s default 802.11 header is **FC = 0x08 0x01** plus `57:42` + 32-bit `channel_id` in both address fields ([`third_party/wfb-ng/src/wifibroadcast.hpp`](../third_party/wfb-ng/src/wifibroadcast.hpp) lines 176–177, 189–193; [`tx.cpp`](../third_party/wfb-ng/src/tx.cpp) lines 269–271). That FC value still passes Falcon's check (`0x01 & 0x04 == 0`); the practical mismatch is usually addresses.
 
-On Sparrow2 capture the transport enables **`mac_filter = 1`** ([`transport_sparrow2_sdr.c`](../service/onboard/transport_sparrow2_sdr.c) lines 560, 1123, 1353). With filtering on, the Viterbi stage **aborts early** when the partially decoded MAC header fails `ofdm_check_falcon_mac_hdr` ([`ofdm_viterbi.c`](../service/onboard/ofdm_viterbi.c) lines 207–224). Decoded MPDUs are delivered only when **`mac_filter` is off** or **`meta->mac_matched`** ([`ofdm_rx.c`](../service/onboard/ofdm_rx.c) line 610). **wfb-ng-shaped frames are dropped** until the goggles-side filter (or addresses) change. The copied Falcon receiver in this mod is **not built or ported** yet ([`service/onboard/README.md`](../service/onboard/README.md) lines 10–11).
+Those addresses can be made to match from the air unit: `channel_id = (link_id << 8) + radio_port` ([`tx.cpp`](../third_party/wfb-ng/src/tx.cpp) line 1803). Setting `link_id = 0x46414C` and `radio_port = 2` yields `channel_id = 0x46414C02`, i.e. `57:42:46:41:4C:02` in both fields. OpenIPC's `wifibroadcast` script passes `-i "$link_id"` to `wfb_tx` but does not pass `-p` in `start_broadcast`, so broadcast uses the `wfb_tx` default `radio_port = 0` unless that script is overridden ([OpenIPC/firmware `wifibroadcast`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wifibroadcast) lines 112–115; [`tx.cpp`](../third_party/wfb-ng/src/tx.cpp) line 1594). On goggles, `oipc_rx` must use the same `link_id`/`radio_port` pair because it checks the resulting session `channel_id` ([`oipc_rx.c`](../service/oipc_rx.c) lines 525, 776–777, 800–803, 819; [`oipc_wire.c`](../service/oipc_wire.c) lines 37–40).
+
+On Sparrow2 capture the transport enables **`mac_filter = 1`** ([`transport_sparrow2_sdr.c`](../service/onboard/transport_sparrow2_sdr.c) lines 560, 1123, 1353). With filtering on, the Viterbi stage can **abort early** when partial header checks fail ([`ofdm_viterbi.c`](../service/onboard/ofdm_viterbi.c) lines 207–224). Delivery at `ofdm_rx.c` line 610 applies to **FCS-good** frames only: they are emitted when `!mac_filter || meta->mac_matched` ([`ofdm_rx.c`](../service/onboard/ofdm_rx.c) lines 603–612). For **FCS-bad** frames, a salvage path can still deliver regardless of `mac_filter` if at least one sub-block validates and either one Falcon address matches or at least two sub-blocks validate; that path sets `meta->mac_matched = 1` itself ([`ofdm_rx.c`](../service/onboard/ofdm_rx.c) lines 617–649). The copied Falcon receiver in this mod is **not built or ported** yet ([`service/onboard/README.md`](../service/onboard/README.md) lines 10–11).
 
 ### Mapping: air unit defaults vs onboard support
 
 | Air setting (stock / typical) | Falcon onboard |
 |------------------------------|----------------|
 | **20 MHz** HT20 (`width: 20`) | **Unsupported** (decoder targets **10 MHz** only: `ofdm_types.h` lines 6–10; `OFDM_SAMPLE_RATE_10M` line 27). |
-| **MCS 2** (default) | **Supported** (within MCS 1–4). |
+| **MCS 1** | **Supported but payload-limited** by burst duration (about **1330 B PSDU** max at 10 MHz; details below), so not suitable for ordinary 1500-byte payloads. |
+| **MCS 2** (default) | **Supported** and fits ordinary 1500-byte payloads (about **2000 B PSDU** budget at 10 MHz). |
 | **MCS 0, 5–7, VHT** | **Unsupported** (HT MCS gate above; no VHT path in `ofdm_fft_eq.c`). |
 | **STBC 0** (`wfb.yaml` or forced) | **Required** for reliable BCC decode (no STBC combiner). |
 | **STBC 1** (first-boot `video_settings` on 88XXau / 8812eu) | **Turn off** before onboard decode — not decoded ([`ofdm_viterbi.c`](../service/onboard/ofdm_viterbi.c) lines 2–9). |
@@ -139,6 +142,19 @@ On Sparrow2 capture the transport enables **`mac_filter = 1`** ([`transport_spar
 
 ---
 
+### Frame-length limits at 10 MHz
+
+At 10 MHz, burst capture is capped at `OFDM_MAX_BURST_RAW = 26624` samples with `OFDM_PREROLL_RAW = 160` samples (~10 us) ([`ofdm_types.h`](../service/onboard/ofdm_types.h) lines 32, 34). HT data then uses `n_dbps = 52/78/104/156` for MCS 1/2/3/4 and `n_syms = ceil((16 + 8*psdu_len + 6) / n_dbps)` ([`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c) lines 1504–1508), with a hard in-burst symbol bound (`data_sym_start + n_syms * OFDM_SYM_N <= n_10m + OFDM_CP_N`) ([`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c) line 1515).
+
+Using decoder constants/comments (`OFDM_SAMPLE_RATE_10M = 10,000,000`, `OFDM_SYM_N = 80` => 8 us/symbol, and HT-MF mode notes listing a 72 us preamble), the burst cap leaves room for roughly 206 data symbols ([`ofdm_types.h`](../service/onboard/ofdm_types.h) lines 6–9, 27; [`ofdm_internal.h`](../service/onboard/ofdm_internal.h) lines 21–21). That gives approximately:
+
+- **MCS 1 (`n_dbps = 52`)**: about **1330–1340 B PSDU max**.
+- **MCS 2 (`n_dbps = 78`)**: about **2000 B PSDU max**.
+
+So the `ofdm_types.h` comment `> 1500 B` is true for MCS 2+ but not for MCS 1. This also means wfb-ng's large-frame ceiling (`WIFI_MTU 4045`) is far above what Falcon can decode at 10 MHz MCS 1 ([`wifibroadcast.hpp`](../third_party/wfb-ng/src/wifibroadcast.hpp) line 115).
+
+---
+
 ## What to change on the air unit (for onboard goggles receive)
 
 These follow from the sources above; none were exercised on hardware in this lane.
@@ -147,15 +163,17 @@ These follow from the sources above; none were exercised on hardware in this lan
 
 2. **Align wfb-ng with 10 MHz practice** on rtl88x2eu-class hardware: keep **`-B 20`** (or try **`-B 10`**) while **`iw` is on 10 MHz** ([rtl88x2eu `rtw_proc.c`](https://github.com/libc0607/rtl88x2eu-20230815/blob/12977e4013ecafbae993b3b08d46bff87d6d7c67/os_dep/linux/rtw_proc.c) lines 1609–1612). For **8812EU** monitor centre frequency, **`monitor_chan_override`** may be required (same file, lines 1604–1612). **Unverified** on every OpenIPC board + module combination.
 
-3. **Set `broadcast.mcs_index` to 1, 2, 3, or 4** (default **2** is fine — [wfb.yaml](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wfb.yaml) line 7; Falcon gate [`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c) lines 1427–1431).
+3. **Set the Falcon-compatible address tuple**: use `link_id = 0x46414C` and `radio_port = 2` if Falcon MAC filtering stays enabled, and start goggles `oipc_rx` with the same tuple (`channel_id = 0x46414C02` on both sides) ([`tx.cpp`](../third_party/wfb-ng/src/tx.cpp) lines 1594, 1650–1651, 1698, 1803; [`wifibroadcast.hpp`](../third_party/wfb-ng/src/wifibroadcast.hpp) lines 176–177, 189–193; [`oipc_rx.c`](../service/oipc_rx.c) lines 776–777, 800–803, 819).
 
-4. **Force `broadcast.stbc 0` and `broadcast.ldpc 0`** even if first-boot `video_settings` set them to **1** on 88XXau / 8812eu ([wifibroadcast](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wifibroadcast) lines 156–165). Falcon has **no** STBC/LDPC decode ([`ofdm_viterbi.c`](../service/onboard/ofdm_viterbi.c) lines 2–9).
+4. **Set `broadcast.mcs_index` to 2, 3, or 4 for ordinary 1500-byte traffic.** MCS 1 is Falcon-compatible but only with smaller payloads (~1330 B PSDU at 10 MHz; see **Frame-length limits at 10 MHz**) ([wfb.yaml](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wfb.yaml) line 7; Falcon gate [`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c) lines 1427–1431).
 
-5. **Do not enable short GI** in `wfb_tx` (leave default long GI — [wfb-ng@1e7f0bd `tx.cpp`](https://github.com/svpcom/wfb-ng/blob/1e7f0bdf080d3fb26e2eff0261bbbfaba90e5ac3/src/tx.cpp) lines 1604–1606).
+5. **Force `broadcast.stbc 0` and `broadcast.ldpc 0`** even if first-boot `video_settings` set them to **1** on 88XXau / 8812eu ([wifibroadcast](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wifibroadcast) lines 156–165). Falcon has **no** STBC/LDPC decode ([`ofdm_viterbi.c`](../service/onboard/ofdm_viterbi.c) lines 2–9).
 
-6. **Match frequency** to the goggles Sparrow2 band plan (out of scope for OpenIPC tree; onboard capture uses 10 MHz `bw_code` in FIQ metadata — [`fiq1.h`](../service/onboard/fiq1.h) line 40: `bw_code` **4 = 10 MHz**).
+6. **Do not enable short GI** in `wfb_tx` (leave default long GI — [wfb-ng@1e7f0bd `tx.cpp`](https://github.com/svpcom/wfb-ng/blob/1e7f0bdf080d3fb26e2eff0261bbbfaba90e5ac3/src/tx.cpp) lines 1604–1606).
 
-7. **Goggles software (out of air-unit scope):** disable Falcon MAC filtering or emit frames that match Falcon’s SA/BSSID/FC contract (see **Falcon MAC filter vs wfb-ng frames**). Until the mod ports and builds [`service/onboard/`](../service/onboard/README.md) for wfb-ng, onboard receive remains **design-only** ([`README.md`](../service/onboard/README.md) lines 10–11).
+7. **Match frequency** to the goggles Sparrow2 band plan (out of scope for OpenIPC tree; onboard capture uses 10 MHz `bw_code` in FIQ metadata — [`fiq1.h`](../service/onboard/fiq1.h) line 40: `bw_code` **4 = 10 MHz**).
+
+8. **Goggles software (out of air-unit scope):** disable Falcon MAC filtering or emit frames that match Falcon’s address contract (with FC0 data and FC1 protected bit clear; see **Falcon MAC filter vs wfb-ng frames**). Until the mod ports and builds [`service/onboard/`](../service/onboard/README.md) for wfb-ng, onboard receive remains **design-only** ([`README.md`](../service/onboard/README.md) lines 10–11).
 
 ---
 
