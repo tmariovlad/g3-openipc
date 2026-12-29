@@ -22,6 +22,54 @@ third_party/tweetnacl
   tweetnacl.c and tweetnacl.h copied unmodified. Used for crypto_box open
   (curve25519-xsalsa20-poly1305) on receive.
 
+libsodium (Poly1305 in service/oipc_crypto.c, adapted from 1.0.20)
+  https://github.com/jedisct1/libsodium
+
+  ISC License
+
+  Copyright (c) 2013-2024
+  Frank Denis <j at pureftpd dot org>
+
+  Permission to use, copy, modify, and/or distribute this software for any
+  purpose with or without fee is hereby granted, provided that the above
+  copyright notice and this permission notice appear in all copies.
+
+  THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+  WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+  MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+  ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+  WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+  ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+  OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+tinkerglass mods/analog and mods/pcdisplay
+  https://github.com/tinkerglass-org/tinkerglass, AGPL-3.0-or-later, Copyright (c) 2026 Zuim
+  and contributors. Patterns, tables and HAL call sequences in service/onboard/ and
+  service/video_out.c, by way of Falcon and fpvOS. The analog mod's radio loading comes from
+  OpenDJI:
+
+  MIT License
+
+  Copyright (c) 2026 LAP87
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
 tinkerglass-mod-fpvos (derived C sources)
   https://github.com/bkleiner/tinkerglass-mod-fpvos at commit ec095364.
   service/video_out.c, service/panel_out.c, service/fpvos_enlarge.c, include/video_out.h,
@@ -49,7 +97,8 @@ Tinkerglass-Mod-Falcon (copied sources)
 
 third_party/ceva-sdk
   The CEVA-XC assembler and simulator from https://github.com/wdunn001/g3-walksnail
-  dsp/ceva/sdk/, first written for tinkerglass-mod-open-ofdm (author 0x796935).
+  dsp/ceva/sdk/, first written for tinkerglass-mod-open-ofdm (git author
+  earlynerd), with later changes by Benedikt Kleiner and wdunn001.
   Unchanged copies, MIT License; the text is in third_party/ceva-sdk/README.md.
   Used by the host test of dsp/; no program of the mod links it.
 
@@ -58,9 +107,9 @@ Referenced, not bundled:
   devourer (GPL-2.0) https://github.com/OpenIPC/devourer, pinned at commit
     8bb97044b9d59fd167ec3f3cd0c84fd76f72b816 for a future device build; nothing in
     this checkout fetches it yet. It embeds Realtek firmware as C arrays;
-    hal/hal8822e_fw.c says it was extracted from OpenHD/rtl88x2eu. No separate
-    redistribution terms for the firmware were found. Nothing containing it is
-    published from this repository.
+    hal/hal8822e_fw.c says it was extracted from OpenHD/rtl88x2eu, whose
+    hal/rtl8822e/hal8822e_fw.c carries a Realtek notice under version 2 of the GNU GPL; no source of the
+    firmware itself was found. Nothing containing it is published from this repository.
   libusb (LGPL-2.1-or-later) https://github.com/libusb/libusb, pinned at commit
     d52e355daa09f17ce64819122cb067b8a2ee0d4b (tag v1.0.27) for a future device build;
     nothing in this checkout fetches it yet.

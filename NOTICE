@@ -6,6 +6,27 @@ later (AGPL-3.0-or-later); see LICENSE.
 
 Based on the mod layout of tinkerglass-org/tinkerglass (AGPL-3.0-or-later).
 
+Parts of this project come from mods of tinkerglass (Copyright (c) 2026 Zuim), which is
+based on two AGPL-3.0 projects by grom-labs and keeps their notices:
+
+-------------------------------------------------------------------------------
+toolya — https://toolya.dev
+Copyright (c) 2026 grom-labs
+
+Additional terms under section 7(b) of the GNU Affero General Public License v3
+(they apply to toolya and to every work based on it):
+
+  You must preserve the attribution "toolya — https://toolya.dev" and this NOTICE file
+  in all copies and modified versions you distribute or make available over a network,
+  and in the Appropriate Legal Notices of the program (the `--version` output of the CLI
+  and the "about"/footer area of the web interface), if it displays them.
+-------------------------------------------------------------------------------
+natartos
+Copyright (c) 2026 grom-labs
+
+Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
+-------------------------------------------------------------------------------
+
 third_party/wfb-ng is part of svpcom/wfb-ng by Vasily Evseenko, under the GNU
 General Public License version 3; see third_party/wfb-ng/LICENSE.txt. Code
 derived from it keeps that licence and its copyright notices.

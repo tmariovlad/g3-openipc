@@ -5,8 +5,8 @@ copies from
 [g3-walksnail](https://github.com/wdunn001/g3-walksnail) `dsp/ceva/sdk/` at commit
 `b90e57d123c4f6abeee704af5774413f60834713`. They come from
 [tinkerglass-mod-open-ofdm](https://github.com/earlynerd/tinkerglass-mod-open-ofdm)
-(`dsp/`, author 0x796935) by way of the fpvOS receiver mod, with later changes
-made there. They were written without vendor code. Each file is under the MIT
+(`dsp/`, git author earlynerd) by way of the fpvOS receiver mod, with later changes
+by Benedikt Kleiner and wdunn001. They were written without vendor code. Each file is under the MIT
 License (see its SPDX line):
 
 > Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated

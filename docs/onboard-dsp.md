@@ -64,9 +64,12 @@ Estimated: at one instruction per cycle and 1.2 GHz, back-to-back MCS4 packets
 would need about 2.5 cores, 0.85 of them for Viterbi. The instructions per cycle
 are a guess.
 
-Cheaper than any DSP work, and worth doing first (estimated): the descrambler
-works one bit at a time (7 to 9 %), the kurtosis test is floating point on every
-sample (5 to 14 %), and the FCS could use the CRC32 instructions.
+These figures are from before the descrambler took eight bits at a time, the FCS
+used the CRC32 instructions and the arctangent became a polynomial. On a PC model of
+the Cortex-A55 those three together save about 13 % of the cycles at MCS2
+(estimated). What is left and cheaper than any DSP work: the kurtosis test, floating
+point on every sample at MCS3 and MCS4 (12 to 14 %); at MCS2 it stops after the
+first burst.
 
 A side finding (measured): the NEON FFT and its portable C fallback do not give
 identical results. Over the test blocks below about 15 % of outputs differ, by at
@@ -81,7 +84,8 @@ fpvOS's authors measured an LDPC decoder pass on goggles at 10.1 µs where its
 packet count at their rate of 832 packets/µs makes 7.1 µs, a factor of 1.42
 ([Avatar DSP notes](https://github.com/wdunn001/g3-walksnail/blob/main/docs/avatar/DSP.md)).
 Applying that factor to other code is a guess. With it, one 8 µs OFDM symbol has
-room for about **4,700 simulated packets** (estimated).
+room for about **4,700 simulated packets** (estimated). At 20 MHz a symbol lasts
+4 µs, so only about 2,340.
 
 The load below is the worst case: back-to-back packets, MCS4, one antenna. The
 receive ring holds some milliseconds, so gaps between packets give slack.
@@ -96,7 +100,7 @@ receive ring holds some milliseconds, so gaps between packets give slack.
 | Resample to 10 MS/s | yes | new (125/192, 8 taps); fpvOS's 35/48 job is the pattern | ~600 | estimated from its simulated 41,982 packets per 1 ms block |
 | Carrier offset removal | yes | the Avatar program's turning step is the pattern | 30 to 100 | estimated |
 | FFT, 64 points | yes | `dsp/fft64.py`, from SDK kernels | **1,370** | simulated |
-| FFT, made for this size and batched over symbols | yes | new | 200 to 400 | estimated |
+| FFT, made for this size and batched over 16 symbols | yes | a prototype, not in this repository | 86 | simulated (1,369 for 16) |
 | Channel from L-LTF and HT-LTF, pilot tracking | yes; angles on the radio's M7 | new; the Avatar program's `follow` is the pattern | 100 to 400 | estimated |
 | Equaliser and demap (QPSK, 16-QAM) | yes | new tables and scaling; the Avatar `soft` step is the pattern | 150 to 500 | estimated from its simulated 0.4 to 1.3 packets per carrier |
 | Deinterleave | yes, or on the ARM | new table-driven gather | 200 to 600 | estimated |
@@ -106,9 +110,10 @@ receive ring holds some milliseconds, so gaps between packets give slack.
 | H_dd retry, multi-antenna MRC retry, PA correction | stay on the ARM or are given up | none | unknown | unknown |
 
 Sum without Viterbi (estimated): about 2,900 to 4,200 packets with the present
-FFT (60 to 90 % of the DSP), 1,800 to 3,300 with a batched one (40 to 70 %).
-A second antenna repeats fetch, resampling and FFT, so multi-antenna combining on
-the DSP is not expected to fit.
+FFT (60 to 90 % of the DSP), 1,600 to 2,900 with a batched one (35 to 60 %).
+A second antenna repeats fetch, resampling and FFT, which does not fit with the
+present FFT. With a batched one, or with the antennas combined before the FFT as
+another receiver does, it may.
 
 No DSP version will be bit for bit the C receiver: the C code scales soft bits
 with floating point and 32-bit products. Its FCS rate against SNR has to be
@@ -167,7 +172,9 @@ are known only after HT-SIG is decoded.
 ## Loading the DSP without writing `/system` or `/vendor`
 
 Today `transport_sparrow2_sdr.c` leaves DJI's radio firmware running and uses the
-capture hook of the installed analog mod. The DSP cannot be added to that. The
+capture hook of the installed analog mod. That hook has no command to load or start
+the DSP; the OpenOFDM one has, but showed video with its own DSP code only on
+Goggles N3. The
 fpvOS and Avatar receivers do this instead, all in volatile RAM
 ([`s2_loader.c`](https://github.com/wdunn001/g3-walksnail/blob/main/service/s2_loader.c),
 [`ap_dsp.h`](https://github.com/wdunn001/g3-walksnail/blob/main/dsp/m7/ap_dsp.h)):
