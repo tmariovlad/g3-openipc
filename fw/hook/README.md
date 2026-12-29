@@ -21,7 +21,7 @@ What was cut, in two steps that can be looked up in the history of this director
 
 1. Preprocessor branches that are off on the Goggles 3. The image stayed the same byte for byte (24464 bytes).
 2. Everything but the one stream: the other sample formats, the choice of an antenna, the combining of all four (MRC4),
-   the second core, the signal processor's commands. 5576 bytes are left of 24576 that fit.
+   the second core, the signal processor's commands. 5606 bytes are left of 24576 that fit.
 
 The combining would be the next step for range. It is whole in the state after step 1; an image with it and this stream
 together was 17904 bytes, so there is room. It also needs a program for the second core, which was never copied here, and
@@ -120,7 +120,8 @@ radio differed from it only by what was cut, the frame's size, the fixed shift a
   are no samples; the ping shows where DJI's firmware has it, and a 4-byte read at `0x71202780` as well.
 - The stream loop as a whole. It was rewritten around the original's waiting and gap measurement, not copied unchanged.
 - Its speed. The core has about 20 cycles for a sample. The packer's inner loop has 45 instructions for four
-  samples, OpenOFDM's 47, but it lies elsewhere in memory. The trailer says how many cycles it took and what was lost.
+  samples, OpenOFDM's 47, and like that one starts on a multiple of 8, which the image's test checks. The trailer says how many cycles it took and what was lost.
   A ping tells whether the frame buffer landed in the core's fast RAM; if not, a frame costs more.
-- The packer's saturating instruction: the tests run the C version of it.
+- The packer's saturating instruction on the radio's core. The tests here run the C version; the Thumb code gave the same on an
+  emulated Cortex-A15.
 - That the whole firmware gets along without the parts that were cut.

@@ -119,8 +119,15 @@ static inline __attribute__((always_inline)) uint32_t iqp_b88_sat(uint32_t w)
  * Four samples (one 32-byte cache line of the ring) a step, the line eight steps ahead fetched first and two samples
  * a word stored (pk_pack empties the cache before each span, so a line fetched past the writer is never read stale).
  * Without the fetch the radio core spent 29.6 cycles a sample here, more than the 20 it has at 30.72 MS/s, and 37 % of
- * the samples were lost to the ring (2026-12-23). */
-static inline uint32_t iqp_pack_iq88(const uint32_t *src, uint32_t n, uint8_t *dst)
+ * the samples were lost to the ring (2026-12-23).
+ * The inner loop starts on a multiple of 8 (IQP_LOOP_HERE), as the original's does: the core fetches 8 bytes at a time, and
+ * another loop of the original took 0.7 cycles a sample more when it was 4 bytes off. */
+#ifdef __thumb__
+#define IQP_LOOP_HERE() __asm__ volatile(".p2align 3\niqp_pack_loop:")
+#else
+#define IQP_LOOP_HERE() ((void)0)
+#endif
+__attribute__((noinline, aligned(8))) static uint32_t iqp_pack_iq88(const uint32_t *src, uint32_t n, uint8_t *dst)
 {
     uint32_t pk = 0u, k = 0u;
     if (n && ((uintptr_t)dst & 2u)) {           /* a span after the ring's end may start between two words */
@@ -131,6 +138,7 @@ static inline uint32_t iqp_pack_iq88(const uint32_t *src, uint32_t n, uint8_t *d
     uint32_t *d = (uint32_t *)(void *)dst;
     for (const uint32_t *const end = src + 2u * (n & ~15u); src != end;) {
         IQP_PEAK_UPDATE(pk, src[0]);
+        IQP_LOOP_HERE();
         for (const uint32_t *const e4 = src + 32u; src != e4;) {
             __builtin_prefetch((const uint8_t *)src + 256, 0, 0);
             d[0] = iqp_b88_sat(src[0]) | (iqp_b88_sat(src[2]) << 16);

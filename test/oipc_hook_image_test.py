@@ -8,6 +8,7 @@ import struct
 import sys
 
 NAME = "openipc_radio_hook.bin"
+LOOP = "iqp_pack_loop"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -41,6 +42,20 @@ def manifest():
     return img["src"], at, room
 
 
+def closes_at(halfword, start):
+    """The first conditional branch backwards from here on leads here: this is where the loop begins."""
+    at = start
+    while at < start + 256:
+        h = halfword(at)
+        if h >> 12 == 13 and (h >> 8 & 15) < 14 and h & 0x80:       # b<cond>, 16 bits
+            return at + 4 + 2 * ((h & 0xFF) - 256) == start
+        if h >> 11 == 30 and h & 0x400 and (h >> 6 & 15) < 14 and halfword(at + 2) >> 14 == 2 and not halfword(at + 2) & 0x1000:
+            low = halfword(at + 2)                                  # the same, 32 bits
+            return at + 4 + ((h & 63) << 12 | (low & 0x7FF) << 1 | (low >> 13 & 1) << 18 | (low >> 11 & 1) << 19) - (1 << 20) == start
+        at += 4 if h >> 11 in (29, 30, 31) else 2
+    return False
+
+
 def image(elf_path, bin_path, at, room):
     with open(elf_path, "rb") as f:
         e = f.read()
@@ -59,14 +74,20 @@ def image(elf_path, bin_path, at, room):
         if s[2] & 2 and s[1] != 8 and s[5]:     # in memory, in the file, not empty
             assert at <= s[3] and s[3] + s[5] <= at + room, f"{name} lies outside the hook's place"
             assert not s[2] & 1, f"{name}: initialised data would never be copied to where it is read"
+    halfword = lambda a: next(struct.unpack_from("<H", e, s[4] + a - s[3])[0] for s in sec if s[1] == 1 and s[3] <= a < s[3] + s[5])
     symtab = [s for s in sec if s[1] == 2]
     assert symtab, "no symbols to look at"
+    loops = []
     for s in symtab:
         for off in range(s[4] + 16, s[4] + s[5], 16):
-            name, _, _, _, _, shndx = struct.unpack_from("<IIIBBH", e, off)
+            name, value, _, _, _, shndx = struct.unpack_from("<IIIBBH", e, off)
             name = text(s[6], name)
             assert shndx != 0 or not name, f"undefined symbol {name}"
             assert not re.match(r"__aeabi_[dfil]|__\w+[sd]f\d|mem(cpy|set|move)$", name), f"{name}: from a library"
+            if name == LOOP:
+                loops.append(value)
+    assert len(loops) == 1, f"{LOOP}: {len(loops)} of them"
+    assert loops[0] % 8 == 0 and closes_at(halfword, loops[0]), f"the packer's loop does not start at {LOOP}, 0x{loops[0]:x}, or that is not a multiple of 8"
     return size
 
 
