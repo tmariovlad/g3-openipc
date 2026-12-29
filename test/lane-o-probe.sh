@@ -7,6 +7,8 @@
 #
 # Exact commands exercised (no compiler):
 #   sh -n tools/usb_probe.sh
+#   OIPC_PROBE_TEST_PROC_START_PID=$$ OIPC_PROBE_FOREGROUND=1 sh tools/usb_probe.sh --duration 0 --log "$work/proc_ticks.log"
+#   OIPC_PROBE_OTG_READ="$work/otg_readback" ... sh tools/usb_probe.sh --host ... (readback 9 stable-drift test)
 #   python3 - "$before" "$after" "$allowed" <<'PY' ... PY
 #   OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_INTERVAL=1 OIPC_SYS_CLASS="$work/sys/class" OIPC_USB_DEVICES="$work/sys/bus/usb/devices" \
 #     sh tools/usb_probe.sh --duration 1 --log "$work/ro.log"
@@ -18,10 +20,12 @@
 #     OIPC_IW_STATE_FILE="$work/iw.state" sh tools/usb_probe.sh --host --duration 6 --log "$work/slow_iw_host.log"   (fake iw list sleeps 4 s)
 #   OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_INTERVAL=0 ... sh tools/usb_probe.sh --duration 1 --log "$work/zero_int.log"
 #   OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_INTERVAL=1 OIPC_PROBE_WATCHDOG_GRACE=1 ... sh tools/usb_probe.sh --host --duration 2 --log "$work/sigkill.log" (then kill -9)
-#   OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_INTERVAL=1 OIPC_PROBE_WATCHDOG_GRACE=1 ... sh tools/usb_probe.sh --host --duration 2 --log "$work/watchdog_live.log" (then kill -STOP)
+#   OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_TEST_HANG=1 OIPC_PROBE_INTERVAL=1 OIPC_PROBE_WATCHDOG_GRACE=1 ... sh tools/usb_probe.sh --host --duration 2 --log "$work/watchdog_live.log"
 #   sh tools/usb_probe.sh --duration 5 --log "$work/detach.log"   (detach / HUP)
 #   sh tools/usb_probe.sh --duration 1 --log "$work/miss.log"     (detach refusal, missing typec)
 set -euo pipefail
+
+unset OIPC_PROBE_TEST_HANG OIPC_PROBE_TEST_PROC_START_PID OIPC_PROBE_OTG_READ
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
@@ -46,6 +50,25 @@ chmod +x "$work/fast-bin/iw"
 PATH="$work/fast-bin:$PATH"
 
 sh -n tools/usb_probe.sh
+
+proc_ticks_self=$$
+proc_ticks_want=$(
+	python3 - "$proc_ticks_self" <<'PY'
+import sys
+line = open(f"/proc/{sys.argv[1]}/stat").read()
+i = line.rfind(")")
+rest = line[i + 2 :].split()
+print(rest[19])
+PY
+)
+proc_ticks_got=$(
+	OIPC_PROBE_TEST_PROC_START_PID="$proc_ticks_self" OIPC_PROBE_FOREGROUND=1 \
+		sh tools/usb_probe.sh --duration 0 --log "$work/proc_ticks.log"
+)
+[ "$proc_ticks_got" = "$proc_ticks_want" ] || {
+	echo "proc_start_ticks mismatch: got $proc_ticks_got want $proc_ticks_want" >&2
+	exit 1
+}
 
 assert_tree_changes() {
 	local before="$1"
@@ -145,6 +168,8 @@ assert_tree_changes "$work/sys_before_ro" "$work/sys"
 setup_sysfs one
 log_host="$work/host.log"
 cp -a "$work/sys" "$work/sys_before_host"
+echo 9 >"$work/otg_readback"
+export OIPC_PROBE_OTG_READ="$work/otg_readback"
 export OIPC_PROBE_INTERVAL=10
 $PROBE --host --duration 5 --log "$log_host" &
 host_pid=$!
@@ -156,21 +181,22 @@ done
 	echo "expected otg_state host (2) while probe runs" >&2
 	exit 1
 }
-echo 3 >"$work/sys/class/typec_usb_0/typec_usb/otg_state"
 sleep 2.5
-hold_spam="$(grep -c 'host hold:' "$log_host" 2>/dev/null || echo 0)"
-[ "$hold_spam" -le 1 ] || {
-	echo "expected at most one host hold log for stable readback drift, got $hold_spam" >&2
+hold_spam=$(grep -c 'host hold:' "$log_host" 2>/dev/null || true)
+hold_spam=${hold_spam:-0}
+[ "$hold_spam" -eq 0 ] || {
+	echo "expected no host hold log when readback stays 9 after writes, got $hold_spam" >&2
 	exit 1
 }
 t_hold=$SECONDS
+echo 1 >"$work/otg_readback"
 echo 1 >"$work/sys/class/typec_usb_0/typec_usb/otg_state"
 for _ in $(seq 1 25); do
-	grep -q 'host hold: otg_state was 1, rewrote 2' "$log_host" 2>/dev/null && break
+	grep -q 'host hold: otg_state read 1 drifted from post-write 9, rewrote 2' "$log_host" 2>/dev/null && break
 	sleep 0.1
 done
-grep -q 'host hold: otg_state was 1, rewrote 2' "$log_host" || {
-	echo "expected host hold log after external peripheral rewrite" >&2
+grep -q 'host hold: otg_state read 1 drifted from post-write 9, rewrote 2' "$log_host" || {
+	echo "expected host hold log after external peripheral rewrite (readback drift)" >&2
 	exit 1
 }
 [ $((SECONDS - t_hold)) -lt 3 ] || {
@@ -190,10 +216,11 @@ grep -q 'otg_state before host: 3' "$log_host"
 grep -q 'restore otg_state peripheral' "$log_host"
 [ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state")" = "1" ]
 assert_tree_changes "$work/sys_before_host" "$work/sys" "class/typec_usb_0/typec_usb/otg_state"
+unset OIPC_PROBE_OTG_READ
 export OIPC_PROBE_INTERVAL=1
 
 setup_sysfs one
-$PROBE --host --duration 30 --log "$work/term.log" &
+$PROBE --host --duration 5 --log "$work/term.log" &
 pid=$!
 for _ in $(seq 1 50); do
 	[ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state")" = "2" ] && break
@@ -222,7 +249,7 @@ grep -q 'signal: restoring otg_state' "$work/term.log"
 [ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state")" = "1" ]
 
 setup_sysfs one
-$PROBE --host --duration 30 --log "$work/restore_fail.log" &
+$PROBE --host --duration 5 --log "$work/restore_fail.log" &
 rf_pid=$!
 for _ in $(seq 1 50); do
 	[ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state")" = "2" ] && break
@@ -253,9 +280,13 @@ rf_errors="$(grep -c 'error: restore otg_state peripheral (write 1) failed' "$wo
 	echo "expected forced restore failure setup to persist" >&2
 	exit 1
 }
+sleep 1
 
 setup_sysfs one
 export OIPC_PROBE_WATCHDOG_GRACE=1
+export OIPC_PROBE_TEST_HANG=1
+set +e
+set +m
 $PROBE --host --duration 2 --log "$work/watchdog_live.log" &
 wd_live_pid=$!
 for _ in $(seq 1 50); do
@@ -266,32 +297,43 @@ done
 	echo "expected otg_state host (2) before watchdog-live-main test" >&2
 	exit 1
 }
-kill -STOP "$wd_live_pid"
 restored=0
+wd_live_status=255
 for _ in $(seq 1 80); do
 	if [ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state" 2>/dev/null || echo -)" = "1" ]; then
 		restored=1
+		wait "$wd_live_pid"
+		wd_live_status=$?
+		break
+	fi
+	if ! kill -0 "$wd_live_pid" 2>/dev/null; then
+		wait "$wd_live_pid"
+		wd_live_status=$?
 		break
 	fi
 	sleep 0.1
 done
 [ "$restored" -eq 1 ] || {
-	echo "watchdog did not force otg_state restore for SIGSTOP'd main probe" >&2
+	echo "watchdog did not force otg_state restore for hung main probe" >&2
+	set -e
+	set -m
 	exit 1
 }
-if wait "$wd_live_pid"; then
-	wd_live_status=0
-else
+if [ "$wd_live_status" -eq 255 ]; then
+	wait "$wd_live_pid"
 	wd_live_status=$?
 fi
+set -e
+set -m
 if [ "$wd_live_status" -ne 137 ]; then
 	echo "expected watchdog to SIGKILL live main process (exit 137), got $wd_live_status" >&2
 	exit 1
 fi
 if ! grep -q 'watchdog: forced restore otg_state peripheral (write 1)' "$work/watchdog_live.log"; then
-	echo "expected watchdog forced restore log for SIGSTOP'd main probe" >&2
+	echo "expected watchdog forced restore log for hung main probe" >&2
 	exit 1
 fi
+unset OIPC_PROBE_TEST_HANG
 unset OIPC_PROBE_WATCHDOG_GRACE
 
 setup_sysfs one
@@ -352,7 +394,7 @@ done
 	exit 1
 }
 wait "$slow_host_pid"
-grep -q 'host hold: otg_state was 1, rewrote 2' "$work/slow_iw_host.log"
+grep -q 'host hold: otg_state read 1 drifted' "$work/slow_iw_host.log"
 grep -q 'oipc_usb_probe done' "$work/slow_iw_host.log"
 grep -q 'restore otg_state peripheral' "$work/slow_iw_host.log"
 
