@@ -57,7 +57,10 @@ typedef struct {
     pid_t rx_pid;
     int usb_failures;
     int rx_failures;
-    int64_t backoff_until_ms;
+    int64_t usb_backoff_until_ms;
+    int64_t rx_backoff_until_ms;
+    int64_t usb_spawn_ms;
+    int64_t rx_spawn_ms;
     char adapter_id[64];
     char device_path[128];
     char key_path[PATH_MAX];
@@ -453,7 +456,7 @@ static int spawn_rx(const oipc_session_children *ch, int agg_port, int client_po
     return (int)pid;
 }
 
-static void apply_backoff(oipc_session_children *ch, int64_t now, int base_ms, int max_ms, int failures)
+static void apply_backoff(int64_t *until_ms, int64_t now, int base_ms, int max_ms, int failures)
 {
     int shift = failures > 6 ? 6 : failures;
     int64_t delay = (int64_t)base_ms << shift;
@@ -461,7 +464,25 @@ static void apply_backoff(oipc_session_children *ch, int64_t now, int base_ms, i
     if (delay > max_ms) {
         delay = max_ms;
     }
-    ch->backoff_until_ms = now + delay;
+    if (until_ms != NULL) {
+        int64_t candidate = now + delay;
+
+        if (*until_ms < candidate) {
+            *until_ms = candidate;
+        }
+    }
+}
+
+static void clear_child_stable(oipc_session_children *ch, int64_t now, int min_uptime_ms)
+{
+    if (ch->usb_pid > 0 && ch->usb_spawn_ms > 0 && now - ch->usb_spawn_ms >= min_uptime_ms) {
+        ch->usb_failures = 0;
+        ch->usb_spawn_ms = 0;
+    }
+    if (ch->rx_pid > 0 && ch->rx_spawn_ms > 0 && now - ch->rx_spawn_ms >= min_uptime_ms) {
+        ch->rx_failures = 0;
+        ch->rx_spawn_ms = 0;
+    }
 }
 
 static int session_loop(void)
@@ -477,6 +498,7 @@ static int session_loop(void)
     const uint8_t radio_port = (uint8_t)strtoul(env_str("OIPC_SESSION_RADIO_PORT", "0"), NULL, 10);
     const uint32_t channel_id = oipc_channel_id(link_id, radio_port);
     const int counter_every = env_ms("OIPC_SESSION_COUNT_EVERY", 20, 1);
+    const int min_uptime_ms = env_ms("OIPC_SESSION_MIN_UPTIME_MS", 2000, 1);
 
     oipc_session_counters ctr = {0};
     oipc_session_children ch = {0};
@@ -506,13 +528,16 @@ static int session_loop(void)
         int present;
 
         ctr.poll_loops++;
+        clear_child_stable(&ch, now, min_uptime_ms);
         if (reap_child(&ch.usb_pid, &ctr.usb_exits)) {
+            ch.usb_spawn_ms = 0;
             ch.usb_failures++;
-            apply_backoff(&ch, now, backoff_base, backoff_max, ch.usb_failures);
+            apply_backoff(&ch.usb_backoff_until_ms, now, backoff_base, backoff_max, ch.usb_failures);
         }
         if (reap_child(&ch.rx_pid, &ctr.rx_exits)) {
+            ch.rx_spawn_ms = 0;
             ch.rx_failures++;
-            apply_backoff(&ch, now, backoff_base, backoff_max, ch.rx_failures);
+            apply_backoff(&ch.rx_backoff_until_ms, now, backoff_base, backoff_max, ch.rx_failures);
         }
 
         present = find_adapter(dev, sizeof dev, id, sizeof id) == 0;
@@ -527,7 +552,10 @@ static int session_loop(void)
             stop_children(&ch, &ctr);
             ch.usb_failures = 0;
             ch.rx_failures = 0;
-            ch.backoff_until_ms = 0;
+            ch.usb_backoff_until_ms = 0;
+            ch.rx_backoff_until_ms = 0;
+            ch.usb_spawn_ms = 0;
+            ch.rx_spawn_ms = 0;
             adapter_attached = 0;
             ch.adapter_id[0] = '\0';
             ch.device_path[0] = '\0';
@@ -539,8 +567,25 @@ static int session_loop(void)
             adapter_attached = 1;
             (void)snprintf(ch.adapter_id, sizeof ch.adapter_id, "%s", id);
             (void)snprintf(ch.device_path, sizeof ch.device_path, "%s", dev);
-            ch.backoff_until_ms = 0;
+            ch.usb_backoff_until_ms = 0;
+            ch.rx_backoff_until_ms = 0;
             log_msg("adapter present id=%s device=%s", ch.adapter_id, ch.device_path);
+        }
+
+        if (present && adapter_attached &&
+            (strcmp(id, ch.adapter_id) != 0 || strcmp(dev, ch.device_path) != 0)) {
+            log_msg("adapter re-enumerated id=%s->%s device=%s->%s", ch.adapter_id, id, ch.device_path, dev);
+            stop_children(&ch, &ctr);
+            ch.usb_failures = 0;
+            ch.rx_failures = 0;
+            ch.usb_backoff_until_ms = 0;
+            ch.rx_backoff_until_ms = 0;
+            ch.usb_spawn_ms = 0;
+            ch.rx_spawn_ms = 0;
+            (void)snprintf(ch.adapter_id, sizeof ch.adapter_id, "%s", id);
+            (void)snprintf(ch.device_path, sizeof ch.device_path, "%s", dev);
+            (void)snprintf(adapter_path, sizeof adapter_path, "%s/%s", env_str("OIPC_USB_DEVICES", TG_PATH_USB_SYSFS),
+                           id);
         }
 
         if (!present || !adapter_attached) {
@@ -573,38 +618,35 @@ static int session_loop(void)
             continue;
         }
 
-        if (now < ch.backoff_until_ms) {
-            usleep((useconds_t)poll_ms * 1000u);
-            continue;
-        }
-
-        if (ch.usb_pid <= 0) {
+        if (ch.usb_pid <= 0 && now >= ch.usb_backoff_until_ms) {
             int pid = spawn_usb(&ch, channel_id, wifi_channel, width_mhz, agg_port);
+
             if (pid > 0) {
                 ctr.usb_starts++;
                 if (ch.usb_failures > 0) {
                     ctr.restarts_after_backoff++;
                 }
                 ch.usb_pid = pid;
-                ch.usb_failures = 0;
+                ch.usb_spawn_ms = now;
             } else {
                 ch.usb_failures++;
-                apply_backoff(&ch, now, backoff_base, backoff_max, ch.usb_failures);
+                apply_backoff(&ch.usb_backoff_until_ms, now, backoff_base, backoff_max, ch.usb_failures);
             }
         }
 
-        if (ch.rx_pid <= 0) {
+        if (ch.rx_pid <= 0 && now >= ch.rx_backoff_until_ms) {
             int pid = spawn_rx(&ch, agg_port, client_port, link_id, radio_port);
+
             if (pid > 0) {
                 ctr.rx_starts++;
                 if (ch.rx_failures > 0) {
                     ctr.restarts_after_backoff++;
                 }
                 ch.rx_pid = pid;
-                ch.rx_failures = 0;
+                ch.rx_spawn_ms = now;
             } else {
                 ch.rx_failures++;
-                apply_backoff(&ch, now, backoff_base, backoff_max, ch.rx_failures);
+                apply_backoff(&ch.rx_backoff_until_ms, now, backoff_base, backoff_max, ch.rx_failures);
             }
         }
 

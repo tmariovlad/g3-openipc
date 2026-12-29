@@ -96,6 +96,67 @@ static void setup_sysfs(const char *usb_root, int with_adapter)
     sysfs_write(path, "2\n");
 }
 
+static void sysfs_set_devnum(const char *usb_root, int devnum)
+{
+    char path[OIPC_TEST_PATH];
+
+    snprintf(path, sizeof path, "%s/2-1/devnum", usb_root);
+    char buf[16];
+    snprintf(buf, sizeof buf, "%d\n", devnum);
+    sysfs_write(path, buf);
+}
+
+static int read_child_pid(const char *role)
+{
+    char path[1024];
+    FILE *f;
+    int pid = -1;
+    int n;
+
+    n = snprintf(path, sizeof path, "%s/run/child_%s.pid", g_case, role);
+    assert(n > 0 && (size_t)n < sizeof path);
+    f = fopen(path, "r");
+    if (f == NULL) {
+        return -1;
+    }
+    if (fscanf(f, "%d", &pid) != 1) {
+        pid = -1;
+    }
+    fclose(f);
+    return pid;
+}
+
+static int pid_dead(int pid)
+{
+    if (pid <= 0) {
+        return 1;
+    }
+    return kill((pid_t)pid, 0) != 0 && errno == ESRCH;
+}
+
+static int parse_log_timestamps_ms(const char *log_text, const char *needle, int64_t *out, int max_out)
+{
+    const char *p = log_text;
+    int n = 0;
+
+    while (p != NULL && *p != '\0' && n < max_out) {
+        if (*p == '[') {
+            char *end = NULL;
+            long long ts = strtoll(p + 1, &end, 10);
+
+            if (end != NULL && *end == ']' && strstr(p, needle) != NULL) {
+                out[n++] = (int64_t)ts;
+            }
+        }
+        p = strchr(p, '\n');
+        if (p == NULL) {
+            break;
+        }
+        p++;
+    }
+    return n;
+}
+
 static void case_begin(const char *name)
 {
     char cmd[OIPC_TEST_PATH + 64];
@@ -138,6 +199,8 @@ static void env_common(const char *fake_bin, const char *log_path)
     setenv("OIPC_SESSION_POLL_MS", "30", 1);
     setenv("OIPC_SESSION_COUNT_EVERY", "5", 1);
     setenv("OIPC_SESSION_BACKOFF_BASE_MS", "80", 1);
+    setenv("OIPC_SESSION_BACKOFF_MAX_MS", "400", 1);
+    setenv("OIPC_SESSION_MIN_UPTIME_MS", "40", 1);
     unsetenv("OIPC_SESSION_FAKE_MODE");
     unsetenv("OIPC_SESSION_FAKE_EXIT");
 }
@@ -151,6 +214,18 @@ static void wait_for_file(const char *path, int ms)
         usleep(10000);
     }
     fprintf(stderr, "timeout waiting for %s\n", path);
+    abort();
+}
+
+static void wait_for_both_files(const char *a, const char *b, int ms)
+{
+    for (int i = 0; i < ms; i += 10) {
+        if (access(a, F_OK) == 0 && access(b, F_OK) == 0) {
+            return;
+        }
+        usleep(10000);
+    }
+    fprintf(stderr, "timeout waiting for %s and %s\n", a, b);
     abort();
 }
 
@@ -226,9 +301,11 @@ static void test_starts_children(const char *fake_bin)
 
     sup = start_supervisor();
     path_cat(marker, sizeof marker, g_case, "/run/child_usb.log");
-    wait_for_file(marker, 2000);
-    path_cat(marker, sizeof marker, g_case, "/run/child_rx.log");
-    wait_for_file(marker, 2000);
+    {
+        char rx_marker[OIPC_TEST_PATH];
+        path_cat(rx_marker, sizeof rx_marker, g_case, "/run/child_rx.log");
+        wait_for_both_files(marker, rx_marker, 8000);
+    }
 
     kill(sup, SIGTERM);
     assert(waitpid(sup, NULL, 0) == sup);
@@ -259,6 +336,8 @@ static void test_unplug_stops(const char *fake_bin)
     char rm_path[OIPC_TEST_PATH];
     char marker[OIPC_TEST_PATH];
     pid_t sup;
+    int usb_pid;
+    int rx_pid;
 
     case_begin("unplug");
     path_cat(log_path, sizeof log_path, g_case, "/run/unplug.log");
@@ -269,7 +348,14 @@ static void test_unplug_stops(const char *fake_bin)
 
     sup = start_supervisor();
     path_cat(marker, sizeof marker, g_case, "/run/child_usb.log");
-    wait_for_file(marker, 2000);
+    {
+        char rx_marker[OIPC_TEST_PATH];
+        path_cat(rx_marker, sizeof rx_marker, g_case, "/run/child_rx.log");
+        wait_for_both_files(marker, rx_marker, 8000);
+    }
+    usb_pid = read_child_pid("usb");
+    rx_pid = read_child_pid("rx");
+    assert(usb_pid > 0 && rx_pid > 0);
 
     path_cat(rm_path, sizeof rm_path, usb_root, "/2-1");
     {
@@ -280,15 +366,31 @@ static void test_unplug_stops(const char *fake_bin)
 
     for (int i = 0; i < 200; i++) {
         char *sup_log = read_all(log_path);
-        if (sup_log != NULL && strstr(sup_log, "adapter unplugged") != NULL) {
-            free(sup_log);
+        int unplugged = sup_log != NULL && strstr(sup_log, "adapter unplugged") != NULL;
+
+        free(sup_log);
+        if (unplugged && pid_dead(usb_pid) && pid_dead(rx_pid)) {
             goto unplug_ok;
         }
-        free(sup_log);
         usleep(30000);
     }
-    assert(0 && "expected unplug log");
+    assert(0 && "expected unplug log and stopped children");
 unplug_ok:
+    setup_sysfs(usb_root, 1);
+    for (int i = 0; i < 200; i++) {
+        int new_usb = read_child_pid("usb");
+        int new_rx = read_child_pid("rx");
+
+        if (new_usb > 0 && new_rx > 0 && new_usb != usb_pid && new_rx != rx_pid && !pid_dead(new_usb) &&
+            !pid_dead(new_rx)) {
+            break;
+        }
+        if (i == 199) {
+            assert(0 && "expected children to restart after replug");
+        }
+        usleep(30000);
+    }
+
     kill(sup, SIGTERM);
     assert(waitpid(sup, NULL, 0) == sup);
     char *sup_log = read_all(log_path);
@@ -303,7 +405,8 @@ static void test_crash_backoff(const char *fake_bin)
     char log_path[OIPC_TEST_PATH];
     char usb_root[OIPC_TEST_PATH];
     pid_t sup;
-    int saw_restart = 0;
+    int64_t starts[16];
+    int n_starts = 0;
 
     case_begin("crash");
     path_cat(log_path, sizeof log_path, g_case, "/run/crash.log");
@@ -314,25 +417,93 @@ static void test_crash_backoff(const char *fake_bin)
     setup_sysfs(usb_root, 1);
 
     sup = start_supervisor();
-    for (int i = 0; i < 200; i++) {
+    for (int i = 0; i < 400; i++) {
         char *sup_log = read_all(log_path);
-        const char *p;
 
         if (sup_log != NULL) {
-            for (p = sup_log; (p = strstr(p, "backoff_restart=")) != NULL; p++) {
-                if (strtoul(p + strlen("backoff_restart="), NULL, 10) > 0ul) {
-                    saw_restart = 1;
-                    break;
-                }
-            }
+            n_starts = parse_log_timestamps_ms(sup_log, "start oipc_usb", starts, 16);
         }
         free(sup_log);
-        if (saw_restart) {
+        if (n_starts >= 4) {
             break;
         }
         usleep(30000);
     }
-    assert(saw_restart);
+    assert(n_starts >= 4);
+    for (int i = 1; i < n_starts; i++) {
+        int64_t gap = starts[i] - starts[i - 1];
+
+        assert(gap >= 70);
+        if (i == 1) {
+            assert(gap >= 140);
+        }
+        if (i >= 2) {
+            assert(gap >= starts[i - 1] - starts[i - 2]);
+        }
+        assert(gap <= 500);
+    }
+    kill(sup, SIGTERM);
+    assert(waitpid(sup, NULL, 0) == sup);
+}
+
+static void test_devnum_change(const char *fake_bin)
+{
+    char log_path[OIPC_TEST_PATH];
+    char usb_root[OIPC_TEST_PATH];
+    char marker[OIPC_TEST_PATH];
+    pid_t sup;
+    char *usb_log;
+    int old_usb;
+    int saw_reenum = 0;
+
+    case_begin("devnum");
+    path_cat(log_path, sizeof log_path, g_case, "/run/devnum.log");
+    env_common(fake_bin, log_path);
+    setenv("OIPC_SESSION_FAKE_MODE", "run", 1);
+    path_cat(usb_root, sizeof usb_root, g_case, "/sys/bus/usb/devices");
+    setup_sysfs(usb_root, 1);
+
+    sup = start_supervisor();
+    path_cat(marker, sizeof marker, g_case, "/run/child_usb.log");
+    wait_for_file(marker, 2000);
+    usb_log = read_all(marker);
+    assert(usb_log != NULL);
+    assert(strstr(usb_log, "/001/002") != NULL);
+    free(usb_log);
+    old_usb = read_child_pid("usb");
+    assert(old_usb > 0);
+
+    sysfs_set_devnum(usb_root, 4);
+
+    for (int i = 0; i < 200; i++) {
+        char *sup_log = read_all(log_path);
+
+        if (sup_log != NULL && strstr(sup_log, "adapter re-enumerated") != NULL) {
+            saw_reenum = 1;
+        }
+        free(sup_log);
+        if (saw_reenum && pid_dead(old_usb)) {
+            break;
+        }
+        if (i == 199) {
+            assert(0 && "expected re-enumeration and child stop");
+        }
+        usleep(30000);
+    }
+
+    for (int i = 0; i < 200; i++) {
+        usb_log = read_all(marker);
+        if (usb_log != NULL && strstr(usb_log, "/001/004") != NULL) {
+            free(usb_log);
+            break;
+        }
+        free(usb_log);
+        if (i == 199) {
+            assert(0 && "expected new device path after devnum change");
+        }
+        usleep(30000);
+    }
+
     kill(sup, SIGTERM);
     assert(waitpid(sup, NULL, 0) == sup);
 }
@@ -379,6 +550,7 @@ int main(int argc, char **argv)
     assert(argc >= 2);
     test_starts_children(argv[1]);
     test_unplug_stops(argv[1]);
+    test_devnum_change(argv[1]);
     test_crash_backoff(argv[1]);
     test_missing_key(argv[1]);
     printf("oipc_session_test: ok\n");

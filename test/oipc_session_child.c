@@ -36,6 +36,14 @@ static int log_argv(const char *role, char *const argv[])
     }
     fputc('\n', f);
     fclose(f);
+
+    if (snprintf(path, sizeof path, "%s/child_%s.pid", run, role) < (int)sizeof path) {
+        f = fopen(path, "w");
+        if (f != NULL) {
+            fprintf(f, "%d\n", (int)getpid());
+            fclose(f);
+        }
+    }
     return 0;
 }
 
