@@ -238,7 +238,7 @@ def build_mpdu(sbi_payload, seq_num, sa=FALCON_SA):
     return body + struct.pack("<I", fcs)
 
 
-def modulate_packet_10m(psdu, is_ht, seed=0x5D, mcs=2, data_gain=1.0):
+def modulate_packet_10m(psdu, is_ht, seed=0x5D, mcs=2, data_gain=1.0, ht_flags=()):
     lstf, lltf = build_preamble_base(is_ht)
     psdu_len = len(psdu)
     sig = list(lstf) + list(lltf)
@@ -278,6 +278,8 @@ def modulate_packet_10m(psdu, is_ht, seed=0x5D, mcs=2, data_gain=1.0):
         ht[24] = 1  # smoothing
         ht[25] = 1  # not sounding
         ht[26] = 1  # reserved
+        for flag in ht_flags:
+            ht[{"stbc": 28, "ldpc": 30, "sgi": 31}[flag]] = 1  # announced only: the data stays plain BCC
         crc = htsig_crc8(ht[:34])
         for i in range(8):
             ht[34 + i] = (crc >> (7 - i)) & 1
@@ -504,6 +506,7 @@ def cmd_synth(args):
             psdu = bytes(psdu)
             sig10 = modulate_packet_10m(psdu, is_ht, seed=0x13 + ((idx * 7) % 100),
                                         mcs=getattr(args, "mcs", 2),
+                                        ht_flags=[f for f in args.ht_flags.split(",") if f],
                                         data_gain=getattr(args, "data_gain", 1.0))
             sig15 = resample_10_to_1536(sig10)
             pa_comp = float(getattr(args, "pa_compress", 0.0))
@@ -875,6 +878,8 @@ def main():
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--mcs", type=int, choices=[1, 2, 3, 4], default=2,
                     help="HT-MF MCS: 1=QPSK 1/2, 2=QPSK 3/4 (default), 3=16-QAM 1/2, 4=16-QAM 3/4")
+    ap.add_argument("--ht-flags", type=str, default="",
+                    help="comma list of stbc, ldpc, sgi to announce in HT-SIG; the data is not encoded that way")
     ap.add_argument("--amp-scale", type=float, default=36.0,
                     help="signal amplitude scale (default 36.0; ~24 gives best-antenna RMS ~18)")
     ap.add_argument("--ant-gains", type=str, default="0.65,0.80,1.00,0.50",

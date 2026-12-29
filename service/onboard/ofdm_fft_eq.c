@@ -424,11 +424,11 @@ static void track_pilots_f(const int64_t zr[4], const int64_t zi[4],
         w[i] = sqrtf(pr * pr + pi * pi);
         wsum += w[i];
     }
-    float base = atan2f(si, sr);
+    float base = ofdm_atan2f(si, sr);
     float num_s = 0.0f, den_s = 0.0f;
     float mean_d = 0.0f;
     for (int i = 0; i < 4; i++) {
-        float a = atan2f(pi_a[i], pr_a[i]) - base;
+        float a = ofdm_atan2f(pi_a[i], pr_a[i]) - base;
         if (a > k_pi) a -= k_2pi;
         else if (a < -k_pi) a += k_2pi;
         mean_d += w[i] * a;
@@ -503,6 +503,31 @@ static int decode_lsig(ofdm_rx_t *rx, size_t sym_off, int8_t pol,
     return 0;
 }
 
+/* arctan by the polynomial 4.4.49 of Abramowitz and Stegun */
+float ofdm_atan2f(float y, float x)
+{
+    const float ax = fabsf(x), ay = fabsf(y);
+    const float hi = ax > ay ? ax : ay, lo = ax > ay ? ay : ax;
+    if (hi == 0.0f) return 0.0f;
+    const float a = lo / hi, s = a * a;
+    float r = ((((((((0.0028662257f * s - 0.0161657367f) * s + 0.0429096138f) * s - 0.0752896400f) * s
+                   + 0.1065626393f) * s - 0.1420889944f) * s + 0.1999355085f) * s - 0.3333314528f) * s) * a + a;
+    if (ay > ax) r = (float)M_PI_2 - r;
+    if (x < 0.0f) r = (float)M_PI - r;
+    return y < 0.0f ? -r : r;
+}
+
+/* STBC, LDPC and the short guard interval would only give frames with a bad checksum. Counted apart, because the
+ * remedy is a setting of the air unit. */
+static int htsig_refuse(ofdm_rx_t *rx, const uint8_t bits[48])
+{
+    const int stbc = (bits[28] | bits[29]) & 1, ldpc = bits[30] & 1, sgi = bits[31] & 1;
+    rx->stats.ht_stbc += (uint64_t)stbc;
+    rx->stats.ht_ldpc += (uint64_t)ldpc;
+    rx->stats.ht_sgi += (uint64_t)sgi;
+    return stbc || ldpc || sgi;
+}
+
 /* Check Q-BPSK rotation on HT-SIG1 and decode 48-bit HT-SIG if present.
  * Returns 1 if valid HT-SIG decoded, 0 if legacy 11a (BPSK), -1 if invalid HT-SIG. */
 static int check_and_decode_htsig(ofdm_rx_t *rx, size_t sym1_off, size_t sym2_off,
@@ -566,6 +591,7 @@ static int check_and_decode_htsig(ofdm_rx_t *rx, size_t sym1_off, size_t sym2_of
     }
     if (crc_calc != crc_rx) return -1;
 
+    if (htsig_refuse(rx, bits)) return -1;
     uint8_t mcs = 0;
     for (int i = 0; i < 7; i++) mcs |= (uint8_t)((bits[i] & 1u) << i);
     uint16_t len = 0;
@@ -753,7 +779,7 @@ static void compute_hdd_from_derotated(ofdm_rx_t *rx, size_t actual_syms,
                     c_im += zi * sr - zr * si;
                 }
                 if (c_re * c_re + c_im * c_im > 1.0) {
-                    float dph = atan2f((float)c_im, (float)c_re);
+                    float dph = ofdm_atan2f((float)c_im, (float)c_re);
                     int32_t cidx = (int32_t)lrintf(-dph * rad_to_lut) &
                                    (int32_t)(OFDM_TRIG_LUT_N - 1u);
                     int16_t c0 = cos_lut[cidx];
@@ -1271,7 +1297,7 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
             if (norm_m2 > 0.28f && norm_m2 > best_metric) {
                 best_metric = norm_m2;
                 stf_pos = i;
-                cfo_coarse_rad = atan2f(fi, fr) * (1.0f / 16.0f);
+                cfo_coarse_rad = ofdm_atan2f(fi, fr) * (1.0f / 16.0f);
             }
         }
     }
@@ -1350,7 +1376,7 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
         fr += ar * br + ai * bi;
         fi += ai * br - ar * bi;
     }
-    float cfo_fine_rad = atan2f((float)fi, (float)fr) * (1.0f / 64.0f);
+    float cfo_fine_rad = ofdm_atan2f((float)fi, (float)fr) * (1.0f / 64.0f);
     int32_t inc_fine_q22 = (int32_t)lrintf(cfo_fine_rad * (float)(1 << 22) / (float)(2.0 * M_PI));
     int32_t inc_total_q22 = best_inc_coarse_q22 + inc_fine_q22;
     ofdm_nco_derotate_q15(rx->sig_re, rx->sig_im, rx->sig_re, rx->sig_im,
@@ -1651,7 +1677,7 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
                 ar_adj += r1 * r0 + i1 * i0;
                 ai_adj += i1 * r0 - r1 * i0;
             }
-            float ph_sl = atan2f(ai_adj, ar_adj);
+            float ph_sl = ofdm_atan2f(ai_adj, ar_adj);
             float fr_fl[56], fi_fl[56];
             for (size_t i = 0; i < n_data_tones; i++) {
                 float ang = -ph_sl * (float)k_arr[i];
@@ -2140,7 +2166,6 @@ static int check_and_decode_htsig_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
                                       size_t sym1_off, size_t sym2_off, int force_ht,
                                       uint8_t *out_mcs, uint16_t *out_len)
 {
-    (void)rx;
     const uint8_t *d48 = ofdm_tbl_deint_48();
     int8_t llr96[96];
     float re_e = 0.0f, im_e = 0.0f;
@@ -2187,6 +2212,7 @@ static int check_and_decode_htsig_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
     uint8_t crc_rx = 0;
     for (int i = 0; i < 8; i++) crc_rx = (uint8_t)((crc_rx << 1) | (bits[34 + i] & 1u));
     if (crc_calc != crc_rx) return -1;
+    if (htsig_refuse(rx, bits)) return -1;
     uint8_t mcs = 0;
     for (int i = 0; i < 7; i++) mcs |= (uint8_t)((bits[i] & 1u) << i);
     uint16_t len = 0;
@@ -2468,7 +2494,7 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
             if (norm_m2 > 0.28f && norm_m2 > best_metric) {
                 best_metric = norm_m2;
                 stf_pos = i;
-                cfo_coarse_rad = atan2f(fi, fr) * (1.0f / 16.0f);
+                cfo_coarse_rad = ofdm_atan2f(fi, fr) * (1.0f / 16.0f);
             }
         }
     }
@@ -2564,7 +2590,7 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
             fi += ai * br - ar * bi;
         }
     }
-    float cfo_fine_rad = atan2f((float)fi, (float)fr) * (1.0f / 64.0f);
+    float cfo_fine_rad = ofdm_atan2f((float)fi, (float)fr) * (1.0f / 64.0f);
     int32_t inc_fine_q22 = (int32_t)lrintf(cfo_fine_rad * (float)(1 << 22) / (float)(2.0 * M_PI));
     int32_t inc_total_q22 = best_inc_coarse_q22 + inc_fine_q22;
     for (uint8_t a = 0; a < n_ants; a++) {

@@ -212,6 +212,8 @@ void ofdm_viterbi_decode_r34(const int8_t *llrs, size_t n_coded_bits,
 int  ofdm_viterbi_decode_r34_ex(const int8_t *llrs, size_t n_coded_bits,
                                 size_t n_info_bits, uint64_t *dec_buf,
                                 uint8_t *out_bits);
+/* Within 1e-6 rad of atan2f; called for every symbol. */
+float ofdm_atan2f(float y, float x);
 int  ofdm_descramble_and_pack(const uint8_t *info_bits, size_t psdu_len,
                               uint8_t *psdu_out, uint8_t *seed_out);
 

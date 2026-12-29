@@ -223,6 +223,7 @@ typedef struct {
     uint64_t last_wall_ns;
     int active_ant;
     int thermal_c;
+    int refused_said;
 
     /* Burst-active + unconditional raw-ADC AGC accumulator (feeder/squelch thread only). */
     double   agc_rms_sum;
@@ -564,6 +565,14 @@ static void sp2_on_mpdu(const uint8_t *psdu, size_t len,
     cb->got_mpdu = 1;
 }
 
+/* Once per program: which setting of the air unit has to change. */
+static void sp2_report_refused(sp2_ctx_t *s, const ofdm_stage_stats_t *st)
+{
+    if (!(st->ht_stbc | st->ht_ldpc | st->ht_sgi) || __atomic_exchange_n(&s->refused_said, 1, __ATOMIC_RELAXED)) return;
+    fprintf(stderr, "oipc_onboard: the air unit transmits with%s%s%s, which this receiver cannot decode: turn it off there\n",
+            st->ht_stbc ? " STBC" : "", st->ht_ldpc ? " LDPC" : "", st->ht_sgi ? " a short guard interval" : "");
+}
+
 static void *sp2_worker_thread(void *arg)
 {
     sp2_ctx_t *s = (sp2_ctx_t *)arg;
@@ -657,6 +666,7 @@ static void *sp2_worker_thread(void *arg)
             prev_fcs_ok = cur->fcs_ok;
             __atomic_store_n(&s->last_rx_ok_us, sp2_now_us(), __ATOMIC_RELEASE);
         }
+        sp2_report_refused(s, cur);
         if (cur->fcs_bad > prev_fcs_bad) {
             __atomic_fetch_add(&s->fcs_bad, cur->fcs_bad - prev_fcs_bad, __ATOMIC_RELAXED);
             prev_fcs_bad = cur->fcs_bad;

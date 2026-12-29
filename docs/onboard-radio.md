@@ -296,32 +296,32 @@ Public API documents **half-clocked 10 MHz HT-MF MCS 1–4** and **legacy 10 MHz
 
 Decode path **accepts HT only for MCS 1…4**; other HT MCS values fail after HT-SIG:
 
-- `service/onboard/ofdm_fft_eq.c` lines 1427–1431 (`ht_mcs < 1u || ht_mcs > 4u` → fail).
+- `ofdm_sync_and_demod` in `service/onboard/ofdm_fft_eq.c` (`ht_mcs < 1u || ht_mcs > 4u` → fail).
 
 **HT mixed (HT-MF)** detection uses **L-SIG**, then **HT-SIG** (Q-BPSK on HT-SIG1 vs legacy BPSK):
 
-- `service/onboard/ofdm_fft_eq.c` lines 1407–1437 (`Detect HT-MF 10 MHz vs Legacy`; `check_and_decode_htsig` at lines 508–578).
+- `service/onboard/ofdm_fft_eq.c`: the comment `Detect HT-MF 10 MHz vs Legacy`, and `check_and_decode_htsig`.
 
-Legacy **11a** path uses **48 OFDM data tones** (`n_data_tones = 48`, `g_ofdm_data_idx_48`, `deint_96`, `n_cbps = 96`) and a fixed **n_dbps = 72** (QPSK 3/4), not HT. **HT** uses **52** data tones after HT-LTF ([`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c) lines 1412–1415 legacy init, 1480–1485 HT branch; [`ofdm_types.h`](../service/onboard/ofdm_types.h) line 10 lists **48** data tones for legacy 11a).
+Legacy **11a** path uses **48 OFDM data tones** (`n_data_tones = 48`, `g_ofdm_data_idx_48`, `deint_96`, `n_cbps = 96`) and a fixed **n_dbps = 72** (QPSK 3/4), not HT. **HT** uses **52** data tones after HT-LTF ([`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c), `ofdm_sync_and_demod`; [`ofdm_types.h`](../service/onboard/ofdm_types.h) line 10 lists **48** data tones for legacy 11a).
 
-- [`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c) lines 1504–1505 (`n_dbps` … `72u` when not HT).
+- `ofdm_sync_and_demod` in [`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c) (`n_dbps` … `72u` when not HT).
 
 ### FEC: BCC only (no LDPC decoder)
 
 Payload decoding is **convolutional BCC** via **`ofdm_viterbi_decode_r12` / `r34`**:
 
 - `service/onboard/ofdm_viterbi.c` lines 2–3 (Stage D: BCC Viterbi).
-- `service/onboard/ofdm_fft_eq.c` lines 1189–1199 (rates per MCS).
+- `viterbi_and_descramble` in `service/onboard/ofdm_fft_eq.c` (rates per MCS).
 
 There is **no** STBC combining and **no** LDPC decoding in `service/onboard/` ([`ofdm_viterbi.c`](../service/onboard/ofdm_viterbi.c) lines 2–9: BCC Viterbi only).
 
 ### Guard interval / HT-SIG flags
 
-HT-SIG parsing decodes **MCS index and length only**; STBC, LDPC, and short-GI fields in HT-SIG are **not** read or enforced ([`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c) lines 569–576). The receiver still hard-codes **10 MHz long-GI symbol timing** (resample to 10 MS/s, fixed symbol length). wfb-ng defaults and OpenIPC invocations use **long GI** (`short_gi = 0`, no `-G short`), which matches that timing **assuming** the over-the-air waveform uses long GI at 10 MHz.
+HT-SIG parsing decodes the MCS index and the length. A frame announced with **STBC, LDPC or short GI is refused** (`htsig_refuse` in [`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c)) and counted in `ht_stbc`, `ht_ldpc` or `ht_sgi`; `oipc_onboard` writes once to its log which of them the air unit has to turn off. The receiver still hard-codes **10 MHz long-GI symbol timing** (resample to 10 MS/s, fixed symbol length). wfb-ng defaults and OpenIPC invocations use **long GI** (`short_gi = 0`, no `-G short`), which matches that timing **assuming** the over-the-air waveform uses long GI at 10 MHz.
 
 ### Falcon MAC filter vs wfb-ng frames
 
-Matching PHY settings alone is **not** enough for onboard decode. In code, `ofdm_check_falcon_mac_hdr` requires `psdu[0] == 0x08`, **FC1 bit `0x04` (More Fragments) clear** (`psdu[1] & 0x04 == 0`; Protected Frame is **`0x40`**, not tested here), and both Falcon address copies (`SA` and `BSSID`) equal `57:42:46:41:4C:02` ([`ofdm_tables.c`](../service/onboard/ofdm_tables.c) line 17; [`ofdm_rx.c`](../service/onboard/ofdm_rx.c) lines 41–47).
+Matching PHY settings alone is **not** enough for onboard decode. In code, `ofdm_check_falcon_mac_hdr` requires `psdu[0] == 0x08`, **FC1 bit `0x04` (More Fragments) clear** (`psdu[1] & 0x04 == 0`; Protected Frame is **`0x40`**, not tested here), and both Falcon address copies (`SA` and `BSSID`) equal `57:42:46:41:4C:02` ([`ofdm_tables.c`](../service/onboard/ofdm_tables.c) line 17; `ofdm_check_falcon_mac_hdr` in [`ofdm_rx.c`](../service/onboard/ofdm_rx.c)).
 
 wfb-ng’s default 802.11 header is **FC = 0x08 0x01** plus `57:42` + 32-bit `channel_id` in both address fields ([`third_party/wfb-ng/src/wifibroadcast.hpp`](../third_party/wfb-ng/src/wifibroadcast.hpp) lines 176–177, 189–193; [`tx.cpp`](../third_party/wfb-ng/src/tx.cpp) lines 269–271). That FC value still passes Falcon's check (`0x01 & 0x04 == 0`); the practical mismatch is usually addresses.
 
@@ -344,7 +344,7 @@ link_id = (uint32_t)strtoul(optarg, NULL, 10) & OIPC_WFB_LINK_ID_MASK;
 
 OpenIPC's `wifibroadcast` **`start_broadcast`** passes `-i "$link_id"` but **no `-p`** (quote under **Stock OpenIPC**), so any non-zero `radio_port` requires editing that invocation. This document treats `radio_port=0` as the default by vendored `1e7f0bd` behaviour and marks parity on `ae2122c` as **inferred/unverified**. On goggles, `oipc_rx` must use the same `link_id`/`radio_port` pair because it checks the resulting session `channel_id` ([`oipc_rx.c`](../service/oipc_rx.c) lines 525, 776–777, 802–803, 819; [`oipc_wire.c`](../service/oipc_wire.c) lines 37–40).
 
-On Sparrow2 capture the transport enables **`mac_filter = 1`** ([`transport_sparrow2_sdr.c`](../service/onboard/transport_sparrow2_sdr.c) lines 560, 1123, 1353). With filtering on, the Viterbi stage can **abort early** when partial header checks fail ([`ofdm_viterbi.c`](../service/onboard/ofdm_viterbi.c) lines 207–224). Delivery at `ofdm_rx.c` line 610 applies to **FCS-good** frames only: they are emitted when `!mac_filter || meta->mac_matched` ([`ofdm_rx.c`](../service/onboard/ofdm_rx.c) lines 603–612). For **FCS-bad** frames, a salvage path can still deliver regardless of `mac_filter` if at least one sub-block validates and either one Falcon address matches or at least two sub-blocks validate; that path sets `meta->mac_matched = 1` itself ([`ofdm_rx.c`](../service/onboard/ofdm_rx.c) lines 617–649). This describes Falcon's original code: the port in this mod sets `mac_filter = 0` and no longer has the salvage path or the early abort ([`service/onboard/README.md`](../service/onboard/README.md)).
+On Sparrow2 capture the transport enables **`mac_filter = 1`** ([`transport_sparrow2_sdr.c`](../service/onboard/transport_sparrow2_sdr.c) lines 560, 1123, 1353). With filtering on, the Viterbi stage can **abort early** when partial header checks fail ([`ofdm_viterbi.c`](../service/onboard/ofdm_viterbi.c), the `mac_filter` checks). Normal delivery applies to **FCS-good** frames only: they are emitted when `!mac_filter || meta->mac_matched` ([`ofdm_rx.c`](../service/onboard/ofdm_rx.c)). For **FCS-bad** frames, a salvage path can still deliver regardless of `mac_filter` if at least one sub-block validates and either one Falcon address matches or at least two sub-blocks validate; that path sets `meta->mac_matched = 1` itself ([`ofdm_rx.c`](../service/onboard/ofdm_rx.c)). This describes Falcon's original code: the port in this mod sets `mac_filter = 0` and no longer has the salvage path or the early abort ([`service/onboard/README.md`](../service/onboard/README.md)).
 
 ### Mapping: air unit defaults vs onboard support
 
@@ -353,14 +353,14 @@ On Sparrow2 capture the transport enables **`mac_filter = 1`** ([`transport_spar
 | **20 MHz** HT20 (`width: 20`) | **Unsupported** (decoder targets **10 MHz** only: `ofdm_types.h` lines 6–10; `OFDM_SAMPLE_RATE_10M` line 27). |
 | **MCS 1** | **Supported but payload-limited** by burst duration (about **1330 B PSDU** max at 10 MHz; details below), so not suitable for ordinary 1500-byte payloads. |
 | **MCS 2** (default) | **Supported** and fits ordinary 1500-byte payloads (about **2005 B PSDU** burst budget at 10 MHz; hard cap **2048 B**). |
-| **MCS 3 / 4** | **Supported** (MCS gate) with PSDU **≤ 2048 B** only ([`ofdm_types.h`](../service/onboard/ofdm_types.h) line 35; [`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c) line 573). |
+| **MCS 3 / 4** | **Supported** (MCS gate) with PSDU **≤ 2048 B** only ([`ofdm_types.h`](../service/onboard/ofdm_types.h) line 35; [`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c), `check_and_decode_htsig`). |
 | **MCS 0, 5–7, VHT** | **Unsupported** (HT MCS gate above; no VHT path in `ofdm_fft_eq.c`). |
 | **STBC 0** (`wfb.yaml` or forced) | **Required** for reliable BCC decode (no STBC combiner). |
 | **STBC 1** (persisted by first-boot `video_settings` on later starts) | **Turn off** before onboard decode — not decoded ([`ofdm_viterbi.c`](../service/onboard/ofdm_viterbi.c) lines 2–9). |
 | **LDPC 0** | **Required**. |
 | **LDPC 1** (same persistence as STBC 1) | **Turn off** — no LDPC decoder ([`ofdm_viterbi.c`](../service/onboard/ofdm_viterbi.c) lines 2–9). |
 | **Long GI** (wfb-ng default) | **Compatible** with fixed 10 MHz demod timing. |
-| **Short GI** (`wfb_tx -G short`) | **Untested** — HT-SIG short-GI bit ignored ([`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c) lines 569–576); timing assumes long GI. |
+| **Short GI** (`wfb_tx -G short`) | **Not decoded** — such frames are refused and reported ([`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c), `htsig_refuse`). |
 | **wfb-ng MAC header** | **Dropped** for **stock** `link_id` / `radio_port` while Falcon MAC filter is on; matches after step 3's **`-i 4604236 -p 2`** (see above). |
 
 ---
@@ -373,9 +373,9 @@ On Sparrow2 capture the transport enables **`mac_filter = 1`** ([`transport_spar
 #define OFDM_MAX_PSDU_BYTES     2048u
 ```
 
-([`service/onboard/ofdm_types.h`](../service/onboard/ofdm_types.h) line 35.) Legacy L-SIG decode fails when `len > OFDM_MAX_PSDU_BYTES` ([`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c) line 500: `if (len < 14u || len > OFDM_MAX_PSDU_BYTES) return -1;`). HT-SIG decode applies the same bound ([`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c) line 573: `if (len < 14u || len > OFDM_MAX_PSDU_BYTES) return -1;`). **MCS 3 or 4 does not raise this cap** — only the MCS 1–4 gate and burst timing differ by rate.
+([`service/onboard/ofdm_types.h`](../service/onboard/ofdm_types.h) line 35.) Legacy L-SIG decode fails when `len > OFDM_MAX_PSDU_BYTES` ([`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c), `decode_lsig`: `if (len < 14u || len > OFDM_MAX_PSDU_BYTES) return -1;`). HT-SIG decode applies the same bound ([`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c), `check_and_decode_htsig`: `if (len < 14u || len > OFDM_MAX_PSDU_BYTES) return -1;`). **MCS 3 or 4 does not raise this cap** — only the MCS 1–4 gate and burst timing differ by rate.
 
-At 10 MHz, burst capture is also capped at `OFDM_MAX_BURST_RAW = 26624` samples with `OFDM_PREROLL_RAW = 160` samples (~10 us) ([`ofdm_types.h`](../service/onboard/ofdm_types.h) lines 32, 34). HT data then uses `n_dbps = 52/78/104/156` for MCS 1/2/3/4 and `n_syms = ceil((16 + 8*psdu_len + 6) / n_dbps)` ([`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c) lines 1504–1508), with a hard in-burst symbol bound (`data_sym_start + n_syms * OFDM_SYM_N <= n_10m + OFDM_CP_N`) ([`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c) line 1515).
+At 10 MHz, burst capture is also capped at `OFDM_MAX_BURST_RAW = 26624` samples with `OFDM_PREROLL_RAW = 160` samples (~10 us) ([`ofdm_types.h`](../service/onboard/ofdm_types.h) lines 32, 34). HT data then uses `n_dbps = 52/78/104/156` for MCS 1/2/3/4 and `n_syms = ceil((16 + 8*psdu_len + 6) / n_dbps)` ([`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c), `ofdm_sync_and_demod`), with a hard in-burst symbol bound (`data_sym_start + n_syms * OFDM_SYM_N <= n_10m + OFDM_CP_N`) ([`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c), `ofdm_sync_and_demod`).
 
 Using decoder constants/comments (`OFDM_SAMPLE_RATE_10M = 10,000,000`, `OFDM_SYM_N = 80` => 8 us/symbol, and HT-MF mode notes listing a 72 us preamble), the burst cap leaves room for roughly 206 data symbols ([`ofdm_types.h`](../service/onboard/ofdm_types.h) lines 6–9, 27; [`ofdm_internal.h`](../service/onboard/ofdm_internal.h) lines 21–21). That gives approximately:
 
@@ -397,7 +397,7 @@ These follow from the sources above; none were exercised on hardware for this do
 
 3. **Set the Falcon-compatible address tuple** if MAC filtering stays enabled: configure **`link_id` = `4604236`** (decimal; **do not** pass `0x46414C` — see **Falcon MAC filter vs wfb-ng frames**) and **`radio_port` = `2`**, so `channel_id = 0x46414C02` (`57:42:46:41:4C:02`) on both sides. On the air unit, edit the `wifibroadcast` script **`start_broadcast`** line to pass **`-p 2`** to `wfb_tx` (stock lines 112–115 pass `-i` only; default `radio_port` is **0** in [`tx.cpp`](../third_party/wfb-ng/src/tx.cpp) lines 1594, 1650–1651). Set **`broadcast.link_id`** in `/etc/wfb.yaml` (or `wifibroadcast cli -s .broadcast.link_id 4604236`) to **`4604236`** so `load_config` exports **`link_id`** for `-i "$link_id"` — stock ships **`link_id: 7669206`** ([`wfb.yaml`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wfb.yaml) line 13; `wfb_yaml` export quoted under **Stock OpenIPC**). Start goggles **`oipc_rx`** with **`-i 4604236 -p 2`** ([`oipc_rx.c`](../service/oipc_rx.c) lines 799–803, 819; [`wifibroadcast.hpp`](../third_party/wfb-ng/src/wifibroadcast.hpp) lines 176–177, 189–193; [`tx.cpp`](../third_party/wfb-ng/src/tx.cpp) line 1803).
 
-4. **Set `broadcast.mcs_index` to 2, 3, or 4** and **cap PSDU size**: keep air-unit frames **≤ about 2005 B PSDU at MCS 2**, and **≤ 2048 B at MCS 3 or 4** (decoder hard limit — [`ofdm_types.h`](../service/onboard/ofdm_types.h) line 35; [`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c) lines 500, 573). MCS 1 is Falcon-compatible but only with smaller payloads (~1330 B PSDU at 10 MHz; see **Frame-length limits at 10 MHz**) (`mcs_index: 2` in `wfb.yaml`; MCS gate [`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c) lines 1427–1431). wfb-ng accepts **UDP video payload** up to **`MAX_PAYLOAD_SIZE`** (not the **`WIFI_MTU` 4045** injected-packet ceiling):
+4. **Set `broadcast.mcs_index` to 2, 3, or 4** and **cap PSDU size**: keep air-unit frames **≤ about 2005 B PSDU at MCS 2**, and **≤ 2048 B at MCS 3 or 4** (decoder hard limit — [`ofdm_types.h`](../service/onboard/ofdm_types.h) line 35; [`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c)). MCS 1 is Falcon-compatible but only with smaller payloads (~1330 B PSDU at 10 MHz; see **Frame-length limits at 10 MHz**) (`mcs_index: 2` in `wfb.yaml`; MCS gate [`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c), `ofdm_sync_and_demod`). wfb-ng accepts **UDP video payload** up to **`MAX_PAYLOAD_SIZE`** (not the **`WIFI_MTU` 4045** injected-packet ceiling):
 
 ```c
 #define WIFI_MTU  4045  // Max injected packet size including all wfb-headers.

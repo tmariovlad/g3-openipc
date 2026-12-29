@@ -12,11 +12,22 @@
 #if defined(__ARM_FEATURE_QRDMX) && defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
+#if defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
 
 static uint32_t crc32_ieee(const uint8_t *data, size_t len)
 {
     uint32_t crc = 0xFFFFFFFFu;
-    for (size_t i = 0; i < len; i++) {
+    size_t i = 0;
+#if defined(__ARM_FEATURE_CRC32)
+    for (; i + 8u <= len; i += 8u) {
+        uint64_t v;
+        memcpy(&v, data + i, 8u);
+        crc = __crc32d(crc, v);
+    }
+#endif
+    for (; i < len; i++) {
         crc ^= (uint32_t)data[i];
         for (int b = 0; b < 8; b++) {
             uint32_t mask = (uint32_t)-(int32_t)(crc & 1u);
@@ -48,6 +59,9 @@ void ofdm_stats_merge(ofdm_stage_stats_t *dst, const ofdm_stage_stats_t *src)
     dst->lsig_fail       += src->lsig_fail;
     dst->htsig_ok        += src->htsig_ok;
     dst->htsig_fail      += src->htsig_fail;
+    dst->ht_stbc         += src->ht_stbc;
+    dst->ht_ldpc         += src->ht_ldpc;
+    dst->ht_sgi          += src->ht_sgi;
     dst->pkts_ht10       += src->pkts_ht10;
     dst->pkts_11a10      += src->pkts_11a10;
     dst->pkts_decoded    += src->pkts_decoded;

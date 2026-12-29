@@ -112,6 +112,10 @@ int main(void)
 
     falcon_transport_sparrow2_sdr.close(&t);
 
+    if (getenv("OIPC_ONBOARD_TRANSPORT_NONE")) { /* a capture the receiver has to refuse */
+        assert(read_pkts == 0 && sink.pkts == 0);
+        return 0;
+    }
     assert(read_pkts == EXPECT_PKTS);
     assert(read_pkts == sink.pkts);
     assert(read_bytes == sink.bytes);

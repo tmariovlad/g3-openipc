@@ -142,6 +142,54 @@ static void test_viterbi_r12_r34_and_descramble(void)
     printf("[PASS] Viterbi R=1/2, R=3/4 soft error correction & LFSR descrambler (seed=0x%02x)\n", seed);
 }
 
+/* bit by bit, as the standard describes it */
+static uint32_t slow_crc32(const uint8_t *p, size_t n)
+{
+    uint32_t c = 0xffffffffu;
+    for (size_t i = 0; i < n * 8u; i++) {
+        const uint32_t bit = (c ^ (uint32_t)(p[i >> 3] >> (i & 7u))) & 1u;
+        c = (c >> 1) ^ (bit ? 0xedb88320u : 0u);
+    }
+    return ~c;
+}
+
+static void test_fast_paths_match_the_standard(void)
+{
+    static uint8_t bits[16 + OFDM_MAX_PSDU_BYTES * 8u], want[OFDM_MAX_PSDU_BYTES], got[OFDM_MAX_PSDU_BYTES + 8u];
+    srand(7);
+    for (int seed = 0; seed < 128; seed++) {
+        const size_t n = seed == 1 ? OFDM_MAX_PSDU_BYTES : 14u + (size_t)(rand() % 2000);
+        uint8_t reg = (uint8_t)seed, first = 0;
+        for (size_t i = 0; i < n; i++) want[i] = (uint8_t)rand();
+        const uint32_t c = slow_crc32(want, n - 4u);
+        for (int i = 0; i < 4; i++) want[n - 4u + (size_t)i] = (uint8_t)(c >> (8 * i));
+        for (size_t i = 0; i < 16u + n * 8u; i++) {
+            const uint8_t fb = (uint8_t)(((reg >> 6) ^ (reg >> 3)) & 1u);
+            reg = (uint8_t)(((reg << 1) | fb) & 0x7fu);
+            bits[i] = (uint8_t)((i < 16u ? 0u : (want[(i - 16u) >> 3] >> (i & 7u)) & 1u) ^ fb);
+        }
+        memset(got, 0xa5, sizeof got);
+        const int rc = ofdm_descramble_and_pack(bits, n, got, &first);
+        assert(rc == (seed ? 0 : -1));
+        if (!seed) continue;
+        assert(first == seed && memcmp(got, want, n) == 0 && got[n] == 0xa5);
+        assert(ofdm_check_fcs32(got, n) == 1);
+        got[(size_t)rand() % n] ^= (uint8_t)(1u << (rand() % 8));
+        assert(ofdm_check_fcs32(got, n) == 0);
+        bits[9] ^= 1u; /* one wrong SERVICE bit is let through, two are not */
+        assert(ofdm_descramble_and_pack(bits, n, got, NULL) == 0);
+        bits[12] ^= 1u;
+        assert(ofdm_descramble_and_pack(bits, n, got, NULL) == -1);
+    }
+    for (int i = 0; i < 100000; i++) {
+        const float a = (float)i * (float)(2.0 * M_PI / 100000.0) - (float)M_PI, r = (float)(1 + i % 5000);
+        const float y = r * sinf(a), x = r * cosf(a);
+        assert(fabsf(ofdm_atan2f(y, x) - atan2f(y, x)) < 1e-6f);
+    }
+    assert(ofdm_atan2f(0.0f, 0.0f) == 0.0f);
+    printf("[PASS] descrambler, FCS and arctangent agree with the plain versions\n");
+}
+
 static void test_deint_208_permutation(void)
 {
     ofdm_tables_init();
@@ -1085,6 +1133,7 @@ int main(void)
     test_fft64_q15();
     test_resample_1536_to_1000();
     test_viterbi_r12_r34_and_descramble();
+    test_fast_paths_match_the_standard();
     test_viterbi_r34_matches_r12_long();
     test_viterbi_r12_ex_no_early_abort();
     test_soft_llr_h2_weighting_gain();

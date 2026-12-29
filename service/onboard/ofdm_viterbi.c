@@ -406,6 +406,26 @@ void ofdm_viterbi_decode_r34(const int8_t *llrs, size_t n_coded_bits,
 
 /* Descramble IEEE 802.11 DATA field using x^7 + x^4 + 1.
  * First 7 SERVICE bits are 0, so scrambled[0..6] directly gives the LFSR state after step 6. */
+/* The scrambler repeats after 127 bits and every state but zero lies on that one sequence. */
+static uint8_t g_scr_pos[128];  /* state -> how far along */
+static uint8_t g_scr_byte[127]; /* the eight bits that follow, first one lowest */
+static pthread_once_t g_scr_once = PTHREAD_ONCE_INIT;
+
+static void scr_init(void)
+{
+    uint8_t bit[127], reg = 1u;
+    for (unsigned i = 0; i < 127u; i++) {
+        g_scr_pos[reg] = (uint8_t)i;
+        bit[i] = (uint8_t)(((reg >> 6) ^ (reg >> 3)) & 1u);
+        reg = (uint8_t)(((reg << 1) | bit[i]) & 0x7Fu);
+    }
+    for (unsigned i = 0; i < 127u; i++) {
+        uint8_t v = 0;
+        for (unsigned b = 0; b < 8u; b++) v |= (uint8_t)(bit[(i + b) % 127u] << b);
+        g_scr_byte[i] = v;
+    }
+}
+
 int ofdm_descramble_and_pack(const uint8_t *info_bits, size_t psdu_len,
                              uint8_t *psdu_out, uint8_t *seed_out)
 {
@@ -439,15 +459,17 @@ int ofdm_descramble_and_pack(const uint8_t *info_bits, size_t psdu_len,
     }
     if (svc_err > 1) return -1;
 
-    memset(psdu_out, 0, psdu_len);
-    size_t total_bits = psdu_len * 8u;
-    for (size_t i = 0; i < total_bits; i++) {
-        uint8_t fb = (uint8_t)(((reg >> 6) ^ (reg >> 3)) & 1u);
-        reg = (uint8_t)(((reg << 1) | fb) & 0x7Fu);
-        uint8_t dec = (uint8_t)((info_bits[16u + i] & 1u) ^ fb);
-        if (dec) {
-            psdu_out[i >> 3] |= (uint8_t)(1u << (i & 7u));
-        }
+    (void)pthread_once(&g_scr_once, scr_init);
+    unsigned pos = g_scr_pos[reg];
+    const uint8_t *in = info_bits + 16;
+    for (size_t i = 0; i < psdu_len; i++, in += 8) {
+        uint64_t v;
+        memcpy(&v, in, 8u);
+        /* bit 0 of byte k moves to bit k of the top byte (little-endian) */
+        v = ((v & 0x0101010101010101ull) * 0x0102040810204080ull) >> 56;
+        psdu_out[i] = (uint8_t)v ^ g_scr_byte[pos];
+        pos += 8u;
+        if (pos >= 127u) pos -= 127u;
     }
     return 0;
 }
