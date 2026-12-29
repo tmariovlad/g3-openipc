@@ -24,7 +24,9 @@ fi
 mkdir -p "$OUT_DIR" "$TOOL_DIR"
 
 cleanup() {
-  [ "$OWN_TOOL_DIR" -eq 1 ] && rm -rf "$TOOL_DIR"
+  if [ "$OWN_TOOL_DIR" -eq 1 ]; then
+    rm -rf "$TOOL_DIR"
+  fi
 }
 trap cleanup EXIT
 
