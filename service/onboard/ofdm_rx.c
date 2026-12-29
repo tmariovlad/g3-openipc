@@ -205,7 +205,8 @@ static inline int8_t clamp_i8(int32_t v)
 static float compute_burst_kurtosis(const int8_t *i_raw, const int8_t *q_raw, size_t n_raw,
                                     float *out_mi, float *out_mq, float *out_rms)
 {
-    if (n_raw < 800u) {
+    /* The preamble has a lower kurtosis than data. In a frame of a few symbols it would pass for a compressed amplifier. */
+    if (n_raw < 4096u) {
         if (out_mi) *out_mi = 0.0f;
         if (out_mq) *out_mq = 0.0f;
         if (out_rms) *out_rms = 1.0f;

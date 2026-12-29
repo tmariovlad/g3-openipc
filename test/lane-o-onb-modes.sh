@@ -101,6 +101,9 @@ start all_arrive joined_4ant 4 4 --mcs 2 --joined 80 --bytes 1400
 start all_arrive after_block_ack 4 1 --mcs 2 --block-ack 80
 start all_arrive after_block_ack_4ant 4 4 --mcs 4 --block-ack 80
 
+# Two symbols of 16-QAM: the preamble must not decide what the amplifier does.
+start all_arrive short_mcs4 24 1 --mcs 4 --bytes 30
+
 # A strong signal with an echo nearly as strong: the carriers in the notches hold weak but good bits.
 start all_arrive notches_mcs2 12 1 --mcs 2 --echo 0.97 --echo-delay 1.5 --bytes 1400 --snr 32
 start all_arrive notches_mcs4 12 1 --mcs 4 --echo 0.97 --echo-delay 1.5 --bytes 1400 --snr 32
