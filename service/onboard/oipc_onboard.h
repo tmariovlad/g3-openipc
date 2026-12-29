@@ -15,10 +15,12 @@
 extern "C" {
 #endif
 
-/* Invoked serially in burst sequence order (same as transport read()), from the
- * reorder/output path under the transport output mutex; not from parallel OFDM
- * worker threads. Do not call back into the transport or block for long — the
- * callback may see frames the 64-slot output queue later drops if read() stalls. */
+/* Invoked serially in burst sequence order (same as transport read()), under the
+ * transport output mutex (o_mu). The mutex serializes calls but does not pin a
+ * thread: the callback may run on any OFDM worker thread or on the read() caller's
+ * thread. Do not call back into the transport, block for long, or keep
+ * thread-local state — the callback may see frames the 64-slot output queue later
+ * drops if read() stalls. */
 typedef void (*oipc_onboard_frame_cb)(const uint8_t *psdu, size_t len,
                                       const ofdm_pkt_meta_t *meta, void *user);
 

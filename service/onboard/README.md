@@ -21,11 +21,13 @@ commit `6511e516c225375950d3e0d9d5ceb6f2df4fd497`
   `falcon_rx_transport_opts_t::onboard_frame_cb` and queues good-FCS PSDUs for
   `read()`. The optional callback runs serially, in the same burst sequence
   order as `read()` (and may see frames the output queue drops if `read()`
-  stalls), from the reorder/output path under `o_mu` (never from parallel OFDM
-  workers). Host FIQ1 IQ replay (through `falcon_rx_transport_opts_t::source`, or
-  `FALCON_SPARROW2_IQ_FILE` when `source` is unset) is covered by
+  stalls); calls are serialized under `o_mu` but may run on any OFDM worker
+  thread or on the `read()` caller's thread (do not rely on thread affinity). Host
+  FIQ1 IQ replay through `falcon_rx_transport_opts_t::source` is covered by
   `test/onboard/test_transport_sparrow2.c`, which sets `opts.source` from
-  `OIPC_ONBOARD_TRANSPORT_IQ` in `test/lane-o-onb-port.sh`.
+  `OIPC_ONBOARD_TRANSPORT_IQ` in `test/lane-o-onb-port.sh`. When `source` is unset,
+  the transport falls back to the `FALCON_SPARROW2_IQ_FILE` environment variable; that
+  path is not exercised by host tests.
 - **Delivery limits:** not every decoded frame reaches `read()` or the callback.
   HT MCS outside 1–4 and PSDUs longer than 2048 bytes are rejected in the OFDM
   decoder. Legacy 802.11a 10 MHz is demodulated only as 48-tone QPSK 3/4 (L-SIG
