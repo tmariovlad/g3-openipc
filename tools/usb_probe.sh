@@ -7,7 +7,8 @@
 # another writer, logs when readback drifts from the last post-write value,
 # and writes no other sysfs node; restore writes peripheral
 # command 1 on exit/TERM (failed restore is logged while host-active stays set);
-# missing/ambiguous typec_usb roots are refused before detach; detach prints a
+# ambiguous typec_usb roots, and a missing one with --host, are refused before
+# detach; without --host a missing one is only reported; detach prints a
 # background PID and the child survives HUP; sampling ends on a wall-clock
 # deadline from /proc/uptime so a slow finishing tool is not cut off by the
 # watchdog; an independent watchdog caps host duration and restores peripheral
@@ -165,7 +166,9 @@ resolve_typec_usb() {
 	done
 	if [ "$count" -eq 0 ]; then
 		echo "no typec_usb role directory under $OIPC_SYS_CLASS (set OIPC_TYPEC_USB)" >&2
-		exit 1
+		# Only --host needs it; a read-only run still lists the USB devices.
+		[ "$HOST_MODE" -eq 0 ] || exit 1
+		return
 	fi
 	if [ "$count" -gt 1 ]; then
 		echo "ambiguous: $count typec_usb role directories (set OIPC_TYPEC_USB)" >&2
@@ -337,6 +340,18 @@ on_term() {
 	host_shutdown
 	log_msg "signal: restoring otg_state"
 	exit 143
+}
+
+log_typec_classes() {
+	# What the kernel offers for the port, under whatever names it uses.
+	for c in "$OIPC_SYS_CLASS"/typec* "$OIPC_SYS_CLASS"/dual_role_usb "$OIPC_SYS_CLASS"/usb_role; do
+		[ -d "$c" ] || continue
+		names=
+		for e in "$c"/*; do
+			[ -e "$e" ] && names="$names $(basename "$e")"
+		done
+		log_msg "class $(basename "$c"):$names"
+	done
 }
 
 log_typec() {
@@ -607,7 +622,9 @@ trap 'on_term' INT TERM
 	exit 1
 }
 
-log_msg "oipc_usb_probe start host_mode=$HOST_MODE duration=${DURATION}s typec_usb=$TYPEC_USB"
+log_msg "oipc_usb_probe start host_mode=$HOST_MODE duration=${DURATION}s typec_usb=${TYPEC_USB:-none}"
+[ -n "$TYPEC_USB" ] || log_msg "no typec_usb role directory under $OIPC_SYS_CLASS: port role unknown"
+log_typec_classes
 
 HOLDER_PID_FILE="${LOG}.holderpid"
 rm -f "$HOLDER_PID_FILE"

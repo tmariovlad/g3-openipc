@@ -25,9 +25,11 @@ Each run truncates that file before writing fresh samples.
 sharing a log from a public network.
 
 The probe **detaches** and ignores hangup so it keeps running if the USB shell goes
-away while the port is in host mode (ADB is often unavailable in that state). A
-missing or ambiguous Type-C role directory, or an unwritable log path, is refused
-before detach (message on stderr).
+away while the port is in host mode (ADB is often unavailable in that state).
+Several Type-C role directories, none at all with `--host`, or an unwritable log
+path are refused before detach (message on stderr). Without `--host`, a missing
+role directory is only reported: the log still lists the USB devices and the
+entries of the Type-C classes the kernel has.
 
 ## Read-only run (observe current role)
 

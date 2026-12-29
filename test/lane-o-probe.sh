@@ -23,7 +23,8 @@
 #   OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_TEST_HANG=1 OIPC_PROBE_INTERVAL=1 OIPC_PROBE_WATCHDOG_GRACE=1 ... sh tools/usb_probe.sh --host --duration 2 --log "$work/watchdog_live.log"
 #   OIPC_PROBE_TEST_HANG=1 OIPC_PROBE_TEST_HOLD_SLEEP=8 OIPC_PROBE_TEST_HOLD_MARK="$work/hold_stall.mark" OIPC_PROBE_HOLD_INTERVAL=1 OIPC_PROBE_WATCHDOG_GRACE=1 ... sh tools/usb_probe.sh --host --duration 4 --log "$work/hold_stall.log"
 #   sh tools/usb_probe.sh --duration 5 --log "$work/detach.log"   (detach / HUP)
-#   sh tools/usb_probe.sh --duration 1 --log "$work/miss.log"     (detach refusal, missing typec)
+#   sh tools/usb_probe.sh --host --duration 1 --log "$work/miss.log"   (detach refusal, missing typec)
+#   sh tools/usb_probe.sh --duration 1 --log "$work/norole.log"   (read-only run without a role directory)
 set -euo pipefail
 
 unset OIPC_PROBE_TEST_HANG OIPC_PROBE_TEST_PROC_START_PID OIPC_PROBE_OTG_READ OIPC_PROBE_TEST_HOLD_SLEEP OIPC_PROBE_TEST_HOLD_MARK
@@ -516,11 +517,22 @@ grep -qi ambiguous "$work/amb.err"
 
 unset OIPC_TYPEC_USB
 setup_sysfs none
-if $PROBE --duration 1 --log "$work/miss.log" 2>"$work/miss.err"; then
+if $PROBE --host --duration 1 --log "$work/miss.log" 2>"$work/miss.err"; then
 	echo "expected failure on missing typec_usb" >&2
 	exit 1
 fi
 grep -qi 'no typec_usb' "$work/miss.err"
+
+# Without the role directory a read-only run still lists what is there.
+mkdir -p "$work/sys/class/typec/port0" "$work/sys/class/dual_role_usb/otg_default"
+cp -a "$work/sys" "$work/sys_before_norole"
+$PROBE --duration 1 --log "$work/norole.log" 2>"$work/norole.err"
+grep -qi 'no typec_usb' "$work/norole.err"
+grep -qi 'no typec_usb' "$work/norole.log"
+grep -q 'class typec: port0' "$work/norole.log"
+grep -q 'class dual_role_usb: otg_default' "$work/norole.log"
+grep -q 'target rtl8812eu' "$work/norole.log"
+assert_tree_changes "$work/sys_before_norole" "$work/sys"
 
 export OIPC_TYPEC_USB="$work/sys/class/typec_usb_0/typec_usb"
 setup_sysfs two
@@ -551,11 +563,21 @@ wait "$detach_pid" 2>/dev/null || true
 
 unset OIPC_TYPEC_USB
 setup_sysfs none
-if $PROBE --duration 1 --log "$work/det_miss.log" 2>"$work/det_miss.err"; then
+if $PROBE --host --duration 1 --log "$work/det_miss.log" 2>"$work/det_miss.err"; then
 	echo "expected detach refusal on missing typec_usb" >&2
 	exit 1
 fi
 grep -qi 'no typec_usb' "$work/det_miss.err"
+norole_pid=$($PROBE --duration 1 --log "$work/det_norole.log" 2>/dev/null)
+case "$norole_pid" in
+'' | *[!0-9]*) echo "detach without a role directory did not print a PID" >&2; exit 1 ;;
+esac
+for _ in $(seq 50); do
+	grep -q 'oipc_usb_probe done' "$work/det_norole.log" 2>/dev/null && break
+	sleep 0.1
+done
+grep -q 'target rtl8812eu' "$work/det_norole.log"
+grep -q 'oipc_usb_probe done' "$work/det_norole.log"
 
 export OIPC_PROBE_FOREGROUND=1
 
