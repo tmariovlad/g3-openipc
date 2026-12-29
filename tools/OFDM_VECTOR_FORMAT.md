@@ -1,0 +1,76 @@
+# Synthetic 10 MHz HT-MF FIQ1 captures (`tools/make_ofdm_vectors.py`)
+
+Offline IQ vectors for host tests of the onboard 10 MHz OFDM path. Nothing in this
+format is stored in the repository (no keys, no packet dumps).
+
+## Producer
+
+```text
+python3 tools/make_ofdm_vectors.py [options] WFB_VECTOR_DIR OUT_DIR
+```
+
+`WFB_VECTOR_DIR` is the output tree from `tools/make_vectors.sh` (see
+`tools/VECTOR_FORMAT.md`). Each selected `packets.wfbv` datagram yields one air
+MPDU: **802.11 MAC header (wfb-ng layout)** + datagram payload (bytes after
+`wrxfwd_t`) + **IEEE 802.11 CRC-32 FCS**, modulated as **802.11n HT mixed format,
+10 MHz channelization, one spatial stream, BCC, long guard interval, no STBC**,
+MCS 1–4.
+
+## Output tree
+
+```text
+OUT_DIR/
+  index.json              # {"cases": [...], "frames": [...]}
+  <case_or_packet_id>/
+    meta.json             # source case, MCS, PSDU length, sample span, etc.
+    capture.fiq1          # FIQ1 container (see below)
+```
+
+When built from a full `make_vectors.sh` tree, one FIQ1 file is written per data
+datagram (session packets are skipped for IQ generation but listed in metadata).
+
+## `capture.fiq1` (FIQ1)
+
+Little-endian 64-byte header (`service/onboard/fiq1.h`) followed by raw samples:
+
+| Field | Typical synthetic value |
+|-------|-------------------------|
+| `magic` | `FIQ1_MAGIC` (`"FIQ1"`) |
+| `version` / `hdr_size` | `1` / `64` |
+| `sample_rate_hz` | `15360000` (`FIQ1_RATE_SPARROW2`) |
+| `center_freq_mhz` | CLI `--freq-mhz` (default `5745`) |
+| `bw_code` | `4` (10 MHz) |
+| `fmt` | `1` (`FIQ1_FMT_IQ8`) or `4` (`FIQ1_FMT_IQ8X4`) |
+| `ant_mask` | `0x01` (IQ8) or `0x0f` (IQ8X4) |
+| `flags` | `FIQ1_FLAG_SYNTH \| FIQ1_FLAG_HT10` |
+| `total_samples` | complex ticks in the body |
+
+Body: interleaved signed 8-bit I/Q at **15.36 MS/s**. For `FIQ1_FMT_IQ8`, bytes
+are `[I0, Q0, I0, Q0, …]`. For `FIQ1_FMT_IQ8X4`, each complex tick is 8 bytes
+`[I0,Q0,I1,Q1,I2,Q2,I3,Q3]`; the generator repeats antenna 0 on all four chains.
+
+Baseband is synthesized at **10.00 MS/s** (half-clocked HT 10 MHz), then
+upsampled to 15.36 MS/s with a 192/125 polyphase windowed-sinc (inverse of the
+receiver’s 125/192 decimator). Optional AWGN (`--snr-db`) and carrier offset
+(`--cfo-hz`) are applied after upsampling.
+
+## 802.11 MAC header (wfb-ng)
+
+24-byte header matches `third_party/wfb-ng/src/wifibroadcast.hpp` /
+`include/oipc_wire.h`:
+
+- FC: data `0x08`, To DS `0x01`
+- DA: broadcast
+- SA / BSSID: `57:42:` + `channel_id` (big-endian 32-bit at offsets 12 and 18)
+- `channel_id = (link_id << 8) | radio_port`
+
+FCS: CRC-32 (Ethernet polynomial, init/xor `0xFFFFFFFF`), appended little-endian.
+
+## PHY (HT-MF @ 10 MHz)
+
+Independent of the Falcon decoder: L-STF, L-LTF, L-SIG, HT-SIG (2 symbols),
+HT-STF, HT-LTF, data OFDM symbols. MCS 1/3 use BCC R=1/2; MCS 2/4 use R=3/4
+puncturing. Scrambler seed is per-frame (`--scrambler-seed` or derived from index).
+
+Self-tests in `test/ofdm_vector_check.py` round-trip scrambler, BCC, puncturing,
+and interleavers against this generator’s reference bit decoder.

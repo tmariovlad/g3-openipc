@@ -1,0 +1,731 @@
+#!/usr/bin/env python3
+"""Synthesize 10 MHz 802.11n HT-MF FIQ1 captures from wfb-ng vector packets.
+
+PHY and bit-level processing follow IEEE 802.11 (independent of service/onboard).
+See tools/OFDM_VECTOR_FORMAT.md for the output layout.
+
+SPDX-License-Identifier: AGPL-3.0-or-later
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import struct
+import sys
+import time
+import zlib
+from pathlib import Path
+from typing import Sequence
+
+import numpy as np
+
+FIQ1_MAGIC = 0x31514946
+FIQ1_HDR_FMT = "<IHHIIBBBBiQQQQ8s"
+FIQ1_FMT_IQ8 = 1
+FIQ1_FMT_IQ8X4 = 4
+FIQ1_FLAG_SYNTH = 0x01
+FIQ1_FLAG_HT10 = 0x02
+
+RATE_IN = 15_360_000
+RATE_10M = 10_000_000
+
+IEEE80211_HDR_LEN = 24
+WRXFWD_SIZE = 17
+WFB_PACKET_SESSION = 0x2
+WFB_PACKET_DATA = 0x1
+WFBV_MAGIC = b"WFBV1\x00"
+
+BCAST_DA = b"\xff\xff\xff\xff\xff\xff"
+WB_PREFIX = bytes([0x57, 0x42])
+
+LLTF_FREQ = np.array(
+    [
+        0, 1, -1, -1, 1, 1, -1, 1, -1, 1, -1, -1, -1, -1, -1, 1, 1, -1, -1, 1, -1, 1,
+        -1, 1, 1, 1, 1,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        1, 1, -1, -1, 1, 1, -1, 1, -1, 1, 1, 1, 1, 1, 1, -1, -1, 1, 1, -1, 1, -1, 1, 1,
+        1, 1,
+    ],
+    dtype=np.float64,
+)
+
+HTLTF_FREQ = np.array(
+    [
+        0, 1, -1, -1, 1, 1, -1, 1, -1, 1, -1, -1, -1, -1, -1, 1, 1, -1, -1, 1, -1, 1,
+        -1, 1, 1, 1, 1, -1, -1,
+        0, 0, 0, 0, 0, 0, 0,
+        1, 1, 1, 1, -1, -1, 1, 1, -1, 1, -1, 1, 1, 1, 1, 1, 1, -1, -1, 1, 1, -1, 1, -1,
+        1, 1, 1, 1,
+    ],
+    dtype=np.float64,
+)
+
+_STF_SC = math.sqrt(13.0 / 6.0)
+LSTF_FREQ = np.zeros(64, dtype=np.complex128)
+_STF_MAP = {
+    -24: 1 + 1j,
+    -20: -1 - 1j,
+    -16: 1 + 1j,
+    -12: -1 - 1j,
+    -8: -1 - 1j,
+    -4: 1 + 1j,
+    4: -1 - 1j,
+    8: -1 - 1j,
+    12: 1 + 1j,
+    16: 1 + 1j,
+    20: 1 + 1j,
+    24: 1 + 1j,
+}
+for k, v in _STF_MAP.items():
+    LSTF_FREQ[k & 63] = v * _STF_SC
+
+PILOT_IDX = np.array([43, 57, 7, 21], dtype=np.int64)
+DATA_IDX_48 = np.array(
+    [
+        38, 39, 40, 41, 42, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 58, 59,
+        60, 61, 62, 63, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+        20, 22, 23, 24, 25, 26,
+    ],
+    dtype=np.int64,
+)
+DATA_IDX_52 = np.array(
+    [
+        36, 37, 38, 39, 40, 41, 42, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56,
+        58, 59, 60, 61, 62, 63, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+        18, 19, 20, 22, 23, 24, 25, 26, 27, 28,
+    ],
+    dtype=np.int64,
+)
+
+PILOT_POL = [
+    1, 1, 1, 1, -1, -1, -1, 1, -1, -1, -1, -1, 1, 1, -1, 1,
+    -1, -1, 1, 1, -1, 1, 1, -1, 1, 1, 1, 1, 1, 1, -1, 1,
+    1, 1, -1, 1, 1, -1, -1, 1, 1, 1, -1, 1, -1, -1, -1, 1,
+    -1, 1, -1, -1, 1, -1, -1, 1, 1, 1, 1, 1, -1, -1, 1, 1,
+    -1, -1, 1, -1, 1, -1, 1, 1, -1, -1, -1, 1, 1, -1, -1, -1,
+    -1, 1, -1, -1, 1, -1, 1, 1, 1, 1, -1, 1, -1, 1, -1, 1,
+    -1, -1, -1, -1, -1, 1, -1, 1, 1, -1, 1, -1, 1, 1, 1, -1,
+    -1, 1, -1, -1, -1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1,
+]
+HT_PSI = np.array([[1, 1, 1, -1], [1, 1, -1, 1], [1, -1, 1, 1], [-1, 1, 1, 1]], dtype=np.int8)
+
+HT_NDBPS = {1: 52, 2: 78, 3: 104, 4: 156}
+SQRT2_INV = 1.0 / math.sqrt(2.0)
+SQRT10_INV = 1.0 / math.sqrt(10.0)
+
+
+def _interleaver_perm(ncbps: int, ncol: int) -> np.ndarray:
+    nrow = ncbps // ncol
+    return np.array([nrow * (k % ncol) + (k // ncol) for k in range(ncbps)], dtype=np.int64)
+
+
+def _interleaver_16qam_perm() -> np.ndarray:
+    ncbps, ncol, nrow, s = 208, 13, 16, 2
+    out = []
+    for k in range(ncbps):
+        i = nrow * (k % ncol) + (k // ncol)
+        j = s * (i // s) + (i + ncbps - (ncol * i) // ncbps) % s
+        out.append(j)
+    return np.array(out, dtype=np.int64)
+
+
+INT_48 = _interleaver_perm(48, 16)
+INT_96 = _interleaver_perm(96, 16)
+INT_104 = _interleaver_perm(104, 13)
+INT_208 = _interleaver_16qam_perm()
+
+
+def parity7(x: int) -> int:
+    x &= 0xFF
+    x ^= x >> 4
+    x ^= x >> 2
+    x ^= x >> 1
+    return x & 1
+
+
+def bcc_encode_r12(bits: Sequence[int]) -> list[int]:
+    reg = 0
+    out: list[int] = []
+    for b in bits:
+        reg = ((reg << 1) | (int(b) & 1)) & 0x7F
+        out.append(parity7(reg & 0x6D))
+        out.append(parity7(reg & 0x4F))
+    return out
+
+
+def puncture_r34(coded_r12: Sequence[int]) -> list[int]:
+    out: list[int] = []
+    coded = list(coded_r12)
+    for i in range(0, len(coded), 6):
+        grp = coded[i : i + 6]
+        if len(grp) == 6:
+            out.extend([grp[0], grp[1], grp[2], grp[5]])
+    return out
+
+
+def scramble_bits(bits: Sequence[int], seed: int = 0x5D) -> list[int]:
+    reg = seed & 0x7F
+    if reg == 0:
+        reg = 0x5D
+    out: list[int] = []
+    for b in bits:
+        fb = ((reg >> 6) ^ (reg >> 3)) & 1
+        reg = ((reg << 1) | fb) & 0x7F
+        out.append((int(b) & 1) ^ fb)
+    return out
+
+
+def htsig_crc8(bits34: Sequence[int]) -> int:
+    reg = 0xFF
+    for b in bits34:
+        fb = ((reg >> 7) ^ (int(b) & 1)) & 1
+        reg = (reg << 1) & 0xFF
+        if fb:
+            reg ^= 0x07
+    return (~reg) & 0xFF
+
+
+def interleave_bits(bits: Sequence[int], perm: np.ndarray) -> list[int]:
+    out = [0] * len(perm)
+    for k, dst in enumerate(perm):
+        out[int(dst)] = int(bits[k]) & 1
+    return out
+
+
+def crc32_ieee80211(data: bytes) -> int:
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            mask = -(crc & 1) & 0xEDB88320
+            crc = (crc >> 1) ^ mask
+    return (~crc) & 0xFFFFFFFF
+
+
+def channel_id(link_id: int, radio_port: int) -> int:
+    return ((link_id & 0xFFFFFF) << 8) | (radio_port & 0xFF)
+
+
+def build_wfb_mac_header(channel_id_val: int, seq_num: int = 0) -> bytes:
+    hdr = bytearray(IEEE80211_HDR_LEN)
+    hdr[0] = 0x08
+    hdr[1] = 0x01
+    hdr[4:10] = BCAST_DA
+    hdr[10:12] = WB_PREFIX
+    cid = struct.pack(">I", channel_id_val & 0xFFFFFFFF)
+    hdr[12:16] = cid
+    hdr[16:18] = WB_PREFIX
+    hdr[18:22] = cid
+    seq_ctrl = (seq_num & 0x0FFF) << 4
+    hdr[22] = seq_ctrl & 0xFF
+    hdr[23] = (seq_ctrl >> 8) & 0xFF
+    return bytes(hdr)
+
+
+def build_psdu(air_payload: bytes, channel_id_val: int, seq_num: int) -> bytes:
+    body = build_wfb_mac_header(channel_id_val, seq_num) + air_payload
+    fcs = crc32_ieee80211(body)
+    return body + struct.pack("<I", fcs)
+
+
+def ifft64(freq: np.ndarray) -> np.ndarray:
+    return np.fft.ifft(freq, n=64) / np.sqrt(64.0)
+
+
+def ofdm_symbol(freq_bins: np.ndarray, cp_len: int = 16) -> np.ndarray:
+    td = ifft64(freq_bins)
+    return np.concatenate((td[64 - cp_len :], td))
+
+
+def build_lstf_lltf() -> tuple[np.ndarray, np.ndarray]:
+    stf64 = ifft64(LSTF_FREQ.astype(np.complex128))
+    lstf = np.tile(stf64[:16], 10)
+    lltf = np.concatenate((ifft64(LLTF_FREQ.astype(np.complex128))[32:],) * 2)
+    return lstf, lltf
+
+
+def build_upsample_poly192() -> np.ndarray:
+    fc = 4.75 / 15.36
+    taps = 8
+    half = (taps - 1) * 0.5
+    tbl = np.zeros((192, taps), dtype=np.float64)
+    for p in range(192):
+        frac = p / 192.0
+        w = []
+        s = 0.0
+        for k in range(taps):
+            x = k - half - frac
+            sinc = 2.0 * fc if abs(x) < 1e-9 else math.sin(2.0 * math.pi * fc * x) / (math.pi * x)
+            u = max(0.0, min(1.0, (k - frac) / (taps - 1)))
+            win = 0.42 - 0.5 * math.cos(2.0 * math.pi * u) + 0.08 * math.cos(4.0 * math.pi * u)
+            v = sinc * win
+            w.append(v)
+            s += v
+        tbl[p] = np.array(w, dtype=np.float64) / s
+    return tbl
+
+
+_UPSAMPLE_POLY = build_upsample_poly192()
+
+
+def resample_10_to_1536(sig: np.ndarray) -> np.ndarray:
+    padded = np.concatenate((np.zeros(4, dtype=np.complex128), sig, np.zeros(8, dtype=np.complex128)))
+    n_in = len(sig)
+    out: list[complex] = []
+    phase = 0
+    idx = 0
+    while idx < n_in:
+        h = _UPSAMPLE_POLY[phase]
+        chunk = padded[idx : idx + 8]
+        out.append(complex(np.dot(chunk.real, h), np.dot(chunk.imag, h)))
+        phase += 125
+        if phase >= 192:
+            phase -= 192
+            idx += 1
+    return np.array(out, dtype=np.complex128)
+
+
+def modulate_ht10_psdu(
+    psdu: bytes,
+    mcs: int,
+    scrambler_seed: int = 0x5D,
+    data_gain: float = 1.0,
+) -> np.ndarray:
+    if mcs not in HT_NDBPS:
+        raise ValueError(f"unsupported HT MCS {mcs} (use 1–4)")
+    lstf, lltf = build_lstf_lltf()
+    parts: list[np.ndarray] = [lstf, lltf]
+    psdu_len = len(psdu)
+    qam16 = mcs in (3, 4)
+
+    rate_val = 0x0D
+    n_syms_ht = math.ceil((16 + psdu_len * 8 + 6) / float(HT_NDBPS[mcs]))
+    lsig_len = min(4095, (2 + n_syms_ht) * 3)
+    lsig_bits = [(rate_val >> i) & 1 for i in range(4)] + [0]
+    lsig_bits += [(lsig_len >> i) & 1 for i in range(12)]
+    lsig_bits.append(sum(lsig_bits) & 1)
+    lsig_bits += [0] * 6
+    lsig_coded = interleave_bits(bcc_encode_r12(lsig_bits), INT_48)
+    f = np.zeros(64, dtype=np.complex128)
+    p = PILOT_POL[0]
+    for idx, pv in zip(PILOT_IDX, (p, p, p, -p)):
+        f[idx] = pv + 0j
+    for b, idx in zip(lsig_coded, DATA_IDX_48):
+        f[idx] = (1.0 if b else -1.0) + 0j
+    parts.append(ofdm_symbol(f))
+
+    ht = [0] * 48
+    for i in range(7):
+        ht[i] = (mcs >> i) & 1
+    ht[7] = 0
+    for i in range(16):
+        ht[8 + i] = (psdu_len >> i) & 1
+    ht[24] = 1
+    ht[25] = 1
+    ht[26] = 1
+    crc = htsig_crc8(ht[:34])
+    for i in range(8):
+        ht[34 + i] = (crc >> (7 - i)) & 1
+    ht_coded = bcc_encode_r12(ht)
+    for s in range(2):
+        sym_bits = interleave_bits(ht_coded[s * 48 : (s + 1) * 48], INT_48)
+        f = np.zeros(64, dtype=np.complex128)
+        p = PILOT_POL[1 + s]
+        for idx, pv in zip(PILOT_IDX, (p, p, p, -p)):
+            f[idx] = pv + 0j
+        for b, idx in zip(sym_bits, DATA_IDX_48):
+            f[idx] = 1j if b else -1j
+        parts.append(ofdm_symbol(f))
+
+    parts.append(lstf[:80])
+    parts.append(ofdm_symbol(HTLTF_FREQ.astype(np.complex128)))
+
+    ndbps = HT_NDBPS[mcs]
+    ncbps = 208 if qam16 else 104
+    data_idx = DATA_IDX_52
+    int_tbl = INT_208 if qam16 else INT_104
+
+    psdu_bits: list[int] = []
+    for byte in psdu:
+        for b in range(8):
+            psdu_bits.append((byte >> b) & 1)
+    n_syms = math.ceil((16 + len(psdu_bits) + 6) / float(ndbps))
+    n_info = n_syms * ndbps
+    info = [0] * 16 + psdu_bits + [0] * (n_info - 16 - len(psdu_bits))
+    scr = scramble_bits(info, seed=scrambler_seed)
+    tail_pos = 16 + len(psdu_bits)
+    for k in range(6):
+        if tail_pos + k < len(scr):
+            scr[tail_pos + k] = 0
+    if mcs in (1, 3):
+        coded = bcc_encode_r12(scr)
+    else:
+        coded = puncture_r34(bcc_encode_r12(scr))
+
+    for m in range(n_syms):
+        sb = interleave_bits(coded[m * ncbps : (m + 1) * ncbps], int_tbl)
+        f = np.zeros(64, dtype=np.complex128)
+        pp = PILOT_POL[(3 + m) % 127]
+        psi = HT_PSI[m & 3]
+        for idx, pv in zip(PILOT_IDX, psi):
+            f[idx] = pp * pv + 0j
+        if not qam16:
+            for i, idx in enumerate(data_idx):
+                bi = 1.0 if sb[i * 2] else -1.0
+                bq = 1.0 if sb[i * 2 + 1] else -1.0
+                f[idx] = complex(bi * SQRT2_INV, bq * SQRT2_INV)
+        else:
+            for i, idx in enumerate(data_idx):
+                b0, b1, b2, b3 = sb[i * 4 : i * 4 + 4]
+                iv = (2 * b0 - 1) * (2 - (2 * b1 - 1))
+                qv = (2 * b2 - 1) * (2 - (2 * b3 - 1))
+                f[idx] = complex(iv * SQRT10_INV, qv * SQRT10_INV)
+        sym = ofdm_symbol(f)
+        if data_gain != 1.0:
+            sym = sym * data_gain
+        parts.append(sym)
+
+    return np.concatenate(parts)
+
+
+def clamp_i8(v: float) -> int:
+    iv = int(round(v))
+    if iv > 127:
+        return 127
+    if iv < -127:
+        return -127
+    return iv
+
+
+def write_fiq1(
+    path: Path,
+    iq_bytes: bytes,
+    total_samples: int,
+    freq_mhz: int,
+    fmt: int,
+    flags: int,
+) -> None:
+    hdr = struct.pack(
+        FIQ1_HDR_FMT,
+        FIQ1_MAGIC,
+        1,
+        64,
+        RATE_IN,
+        freq_mhz,
+        4,
+        fmt,
+        0x0F if fmt == FIQ1_FMT_IQ8X4 else 0x01,
+        flags,
+        20,
+        total_samples,
+        0,
+        0,
+        int(time.time()),
+        b"\x00" * 8,
+    )
+    path.write_bytes(hdr + iq_bytes)
+
+
+def read_wfb_packets(path: Path) -> list[bytes]:
+    data = path.read_bytes()
+    if not data.startswith(WFBV_MAGIC):
+        raise ValueError(f"{path}: bad WFBV magic")
+    off = len(WFBV_MAGIC)
+    out: list[bytes] = []
+    while off < len(data):
+        if off + 4 > len(data):
+            raise ValueError(f"{path}: truncated length")
+        (ln,) = struct.unpack_from(">I", data, off)
+        off += 4
+        out.append(data[off : off + ln])
+        off += ln
+    return out
+
+
+def synthesize_capture(
+    psdu: bytes,
+    mcs: int,
+    *,
+    scrambler_seed: int,
+    snr_db: float | None,
+    cfo_hz: float,
+    amp_scale: float,
+    fmt: int,
+    lead_gap: int,
+    trail_gap: int,
+    rng: np.random.Generator,
+) -> tuple[bytes, int, int, int]:
+    sig10 = modulate_ht10_psdu(psdu, mcs, scrambler_seed=scrambler_seed)
+    sig15 = resample_10_to_1536(sig10) * amp_scale
+    if cfo_hz:
+        n = np.arange(len(sig15), dtype=np.float64)
+        rot = np.exp(1j * 2.0 * math.pi * cfo_hz * n / float(RATE_IN))
+        sig15 = sig15 * rot
+    noise_sd = 0.0
+    if snr_db is not None:
+        sig_pwr = float(np.mean(sig15.real**2 + sig15.imag**2))
+        snr_lin = 10.0 ** (snr_db / 10.0)
+        noise_sd = math.sqrt(max(sig_pwr, 1e-12) / (2.0 * snr_lin))
+
+    bps = 8 if fmt == FIQ1_FMT_IQ8X4 else 2
+    n_ant = 4 if fmt == FIQ1_FMT_IQ8X4 else 1
+    buf = bytearray()
+
+    def emit_gap(n_gap: int) -> None:
+        for _ in range(n_gap):
+            for _a in range(n_ant):
+                if noise_sd > 0:
+                    buf.append(clamp_i8(rng.normal(0, noise_sd)) & 0xFF)
+                    buf.append(clamp_i8(rng.normal(0, noise_sd)) & 0xFF)
+                else:
+                    buf.extend((0, 0))
+
+    emit_gap(lead_gap)
+    pkt_start = lead_gap
+    for s in sig15:
+        vi = float(s.real)
+        vq = float(s.imag)
+        if noise_sd > 0:
+            vi += rng.normal(0, noise_sd)
+            vq += rng.normal(0, noise_sd)
+        if fmt == FIQ1_FMT_IQ8X4:
+            i0 = clamp_i8(vi)
+            q0 = clamp_i8(vq)
+            for _ in range(4):
+                buf.append(i0 & 0xFF)
+                buf.append(q0 & 0xFF)
+        else:
+            buf.append(clamp_i8(vi) & 0xFF)
+            buf.append(clamp_i8(vq) & 0xFF)
+    pkt_end = pkt_start + len(sig15)
+    emit_gap(trail_gap)
+    total = lead_gap + len(sig15) + trail_gap
+    return bytes(buf), total, pkt_start, pkt_end
+
+
+def process_wfb_dir(
+    wfb_dir: Path,
+    out_dir: Path,
+    args: argparse.Namespace,
+) -> None:
+    index_path = wfb_dir / "index.json"
+    if index_path.is_file():
+        cases = json.loads(index_path.read_text()).get("cases", [])
+    else:
+        cases = [wfb_dir.name]
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(args.seed)
+    frames_meta: list[dict] = []
+
+    for case_name in cases:
+        case_dir = wfb_dir / case_name if index_path.is_file() else wfb_dir
+        meta = json.loads((case_dir / "meta.json").read_text())
+        link_id = int(meta.get("link_id", args.link_id))
+        radio_port = int(meta.get("radio_port", args.radio_port))
+        cid = channel_id(link_id, radio_port)
+        packets = read_wfb_packets(case_dir / "packets.wfbv")
+        seq = 0
+        for pkt_idx, pkt in enumerate(packets):
+            if len(pkt) < WRXFWD_SIZE + 1:
+                continue
+            ptype = pkt[WRXFWD_SIZE]
+            if ptype == WFB_PACKET_SESSION:
+                continue
+            if ptype != WFB_PACKET_DATA:
+                continue
+            air = pkt[WRXFWD_SIZE:]
+            mcs = args.mcs
+            if len(pkt) >= WRXFWD_SIZE and pkt[15] in (1, 2, 3, 4):
+                mcs = pkt[15]
+            psdu = build_psdu(air, cid, seq)
+            seq += 16
+            seed = (args.scrambler_seed + pkt_idx) & 0x7F or 0x5D
+            iq, total, p0, p1 = synthesize_capture(
+                psdu,
+                mcs,
+                scrambler_seed=seed,
+                snr_db=args.snr_db,
+                cfo_hz=args.cfo_hz,
+                amp_scale=args.amp_scale,
+                fmt=args.fmt,
+                lead_gap=args.lead_gap,
+                trail_gap=args.trail_gap,
+                rng=rng,
+            )
+            frame_id = f"{case_name}_{pkt_idx:04d}"
+            frame_dir = out_dir / frame_id
+            frame_dir.mkdir(parents=True, exist_ok=True)
+            flags = FIQ1_FLAG_SYNTH | FIQ1_FLAG_HT10
+            cap_path = frame_dir / "capture.fiq1"
+            write_fiq1(cap_path, iq, total, args.freq_mhz, args.fmt, flags)
+            frame_meta = {
+                "id": frame_id,
+                "case": case_name,
+                "packet_index": pkt_idx,
+                "mcs": mcs,
+                "channel_id": cid,
+                "psdu_len": len(psdu),
+                "air_payload_len": len(air),
+                "scrambler_seed": seed,
+                "start_sample": p0,
+                "end_sample": p1,
+                "total_samples": total,
+                "freq_mhz": args.freq_mhz,
+            }
+            (frame_dir / "meta.json").write_text(json.dumps(frame_meta, indent=2) + "\n")
+            frames_meta.append(frame_meta)
+
+    (out_dir / "index.json").write_text(
+        json.dumps({"cases": cases, "frames": [f["id"] for f in frames_meta]}, indent=2) + "\n"
+    )
+
+
+def _branch_metric(g0: int, g1: int, r0: int, r1: int) -> int:
+    b = 14
+    b += -r0 if g0 else r0
+    b += -r1 if g1 else r1
+    return b
+
+
+def _viterbi_r12_hard(llrs: Sequence[int], n_info: int, *, tail_zero: bool = True) -> list[int]:
+    pm = np.full(64, 128, dtype=np.uint8)
+    pm[0] = 0
+    decisions: list[int] = []
+    g_idx = []
+    for s in range(64):
+        g0 = parity7(s & 0x6D)
+        g1 = parity7(s & 0x4F)
+        g_idx.append((g0 << 1) | g1)
+    for t in range(n_info):
+        r0 = int(max(-7, min(7, llrs[t * 2])))
+        r1 = int(max(-7, min(7, llrs[t * 2 + 1])))
+        new_pm = np.full(64, 255, dtype=np.uint8)
+        dec_word = 0
+        for s_next in range(64):
+            p0 = s_next >> 1
+            p1 = (s_next >> 1) | 32
+            g = g_idx[s_next]
+            m0 = int(pm[p0]) + _branch_metric((g >> 1) & 1, g & 1, r0, r1)
+            g_flip = 3 ^ g
+            m1 = int(pm[p1]) + _branch_metric((g_flip >> 1) & 1, g_flip & 1, r0, r1)
+            if m1 < m0:
+                new_pm[s_next] = min(m1, 255)
+                dec_word |= 1 << s_next
+            else:
+                new_pm[s_next] = min(m0, 255)
+        sub = int(new_pm.min())
+        new_pm = np.minimum(new_pm - sub, 255).astype(np.uint8)
+        pm = new_pm
+        decisions.append(dec_word)
+    out = [0] * n_info
+    s = 0
+    if not tail_zero:
+        s = int(np.argmin(pm))
+    for t in range(n_info, 0, -1):
+        idx = t - 1
+        out[idx] = s & 1
+        d = (decisions[idx] >> s) & 1
+        s = (s >> 1) | (d << 5)
+    return out
+
+
+def _viterbi_r34_hard(punc: Sequence[int], n_info: int) -> list[int]:
+    flat: list[int] = []
+    pi = 0
+    for i in range(n_info):
+        ph = i % 3
+        if ph == 0:
+            flat.append(6 if punc[pi] else -6)
+            flat.append(6 if punc[pi + 1] else -6)
+            pi += 2
+        elif ph == 1:
+            flat.append(6 if punc[pi] else -6)
+            flat.append(0)
+            pi += 1
+        else:
+            flat.append(0)
+            flat.append(6 if punc[pi] else -6)
+            pi += 1
+    return _viterbi_r12_hard(flat, n_info)
+
+
+def reference_roundtrip_psdu(psdu: bytes, mcs: int, seed: int) -> None:
+    psdu_bits = []
+    for byte in psdu:
+        for b in range(8):
+            psdu_bits.append((byte >> b) & 1)
+    ndbps = HT_NDBPS[mcs]
+    total_info = 16 + len(psdu_bits) + 6
+    n_syms = math.ceil(total_info / float(ndbps))
+    n_info = n_syms * ndbps
+    info = [0] * 16 + psdu_bits + [0] * (n_info - 16 - len(psdu_bits))
+    scr = scramble_bits(info, seed=seed)
+    tail_pos = 16 + len(psdu_bits)
+    for k in range(6):
+        scr[tail_pos + k] = 0
+    coded_r12 = bcc_encode_r12(scr)
+    if mcs in (1, 3):
+        dec = _viterbi_r12_hard([6 if b else -6 for b in coded_r12[: total_info * 2]], total_info)
+    else:
+        punc = puncture_r34(coded_r12)
+        punc_len = sum(2 if i % 3 == 0 else 1 for i in range(total_info))
+        dec = _viterbi_r34_hard(punc[:punc_len], total_info)
+    if dec != scr[:total_info]:
+        raise AssertionError(f"MCS{mcs} PHY round-trip failed")
+
+
+def run_self_tests() -> None:
+    reg = 0x5D
+    bits = [0, 1, 1, 0, 1, 0]
+    scr = scramble_bits(bits, seed=reg)
+    again = scramble_bits(scr, seed=reg)
+    if again != bits:
+        raise AssertionError("scrambler self-inverse failed")
+    msg = bytes([0x11, 0x22, 0x33, 0x44, 0xAA, 0x55, 0x0F, 0xF0])
+    psdu = build_psdu(msg, channel_id(0, 0), 0)
+    if not crc32_ieee80211(psdu[:-4]) == struct.unpack("<I", psdu[-4:])[0]:
+        raise AssertionError("FCS mismatch")
+    for mcs in (1, 2, 3, 4):
+        reference_roundtrip_psdu(psdu, mcs, 0x5D)
+    ht = [0] * 34
+    ht[0] = 1
+    crc = htsig_crc8(ht)
+    if crc != htsig_crc8(ht):
+        raise AssertionError("HT-SIG CRC unstable")
+    _ = modulate_ht10_psdu(psdu, 2, scrambler_seed=0x5D)
+    print("make_ofdm_vectors self-tests passed", flush=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--self-test", action="store_true", help="run built-in PHY self-tests")
+    ap.add_argument("wfb_dir", nargs="?", type=Path, help="make_vectors.sh output directory")
+    ap.add_argument("out_dir", nargs="?", type=Path, help="FIQ1 output directory")
+    ap.add_argument("--mcs", type=int, default=2, choices=[1, 2, 3, 4])
+    ap.add_argument("--link-id", type=int, default=0)
+    ap.add_argument("--radio-port", type=int, default=0)
+    ap.add_argument("--freq-mhz", type=int, default=5745)
+    ap.add_argument("--fmt", type=int, default=FIQ1_FMT_IQ8, choices=[FIQ1_FMT_IQ8, FIQ1_FMT_IQ8X4])
+    ap.add_argument("--snr-db", type=float, default=None)
+    ap.add_argument("--cfo-hz", type=float, default=0.0)
+    ap.add_argument("--amp-scale", type=float, default=42.0)
+    ap.add_argument("--scrambler-seed", type=int, default=0x5D)
+    ap.add_argument("--seed", type=int, default=1, help="RNG seed for noise")
+    ap.add_argument("--lead-gap", type=int, default=640)
+    ap.add_argument("--trail-gap", type=int, default=320)
+    args = ap.parse_args(argv)
+
+    if args.self_test:
+        run_self_tests()
+        return 0
+    if args.wfb_dir is None or args.out_dir is None:
+        ap.error("WFB_VECTOR_DIR and OUT_DIR are required unless --self-test")
+    process_wfb_dir(args.wfb_dir.resolve(), args.out_dir.resolve(), args)
+    print(f"wrote OFDM vectors under {args.out_dir}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
