@@ -24,6 +24,7 @@ WFB_PACKET_DATA = 0x1
 FIQ1_HDR_FMT = "<IHHIIBBBBiQQQQ8s"
 FIQ1_HDR_SIZE = 64
 TEST_TIMEOUT = 300
+ONBOARD_WAIT_TIMEOUT = 60
 ONBOARD_WIFI_CH = 149
 ONBOARD_FREQ_MHZ = 5745
 WFB_CASE_NAME = "k2_n5_s512"
@@ -115,7 +116,8 @@ def merge_fiq1(frame_paths: list[Path], out_path: Path) -> None:
         raise ValueError("short fiq1")
     hdr = first[:FIQ1_HDR_SIZE]
     body_parts = [first[FIQ1_HDR_SIZE:]]
-    # FIQ1_HDR_FMT field 10 is total_samples (field 9 is antenna mask); wrong index caused bursts=0 in e2e.
+    # FIQ1 index 10 is total_samples; index 9 is gain_db (20); index 7 is antenna mask.
+    # Summing index 9 as total_samples caused bursts=0 in e2e.
     total_samples = struct.unpack(FIQ1_HDR_FMT, hdr)[10]
     for fp in frame_paths[1:]:
         blob = fp.read_bytes()
@@ -249,7 +251,7 @@ def run_pipeline(
             stderr=subprocess.PIPE,
         )
         try:
-            rc = onb.wait(timeout=TEST_TIMEOUT)
+            rc = onb.wait(timeout=ONBOARD_WAIT_TIMEOUT)
         except subprocess.TimeoutExpired:
             stop_proc(onb)
             err = onb.stderr.read() if onb.stderr else b""

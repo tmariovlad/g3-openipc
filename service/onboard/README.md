@@ -49,11 +49,12 @@ commit `6511e516c225375950d3e0d9d5ceb6f2df4fd497`
 - `test/onboard/test_ofdm.c`: Falcon MAC filter, salvage, and early-abort tests
   removed; added bad-FCS and synthetic replay cases wired through lane env vars.
 - **Host e2e (`test/oipc_onboard_e2e.py`):** an early version reported
-  `bursts=0` / zero payloads because `merge_fiq1` wrote the wrong FIQ1
-  `total_samples` field (struct index 9, antenna mask `20`, instead of index 10,
-  the first `uint64_t` sample counter). The transport replayed too few IQ bytes
-  and the squelch path never saw a burst. Fixing the index restored non-zero
-  `bursts` and full payload recovery in `.try/run` (`lane-o-onb-wfb.sh`).
+  `bursts=0` / zero payloads because `merge_fiq1` summed struct index 9
+  (`gain_db`, value `20` from the generator) as if it were `total_samples`
+  (index 10, the first `uint64_t` sample counter; index 7 is the antenna mask).
+  The transport replayed too few IQ bytes and the squelch path never saw a burst.
+  Fixing the index restored non-zero `bursts` and full payload recovery in
+  `test/lane-o-onb-wfb.sh`.
 
 Radio hook loading still comes from the installed analog mod at runtime; this
 tree does not ship `radio_hook.bin`.
