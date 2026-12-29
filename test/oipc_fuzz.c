@@ -379,6 +379,7 @@ static void scenario_rtp_h264_idr(struct oipc_rtp *rtp)
 
 static void scenario_rtp_h264_stap(struct oipc_rtp *rtp)
 {
+    oipc_rtp_reset(rtp);
     static const uint8_t sps[] = {0x67, 0x42, 0x00, 0x1f};
     static const uint8_t pps[] = {0x68, 0xce, 0x38, 0x80};
     static const uint8_t idr[] = {0x65, 0x88, 0xaa, 0xbb};
@@ -399,7 +400,7 @@ static void scenario_rtp_h264_stap(struct oipc_rtp *rtp)
     memcpy(stap + off, idr, sizeof idr);
     off += sizeof idr;
     uint8_t pkt[128];
-    size_t n = rtp_pack(pkt, 5, 1500, 1, stap, off);
+    size_t n = rtp_pack(pkt, 1, 1500, 1, stap, off);
     assert(oipc_rtp_input(rtp, pkt, n) == 0);
     oipc_rtp_flush(rtp);
 }
@@ -409,17 +410,21 @@ static void scenario_rtp_h264_fu(struct oipc_rtp *rtp)
     uint8_t pay0[] = {0x7c, 0x85, 0x88, 0xaa, 0xbb};
     uint8_t pay1[] = {0x7c, 0x05, 0xcc};
     uint8_t pkt[64];
-    size_t n0 = rtp_pack(pkt, 10, 2000, 0, pay0, sizeof pay0);
-    size_t n1 = rtp_pack(pkt, 11, 2000, 1, pay1, sizeof pay1);
+    /* Fresh seq base so both FU fragments are processed (no reorder gap / frame_gap skip). */
+    oipc_rtp_reset(rtp);
+    size_t n0 = rtp_pack(pkt, 1, 2000, 0, pay0, sizeof pay0);
+    size_t n1 = rtp_pack(pkt, 2, 2000, 1, pay1, sizeof pay1);
     assert(oipc_rtp_input(rtp, pkt, n0) == 0);
     assert(oipc_rtp_input(rtp, pkt, n1) == 0);
+    oipc_rtp_flush(rtp);
 }
 
 static void scenario_rtp_h265_idr(struct oipc_rtp *h265)
 {
+    oipc_rtp_reset(h265);
     const uint8_t idr[] = {0x26, 0x01, 0xaf, 0x00};
     uint8_t pkt[64];
-    size_t n = rtp_pack(pkt, 20, 3000, 1, idr, sizeof idr);
+    size_t n = rtp_pack(pkt, 1, 3000, 1, idr, sizeof idr);
     assert(oipc_rtp_input(h265, pkt, n) == 0);
     oipc_rtp_flush(h265);
 }
@@ -429,8 +434,9 @@ static void scenario_rtp_h265_fu(struct oipc_rtp *h265)
     uint8_t pay0[] = {0x62, 0x01, 0x93, 0xaa, 0xbb};
     uint8_t pay1[] = {0x62, 0x01, 0x53, 0xcc};
     uint8_t pkt[64];
-    size_t n0 = rtp_pack(pkt, 21, 3100, 0, pay0, sizeof pay0);
-    size_t n1 = rtp_pack(pkt, 22, 3100, 1, pay1, sizeof pay1);
+    oipc_rtp_reset(h265);
+    size_t n0 = rtp_pack(pkt, 1, 3100, 0, pay0, sizeof pay0);
+    size_t n1 = rtp_pack(pkt, 2, 3100, 1, pay1, sizeof pay1);
     assert(oipc_rtp_input(h265, pkt, n0) == 0);
     assert(oipc_rtp_input(h265, pkt, n1) == 0);
     oipc_rtp_flush(h265);
@@ -438,11 +444,15 @@ static void scenario_rtp_h265_fu(struct oipc_rtp *h265)
 
 static void scenario_rtp_reorder(struct oipc_rtp *rtp)
 {
+    static const uint8_t idr[] = {0x65, 0x88, 0xaa};
     const uint8_t p[] = {0x41, 0x9a, 0x01};
     uint8_t pkt[64];
-    size_t n1 = rtp_pack(pkt, 30, 4000, 0, p, sizeof p);
-    size_t n2 = rtp_pack(pkt, 32, 4000, 1, p, sizeof p);
-    size_t n0 = rtp_pack(pkt, 31, 4000, 0, p, sizeof p);
+    oipc_rtp_reset(rtp);
+    size_t nk = rtp_pack(pkt, 1, 4000, 1, idr, sizeof idr);
+    assert(oipc_rtp_input(rtp, pkt, nk) == 0);
+    size_t n1 = rtp_pack(pkt, 2, 4010, 0, p, sizeof p);
+    size_t n2 = rtp_pack(pkt, 4, 4010, 1, p, sizeof p);
+    size_t n0 = rtp_pack(pkt, 3, 4010, 0, p, sizeof p);
     assert(oipc_rtp_input(rtp, pkt, n1) == 0);
     assert(oipc_rtp_input(rtp, pkt, n2) == 0);
     assert(oipc_rtp_input(rtp, pkt, n0) == 0);
