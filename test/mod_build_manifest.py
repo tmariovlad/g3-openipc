@@ -2,10 +2,13 @@
 # Compile C binaries declared in mod.json; oracle for check_build.sh. SPDX-License-Identifier: AGPL-3.0-or-later
 import json
 import os
+import platform
 import re
 import signal
 import subprocess
 import sys
+
+HOST_IS_ARM = platform.machine() == "aarch64"
 
 
 def main() -> int:
@@ -20,22 +23,20 @@ def main() -> int:
 
     desc = mod.get("description", "")
     assert re.search(
-        r"onboard radio program \(oipc_onboard, service/onboard/\) is tested on the host only;\s+"
-        r"it is not in build\.bins and has not been built for the goggles",
+        r"onboard radio program \(oipc_onboard, service/onboard/\) is compiled for the goggles but has never run on them",
         desc,
         re.I,
-    ), (
-        "description must state that oipc_onboard is tested on the host only "
-        "and has not been built for the goggles"
-    )
+    ), "description must state that oipc_onboard has never run on goggles"
 
     for name in ("devourer", "libusb"):
         ent = fetch.get(name)
         assert ent and re.fullmatch(r"[0-9a-f]{40}", ent.get("commit", "")), name
 
-    assert "oipc_onboard" not in bins, (
-        "oipc_onboard must stay out of build.bins until its goggles build has been checked (see docs/device-build.md)"
-    )
+    assert "oipc_onboard" in bins, "oipc_onboard is the default source: it must be built"
+    onb = bins["oipc_onboard"]
+    on_disk = sorted("service/onboard/" + f for f in os.listdir(os.path.join(root, "service/onboard"))
+                     if f.endswith(".c") and f != "ofdm_bench_main.c")
+    assert on_disk == sorted(x for x in onb["src"] if x.startswith("service/onboard/")), "a source of service/onboard/ is not built"
     assert "oipc_usb" not in bins, (
         "oipc_usb must stay out of build.bins until tinkerglass supports C++/fetch (see docs/device-build.md)"
     )
@@ -74,7 +75,8 @@ def main() -> int:
                 assert os.path.isfile(os.path.join(root, src)), src
 
             includes = unit.get("include") or []
-            cflags = list(unit.get("cflags") or [])
+            # the goggles' CPU level means nothing to another host's compiler
+            cflags = [f for f in unit.get("cflags") or [] if HOST_IS_ARM or not f.startswith("-march=armv8")]
             libs = list(unit.get("libs") or [])
 
             out = os.path.join(work, name)
@@ -88,7 +90,7 @@ def main() -> int:
             objects = []
             for idx, src in enumerate(project_srcs):
                 obj = os.path.join(work, f"{name}.project.{idx}.o")
-                cmd = ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror"]
+                cmd = ["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror"]
                 cmd += include_flags + cflags + ["-c", os.path.join(root, src), "-o", obj]
                 cc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
                 if cc.returncode != 0:
@@ -125,7 +127,7 @@ def main() -> int:
                 sys.stderr.write(elf_chk.stderr)
                 return elf_chk.returncode
 
-        assert set(bins) >= {"openipc_info", "oipc_session", "oipc_rx", "oipc_view"}
+        assert set(bins) >= {"openipc_info", "oipc_session", "oipc_onboard", "oipc_rx", "oipc_view"}
         for must in ("service/oipc_crypto.c", "service/panel_out.c"):
             rx_view = bins["oipc_rx"]["src"] + bins["oipc_view"]["src"]
             assert must in rx_view, f"{must} must stay listed in mod.json"

@@ -8,8 +8,8 @@
   "id": "openipc",
   "name": "OpenIPC",
   "version": "0.1.0",
-  "summary": "Receive OpenIPC (wfb-ng) video on DJI Goggles 3 with a USB Wi-Fi adapter.",
-  "description": "Work in progress. Host tests compile the C binaries in build.bins; the C++ USB program (oipc_usb) is host-tested only against stubs and is not built for the goggles. oipc_usb is not in build.bins because stock tinkerglass cannot produce it yet. The onboard radio program (oipc_onboard, service/onboard/) is tested on the host only; it is not in build.bins and has not been built for the goggles. Both radio programs feed one wfb-ng decryptor (oipc_rx) and RTP player (oipc_view).",
+  "summary": "Receive OpenIPC (wfb-ng) video on DJI Goggles 3 with the goggles' own radio.",
+  "description": "Work in progress. The goggles' own radio receives a 10 MHz wfb-ng link; the Analog FPV mod must be installed and on, because its radio program is used. The onboard radio program (oipc_onboard, service/onboard/) is compiled for the goggles but has never run on them; neither has the rest of this mod. The air unit must transmit 10 MHz, MCS 1 to 4, without STBC and LDPC. A USB Wi-Fi adapter is the second way to receive: that C++ program (oipc_usb) is host-tested only against stubs and is not in build.bins because stock tinkerglass cannot produce it yet. Both radio programs feed one wfb-ng decryptor (oipc_rx) and RTP player (oipc_view).",
   "authors": [
     {
       "name": "wdunn001",
@@ -23,7 +23,10 @@
     "core.menu": "^1.0.0"
   },
   "capabilities": [
-    "alpha receive path skeleton; openipc_info reports version, oipc_session supervises radio and rx"
+    "restarts the goggles' O4 radio with the Analog FPV mod's receive program in its RAM while it runs, and with DJI's firmware afterwards",
+    "switches off the goggles' 2.4 GHz link to DJI's remotes while the onboard radio is used",
+    "shows the received picture over DJI's UI while there is one",
+    "keeps the ground station key you upload (gs.key) in the mod's data directory"
   ],
   "build": {
     "fetch": {
@@ -47,6 +50,26 @@
       "oipc_session": {
         "src": ["service/oipc_session.c", "service/oipc_settings.c", "service/oipc_wire.c"],
         "include": ["include"]
+      },
+      "oipc_onboard": {
+        "src": [
+          "service/oipc_onboard.c",
+          "service/oipc_onboard_fwd.c",
+          "service/oipc_wire.c",
+          "service/onboard/iq_cap_radio.c",
+          "service/onboard/iq_cap_safety.c",
+          "service/onboard/ofdm_fft_eq.c",
+          "service/onboard/ofdm_resample.c",
+          "service/onboard/ofdm_rx.c",
+          "service/onboard/ofdm_squelch.c",
+          "service/onboard/ofdm_tables.c",
+          "service/onboard/ofdm_viterbi.c",
+          "service/onboard/radio_guard.c",
+          "service/onboard/transport_sparrow2_sdr.c"
+        ],
+        "include": ["include", "service/onboard"],
+        "cflags": ["-O3", "-march=armv8.2-a+dotprod+fp16"],
+        "libs": ["m"]
       },
       "oipc_rx": {
         "src": [
@@ -84,7 +107,7 @@
   "menu": [
     {
       "label": "OpenIPC",
-      "subtitle": "Work in progress: not receiving yet (onboard unavailable)",
+      "subtitle": "Experimental: never run on goggles yet",
       "run": "oipc_session",
       "args": ["toggle"],
       "priority": 200,
@@ -106,10 +129,10 @@
     "source": {
       "type": "enum",
       "label": "Radio source",
-      "default": "usb",
-      "options": ["usb", "onboard"],
+      "default": "onboard",
+      "options": ["onboard", "usb"],
       "live": true,
-      "help": "Not receiving yet in this release. Onboard radio is unavailable; USB path is still bring-up work."
+      "help": "onboard: the goggles' own radio; needs the Analog FPV mod installed and on. usb: an RTL8812EU adapter, unavailable in this release."
     },
     "channel": {
       "type": "int",

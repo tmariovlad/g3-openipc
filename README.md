@@ -4,8 +4,8 @@ A [tinkerglass](https://github.com/tinkerglass-org/tinkerglass) mod to receive
 [OpenIPC](https://openipc.org) video ([wfb-ng](https://github.com/svpcom/wfb-ng))
 on DJI Goggles 3 (`zv902`, firmware `01.00.1600`).
 
-**Status: in progress. Parts are tested on a PC only; nothing has been built for
-or run on goggles, and the mod does not yet show video.**
+**Status: in progress. Parts are tested on a PC only; nothing has run on
+goggles, and nobody has seen a picture with it yet.**
 
 ## Two receive paths
 
@@ -14,28 +14,34 @@ A radio source is a program that sends wfb-ng forwarder datagrams (the
 chooses the source. Decoding and video output are shared.
 
 ```text
-A: RTL8812EU on USB-C -> openipc_usb (C++, devourer) ---+
-                                                        +-> openipc_rx (decrypt, FEC) -> RTP -> decoder -> screen
-B: onboard radio      -> capture and OFDM decode -------+
+A: onboard radio      -> oipc_onboard (capture, OFDM decode) -+
+                                                              +-> oipc_rx (decrypt, FEC) -> RTP -> oipc_view -> screen
+B: RTL8812EU on USB-C -> oipc_usb (C++, devourer) ------------+
 ```
 
-### A: USB adapter (first)
+### A: onboard radio (first, the default)
+
+- No adapter: the goggles' own radio receives. While it does, there is no O4
+  link; DJI's firmware is put back afterwards.
+- Reuses the capture and OFDM decoder of
+  [Tinkerglass-Mod-Falcon](https://github.com/djedenn/Tinkerglass-Mod-Falcon)
+  (AGPL-3.0-or-later), copied into `service/onboard/`.
+- Needs the Analog FPV mod of tinkerglass installed and on: its radio program is
+  loaded, and it knows whether an O4 aircraft is armed.
+- The air unit must transmit 10 MHz, MCS 1 to 4, long guard interval, without
+  STBC and LDPC. OpenIPC's defaults differ:
+  [docs/onboard-radio.md](docs/onboard-radio.md). **Unverified** with a real one.
+- What moving it onto the radio's DSP would take: [docs/onboard-dsp.md](docs/onboard-dsp.md).
+
+### B: USB adapter (optional, not built yet)
 
 - No kernel module and no change to the goggles' own radio.
 - [devourer](https://github.com/OpenIPC/devourer) is GPL-2.0, so it runs as a
   separate program and is never linked with AGPL or GPL-3.0 code.
+- stock tinkerglass cannot build C++: [docs/device-build.md](docs/device-build.md).
 - **Unproven:** that the goggles' USB port runs as a host with this adapter in a
   tinkerglass session, and powers it. `tools/usb_probe.sh` checks that on the
   goggles; see [docs/usb-probe.md](docs/usb-probe.md).
-
-### B: onboard radio (in parallel)
-
-- Reuses the capture and OFDM decoder of
-  [Tinkerglass-Mod-Falcon](https://github.com/djedenn/Tinkerglass-Mod-Falcon)
-  (AGPL-3.0-or-later), copied into `service/onboard/` and ported for host tests.
-- What moving it onto the radio's DSP would take: [docs/onboard-dsp.md](docs/onboard-dsp.md).
-- Falcon's receiver handles 10 MHz channels. **Unverified:** that a stock
-  OpenIPC air unit can transmit them.
 
 Neither path transmits: the mod has no transmit code yet. Radio start-up
 calibration may still emit RF, so keep antennas fitted. The receive key is

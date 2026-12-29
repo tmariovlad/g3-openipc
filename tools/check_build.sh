@@ -60,7 +60,7 @@ for name in ("devourer", "libusb"):
     assert ent.get("url", "").startswith("https://"), f"build.fetch.{name}.url must be https"
 
 bins = mod["build"]["bins"]
-required = ("openipc_info", "oipc_session", "oipc_rx", "oipc_view")
+required = ("openipc_info", "oipc_session", "oipc_onboard", "oipc_rx", "oipc_view")
 for b in required:
     assert b in bins, f"missing build.bins.{b}"
 
@@ -68,9 +68,11 @@ assert "oipc_usb" not in bins, (
     "oipc_usb must not be in build.bins: stock tinkerglass eb2565f9 compiles C only "
     "(see docs/device-build.md); declaring it breaks ./tg dev pack in CI"
 )
-assert "oipc_onboard" not in bins, (
-    "oipc_onboard must not be declared until its goggles build has been checked (see docs/device-build.md)"
-)
+assert "oipc_onboard" in bins, "oipc_onboard is the default source: it must be built"
+onb = bins["oipc_onboard"]
+on_disk = sorted("service/onboard/" + f for f in os.listdir(os.path.join(os.path.dirname(mod_path), "service/onboard"))
+                 if f.endswith(".c") and f != "ofdm_bench_main.c")
+assert on_disk == sorted(x for x in onb["src"] if x.startswith("service/onboard/")), "a source of service/onboard/ is not built"
 
 mod_dir = os.path.dirname(mod_path)
 for rel in ("usb/oipc_usb.cpp", "usb/oipc_usb_devourer.cpp"):
@@ -83,14 +85,10 @@ assert os.path.isfile(os.path.join(mod_dir, "service/oipc_onboard.c")), (
 
 desc = mod.get("description", "")
 assert re.search(
-    r"onboard radio program \(oipc_onboard, service/onboard/\) is tested on the host only;\s+"
-    r"it is not in build\.bins and has not been built for the goggles",
+    r"onboard radio program \(oipc_onboard, service/onboard/\) is compiled for the goggles but has never run on them",
     desc,
     re.I,
-), (
-    "description must state that oipc_onboard is tested on the host only "
-    "and has not been built for the goggles"
-)
+), "description must state that oipc_onboard has never run on goggles"
 
 for unit in bins.values():
     for src in unit["src"]:

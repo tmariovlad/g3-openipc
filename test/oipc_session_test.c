@@ -216,7 +216,7 @@ static void env_common(const char *fake_bin, const char *log_path)
     setenv("OIPC_SESSION_BACKOFF_MAX_MS", "400", 1);
     setenv("OIPC_SESSION_MIN_UPTIME_MS", "2000", 1);
     unsetenv("TG_CONFIG_FILE");
-    unsetenv("OIPC_SESSION_SOURCE");
+    setenv("OIPC_SESSION_SOURCE", "usb", 1); /* most cases are about the adapter */
     unsetenv("OIPC_SESSION_CODEC");
     unsetenv("OIPC_SESSION_FAKE_MODE");
     unsetenv("OIPC_SESSION_FAKE_EXIT");
@@ -903,6 +903,7 @@ static void test_stop_budget(const char *fake_bin, const char *stop_ms, const ch
     path_cat(log_path, sizeof log_path, g_case, "/run/stop.log");
     env_common(fake_bin, log_path);
     write_config(g_case, "source=onboard\n");
+    unsetenv("OIPC_SESSION_SOURCE");
     setenv("OIPC_SESSION_FAKE_MODE", "run", 1);
     setenv("OIPC_SESSION_FAKE_STOP_MS", stop_ms, 1);
     if (hanging_role != NULL) {

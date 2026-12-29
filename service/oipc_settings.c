@@ -42,7 +42,7 @@ void oipc_settings_defaults(oipc_settings *out)
     if (out == NULL) {
         return;
     }
-    out->source = OIPC_SETTINGS_SRC_USB;
+    out->source = OIPC_SETTINGS_SRC_ONBOARD;
     out->channel = OIPC_SETTINGS_CHANNEL_DEFAULT;
     out->width_mhz = OIPC_SETTINGS_WIDTH_DEFAULT;
     out->link_id = OIPC_SETTINGS_LINK_ID_DEFAULT;

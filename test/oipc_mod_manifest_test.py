@@ -14,7 +14,7 @@ MOD = ROOT / "mod.json"
 HDR = ROOT / "include" / "oipc_settings.h"
 
 C_DEFAULTS = {
-    "source": "usb",
+    "source": "onboard",
     "channel": 161,
     "width_mhz": "20",
     "link_id": 7669206,
@@ -22,7 +22,7 @@ C_DEFAULTS = {
 }
 
 ENUMS = {
-    "source": ["usb", "onboard"],
+    "source": ["onboard", "usb"],
     "width_mhz": ["10", "20", "40"],
     "codec": ["h265", "h264"],
 }
@@ -165,14 +165,11 @@ def main() -> int:
     bins = mod["build"]["bins"]["oipc_session"]["src"]
     assert "service/oipc_settings.c" in bins
 
-    subtitle = entry.get("subtitle", "")
-    assert "progress" in subtitle.lower() or "skeleton" in subtitle.lower()
+    # what the user reads before starting it: not proven on goggles, and what each source needs
+    assert re.search(r"never run on goggles", entry.get("subtitle", ""), re.I)
     help_src = cfg["source"].get("help", "")
-    assert (
-        "not available" in help_src.lower()
-        or "unavailable" in help_src.lower()
-        or "not ported" in help_src.lower()
-    )
+    assert re.search(r"analog fpv mod", help_src, re.I), "the onboard radio needs that mod installed and on"
+    assert re.search(r"usb.*unavailable", help_src, re.I), "oipc_usb is not in build.bins"
 
     print("oipc_mod_manifest_test: ok")
     return 0

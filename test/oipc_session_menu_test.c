@@ -378,7 +378,7 @@ static void test_usb_channel_and_link(const char *fake_bin)
     case_begin("usb_cfg");
     path_cat(log_path, sizeof log_path, g_case, "/run/sup.log");
     env_common(fake_bin, log_path);
-    write_config("channel=149\nwidth_mhz=40\nlink_id=12345\n");
+    write_config("source=usb\nchannel=149\nwidth_mhz=40\nlink_id=12345\n");
     path_cat(usb_root, sizeof usb_root, g_case, "/sys/bus/usb/devices");
     setup_sysfs(usb_root);
 
@@ -399,7 +399,7 @@ static void test_usb_channel_and_link(const char *fake_bin)
     assert(waitpid(sup, NULL, 0) == sup);
 }
 
-static void test_onboard_forces_10mhz(const char *fake_bin)
+static void test_onboard_forces_10mhz(const char *fake_bin, const char *config)
 {
     char log_path[OIPC_TEST_PATH];
     char onb_log_path[OIPC_TEST_PATH];
@@ -409,7 +409,7 @@ static void test_onboard_forces_10mhz(const char *fake_bin)
     case_begin("onb_width");
     path_cat(log_path, sizeof log_path, g_case, "/run/sup.log");
     env_common(fake_bin, log_path);
-    write_config("source=onboard\nwidth_mhz=40\nchannel=36\n");
+    write_config(config);
 
     sup = start_supervisor();
     wait_pid("onboard", 8000);
@@ -435,7 +435,7 @@ static void test_menu_toggle_start_stop(const char *fake_bin)
     case_begin("toggle");
     path_cat(log_path, sizeof log_path, g_case, "/run/sup.log");
     env_common(fake_bin, log_path);
-    write_config("channel=36\n");
+    write_config("source=usb\nchannel=36\n");
     path_cat(usb_root, sizeof usb_root, g_case, "/sys/bus/usb/devices");
     setup_sysfs(usb_root);
 
@@ -483,7 +483,7 @@ static void test_menu_supervisor_identity(const char *fake_bin)
     case_begin("sup_id");
     path_cat(log_path, sizeof log_path, g_case, "/run/sup.log");
     env_common(fake_bin, log_path);
-    write_config("channel=36\n");
+    write_config("source=usb\nchannel=36\n");
     path_cat(usb_root, sizeof usb_root, g_case, "/sys/bus/usb/devices");
     setup_sysfs(usb_root);
 
@@ -520,7 +520,7 @@ static void test_menu_stale_pid_not_killed(const char *fake_bin)
     case_begin("stale_pid");
     path_cat(log_path, sizeof log_path, g_case, "/run/sup.log");
     env_common(fake_bin, log_path);
-    write_config("channel=36\n");
+    write_config("source=usb\nchannel=36\n");
     path_cat(usb_root, sizeof usb_root, g_case, "/sys/bus/usb/devices");
     setup_sysfs(usb_root);
 
@@ -564,7 +564,7 @@ static void test_radio_settings_restart(const char *fake_bin)
     setenv("OIPC_SESSION_BACKOFF_BASE_MS", "6000", 1);
     setenv("OIPC_SESSION_BACKOFF_MAX_MS", "30000", 1);
     setenv("OIPC_SESSION_FAKE_IGNORE_TERM_ROLE", "usb", 1);
-    write_config("channel=36\nwidth_mhz=20\nlink_id=1\n");
+    write_config("source=usb\nchannel=36\nwidth_mhz=20\nlink_id=1\n");
     path_cat(usb_root, sizeof usb_root, g_case, "/sys/bus/usb/devices");
     setup_sysfs(usb_root);
 
@@ -576,7 +576,7 @@ static void test_radio_settings_restart(const char *fake_bin)
     assert(first_usb > 0 && first_rx > 0);
 
     restart_begin = now_ms();
-    write_config("channel=149\nwidth_mhz=40\nlink_id=999\n");
+    write_config("source=usb\nchannel=149\nwidth_mhz=40\nlink_id=999\n");
 
     path_cat(usb_log_path, sizeof usb_log_path, g_case, "/run/child_usb.log");
     for (int i = 0; i < 200; i++) {
@@ -627,7 +627,7 @@ static void test_invalid_channel_default(const char *fake_bin)
     case_begin("bad_ch");
     path_cat(log_path, sizeof log_path, g_case, "/run/sup.log");
     env_common(fake_bin, log_path);
-    write_config("channel=12\n");
+    write_config("source=usb\nchannel=12\n");
     path_cat(usb_root, sizeof usb_root, g_case, "/sys/bus/usb/devices");
     setup_sysfs(usb_root);
 
@@ -652,7 +652,8 @@ int main(int argc, char **argv)
     g_cleanup_armed = 1;
     test_usb_width_10_maps_to_20(argv[1]);
     test_usb_channel_and_link(argv[1]);
-    test_onboard_forces_10mhz(argv[1]);
+    test_onboard_forces_10mhz(argv[1], "source=onboard\nwidth_mhz=40\nchannel=36\n");
+    test_onboard_forces_10mhz(argv[1], "width_mhz=40\n"); /* the source nobody chose */
     test_menu_toggle_start_stop(argv[1]);
     test_menu_supervisor_identity(argv[1]);
     test_menu_stale_pid_not_killed(argv[1]);

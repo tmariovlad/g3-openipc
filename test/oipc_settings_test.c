@@ -110,7 +110,7 @@ static void test_load_invalid_ignored(void)
         "codec=vp9\n";
 
     oipc_settings_load(&s, cfg, NULL);
-    assert(s.source == OIPC_SETTINGS_SRC_USB);
+    assert(s.source == OIPC_SETTINGS_SRC_ONBOARD);
     assert(s.channel == OIPC_SETTINGS_CHANNEL_DEFAULT);
     assert(s.width_mhz == OIPC_SETTINGS_WIDTH_DEFAULT);
     assert(s.link_id == OIPC_SETTINGS_LINK_ID_DEFAULT);
@@ -133,7 +133,7 @@ static void test_defaults_match_manifest(void)
     oipc_settings s;
 
     oipc_settings_defaults(&s);
-    assert(s.source == OIPC_SETTINGS_SRC_USB);
+    assert(s.source == OIPC_SETTINGS_SRC_ONBOARD);
     assert(s.channel == 161);
     assert(s.width_mhz == 20);
     assert(s.link_id == 7669206u);

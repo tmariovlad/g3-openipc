@@ -1,8 +1,8 @@
 # Device build (tinkerglass NDK)
 
-This mod’s `mod.json` declares the C NDK programs (`openipc_info`, `oipc_session`, `oipc_rx`,
-`oipc_view`). `oipc_usb` (USB adapter source under `usb/`) and `oipc_onboard` (onboard radio,
-`service/oipc_onboard.c`) are deliberately not in `build.bins` yet (below). Host tests compile, link,
+This mod’s `mod.json` declares the C NDK programs (`openipc_info`, `oipc_session`, `oipc_onboard`,
+`oipc_rx`, `oipc_view`). `oipc_usb` (USB adapter source under `usb/`) is deliberately not in
+`build.bins` yet (below). Host tests compile, link,
 and exercise the C stack and manifest on the build host; goggles binaries need the Android NDK via
 `./tg dev pack` (tinkerglass SDK pinned in CI).
 
@@ -41,9 +41,13 @@ Sources are **not** committed here; see `THIRD-PARTY-NOTICES`.
 
 ## `oipc_onboard`
 
-`service/oipc_onboard.c` is C and is built and tested on the host by `test/lane-o-onb-wfb.sh`. It is
-**not declared** in `build.bins` because its goggles build has not been checked: the host tests do not
-compile the `__ANDROID__` parts of `service/onboard/`.
+`service/oipc_onboard.c` with `service/onboard/` is C and is declared in `build.bins`. The host tests
+(`test/lane-o-onb-*.sh`) do not compile its `__ANDROID__` parts: only an NDK build does. It is built
+for the goggles' processor (`-march=armv8.2-a+dotprod+fp16`); the host checks leave that flag out.
+
+It needs the Analog FPV mod installed and on: it loads that mod's `radio_hook.bin`, and that mod says
+whether an O4 aircraft is armed. Without it the program ends before it touches the radio, so a first
+test of the picture alone (`oipc_view` fed with RTP on loopback port 5600) is safe with this package.
 
 ## Checking a release
 
@@ -59,6 +63,6 @@ bash tools/check_build.sh out/mod-pack/openipc/files/mods/openipc/bin/*
 - Whether the mod fits the 3 MiB code budget together on goggles.
 - `oipc_view` / `video_out` against real `libvdec` / `libgui` on device (host tests use fakes).
 - Full `oipc_usb` link with devourer + libusb and USB host mode on hardware.
-- `oipc_onboard`, including the `__ANDROID__` capture code in `service/onboard/` (not declared).
+- The `__ANDROID__` capture code of `oipc_onboard` on a real radio.
 
 No release or publishing workflow is added; CI runs host tests and reusable `mod-build` only.

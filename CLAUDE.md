@@ -8,7 +8,7 @@ The hard rules, the directory layout and the test prerequisites are in [AGENTS.m
 
 ## What this is
 
-A tinkerglass mod that receives OpenIPC (wfb-ng) video on DJI Goggles 3. Nothing has been built for or run on
+A tinkerglass mod that receives OpenIPC (wfb-ng) video on DJI Goggles 3. Nothing has run on
 goggles yet: every result in this repository comes from host tests or a simulator. Keep that distinction in code
 comments and docs, which mark claims as verified or unverified.
 
@@ -58,8 +58,9 @@ oipc_onboard  (service/onboard/)    --+    wrxfwd_t     decrypt,    RTP         
 - **`oipc_view`** goes `oipc_rtp` (RTP to Annex-B) -> `oipc_video` -> `video_out`, which `dlopen`s the DJI vendor
   libraries at run time. Host tests replace them through `test/oipc_video_hal_fake.c`, so the vendor ABI is untested.
 - **`service/onboard/`** is a 10 MHz OFDM receiver copied from Tinkerglass-Mod-Falcon. Its capture code has safety
-  guards (armed check, service lock, temperature watchdog, a guardian process that restores the stock radio). Do not
-  remove or bypass them.
+  guards (armed check, locks, temperature watchdog, a guardian process that restores the stock radio), decided in
+  `radio_guard.c` and tested by `lane-o-onb-guard.sh`. Do not remove or bypass them. The radio is restored only by the
+  guardian: never add a second place that resets it. It needs the Analog mod installed and on (radio hook, armed state).
 
 Test vectors are generated on every run and never stored: `tools/make_vectors.sh` runs the real `wfb_tx` in debug
 mode behind `tools/run_wfb_tx_guard.sh`, and `tools/make_ofdm_vectors.py` turns those packets into radio samples.
@@ -72,11 +73,12 @@ mode behind `tools/run_wfb_tx_guard.sh`, and `tools/make_ofdm_vectors.py` turns 
 - **Settings live in several places:** `config` in `mod.json`, `include/oipc_settings.h`, `service/oipc_settings.c`, and
   the expected values in `test/oipc_mod_manifest_test.py`, which checks `mod.json` against the header.
 - **`mod.json` is under test.** `tools/check_build.sh` and `test/mod_build_manifest.py` both require a fixed phrase in
-  its `description` and require that `oipc_usb` and `oipc_onboard` are absent from `build.bins`. One `.cpp` entry
-  there breaks the whole device build, because the tinkerglass builder compiles only C.
-- **`oipc_onboard` exists, although some text says it does not.** `service/oipc_onboard.c` is on `main` and
-  `test/lane-o-onb-wfb.sh` builds and tests it. `docs/device-build.md`, the `mod.json` description and the two checks
-  above still say otherwise; update them together.
+  its `description` ("has never run on them", to be changed after the first run on goggles), require `oipc_onboard` with
+  every source of `service/onboard/` in `build.bins`, and require that `oipc_usb` is absent. One `.cpp` entry there breaks
+  the whole device build, because the tinkerglass builder compiles only C.
+- **The host tests do not compile `__ANDROID__` code** (`service/onboard/iq_cap_radio.c`, parts of
+  `transport_sparrow2_sdr.c`). Cross-compile with an NDK after every change there. Decisions that can be tested belong in
+  `radio_guard.c` or `iq_cap_safety.c`.
 - **`oipc_onboard` rejects channels below 94.** It accepts only 5470-5969 MHz; the setting allows 36 and up, for USB.
   The defaults, channel 161 and link ID 7669206, are OpenIPC's. The width is always 10 MHz for onboard, and USB turns 10 into 20.
 - Nothing transmits yet: `host-tests.sh` fails if a transmit call name (such as `pcap_inject` or `AF_PACKET`) appears anywhere in `service/`,
