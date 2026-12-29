@@ -28,7 +28,7 @@ static int failures;
 struct view_args {
     int argc;
     char **argv;
-    int rc;
+    volatile int rc;
 };
 
 static void expect(int cond, const char *msg)
@@ -494,7 +494,7 @@ static void test_sigterm_busy_rx_releases_lease(void)
     }
 
     wait_view_ready();
-    expect(access(run_root.hide, F_OK) == 0, "gui_hide lease exists");
+    expect(access(run_root.hide, F_OK) != 0, "the goggles' interface stays until there is a picture");
 
     flood.port = port;
     flood.stop = 0;
@@ -509,6 +509,18 @@ static void test_sigterm_busy_rx_releases_lease(void)
         return;
     }
     usleep(150000);
+    expect(access(run_root.hide, F_OK) == 0, "gui_hide lease exists");
+    {
+        char line[64] = "";
+        FILE *f = fopen(run_root.hide, "r");
+
+        /* alpha 0 would also keep the buttons from the menus of the goggles */
+        expect(f != NULL && fgets(line, sizeof line, f) != NULL && strstr(line, "alpha=255") != NULL,
+               "menus are drawn over the video");
+        if (f != NULL) {
+            fclose(f);
+        }
+    }
 
     t0 = mono_us();
     expect(kill(getpid(), SIGTERM) == 0, "sigterm self");
@@ -578,6 +590,61 @@ static void test_runtime_error_exit_code(void)
     expect(va.rc == 1, "recv error returns non-zero");
 }
 
+static void test_size_change_ends_view(void)
+{
+    static const char *const sps_hex[] = {
+        "420101016000000300900000030000030078a00280802d165959a4932bc05a020000030002000003007810",
+        "42010101600000030090000003000003007ba003c08010e596566924caf0168080000003008000001e04"};
+    const int port = 37660;
+    char port_s[16];
+    pthread_t th;
+    struct view_args va;
+    char a0[] = "oipc_view";
+    char a1[] = "-p";
+    char a3[] = "-c";
+    char a4[] = "h265";
+    char *argv[] = {a0, a1, port_s, a3, a4, NULL};
+
+    oipc_video_hal_fake_reset();
+    setenv("OIPC_VIEW_HIDE_GUI", "0", 1);
+    setenv("OIPC_VIEW_SILENCE_MS", "5000", 1);
+    (void)snprintf(port_s, sizeof port_s, "%d", port);
+    va.argc = 5;
+    va.argv = argv;
+    va.rc = -1;
+    expect(pthread_create(&th, NULL, view_thread, &va) == 0, "pthread view size");
+    wait_view_ready();
+    for (unsigned i = 0; i < 2; i++) {
+        static const uint8_t vps[] = {0x40, 0x01, 0x0c, 0x01};
+        static const uint8_t pps[] = {0x44, 0x01, 0xc0, 0x00};
+        static const uint8_t idr[] = {0x26, 0x01, 0xaf, 0x09};
+        uint8_t sps[64];
+        size_t n = 0;
+        unsigned b;
+
+        for (const char *p = sps_hex[i]; sscanf(p, "%2x", &b) == 1; p += 2) {
+            sps[n++] = (uint8_t)b;
+        }
+        const uint8_t *nals[] = {vps, sps, pps, idr};
+        const size_t lens[] = {sizeof vps, n, sizeof pps, sizeof idr};
+        for (unsigned k = 0; k < 4; k++) {
+            uint8_t rtp[128];
+            const size_t len = make_rtp(rtp, (uint16_t)(1u + 4u * i + k), 100u + 3000u * i, k == 3, nals[k], lens[k]);
+
+            expect(udp_send_rtp(port, rtp, len) == 0, "size rtp");
+        }
+        usleep(200000);
+    }
+    /* without a stop: the session starts it again for the new size */
+    for (int i = 0; i < 200 && va.rc == -1; i++) {
+        usleep(10000);
+    }
+    expect(va.rc == 0, "a size change ends the program, and is not an error");
+    oipc_view_stop();
+    expect(pthread_join(th, NULL) == 0, "join view size");
+    expect(oipc_video_hal_fake_submit_count() == 1u, "only the first size reached the decoder");
+}
+
 int main(void)
 {
     alarm(180);
@@ -587,6 +654,7 @@ int main(void)
     test_silence_reset_requires_key();
     test_sigterm_busy_rx_releases_lease();
     test_runtime_error_exit_code();
+    test_size_change_ends_view();
     if (failures) {
         fprintf(stderr, "oipc_view_test: %d failure(s)\n", failures);
         return 1;

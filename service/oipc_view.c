@@ -23,9 +23,10 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 
-#define OIPC_VIEW_WIDTH  1920
-#define OIPC_VIEW_HEIGHT 1080
-
+/* oipc_rx already puts the packets in order; a longer wait only adds delay after a loss. */
+#define OIPC_VIEW_REORDER 8u
+/* What comes in while the decoder opens or has no free buffer: over a second at 8 Mbit/s. */
+#define OIPC_VIEW_SOCKET_BUF (1 << 20)
 #define OIPC_VIEW_POLL_MS 250
 #define OIPC_VIEW_RX_BUF   4096u
 
@@ -98,11 +99,13 @@ static int open_listen_socket(int port)
 {
     int fd;
     struct sockaddr_in addr;
+    int buf = OIPC_VIEW_SOCKET_BUF;
 
     fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_UDP);
     if (fd < 0) {
         return -1;
     }
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof buf);
     memset(&addr, 0, sizeof addr);
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)port);
@@ -188,7 +191,7 @@ static int run_loop(int port, enum oipc_rtp_codec codec)
         return 1;
     }
 
-    pipe = oipc_video_create(codec, OIPC_VIEW_WIDTH, OIPC_VIEW_HEIGHT, hide_gui_cfg(), 0);
+    pipe = oipc_video_create(codec, 0, 0, hide_gui_cfg(), OIPC_VIEW_REORDER);
     if (!pipe) {
         fprintf(stderr, "oipc_view: video pipeline unavailable\n");
         close(fd);
@@ -263,6 +266,18 @@ static int run_loop(int port, enum oipc_rtp_codec codec)
             (void)oipc_video_rtp_input(pipe, buf, (size_t)n);
             last_rx_us = mono_us();
             had_rx = 1;
+            if (oipc_video_state(pipe) != OIPC_VIDEO_RUNNING) {
+                break;
+            }
+        }
+        if (oipc_video_state(pipe) == OIPC_VIDEO_SIZE_CHANGED) {
+            fprintf(stderr, "oipc_view: the picture size changed, ending to start again\n");
+            break;
+        }
+        if (oipc_video_state(pipe) == OIPC_VIDEO_NO_DECODER) {
+            fprintf(stderr, "oipc_view: video decoder unavailable\n");
+            exit_code = 1;
+            break;
         }
     }
 

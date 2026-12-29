@@ -27,6 +27,8 @@ tinkerglass-mod-fpvos (derived C sources)
   service/video_out.c, service/panel_out.c, service/fpvos_enlarge.c, include/video_out.h,
   include/panel_out.h, include/fpvos_enlarge.h, include/fpvos_panel.h, include/fpvos_hz.h,
   and include/fpvos_sps.h: adapted for g3-openipc. AGPL-3.0-or-later.
+  service/video_out.c also has the change of upstream commit e9209453 (the enlarge
+  buffer that has been free longest).
 
   include/fpvos_lead.h comes from the same fpvos commit above; that file documents
   that its LEAD logic is a C adaptation of kestrel-gnd display/lead_lock.hpp,

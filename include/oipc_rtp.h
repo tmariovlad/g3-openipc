@@ -24,6 +24,18 @@ struct oipc_rtp_cfg {
     void *on_ctx;
     /* RTP sequence reorder window (1..256). Default 64 when zero. */
     unsigned reorder_depth;
+    /*
+     * Damaged pictures are never passed on. 0: after one, nothing is until the
+     * next keyframe. N: the pictures after it are, and only N damaged ones in a
+     * row wait for a keyframe. Without periodic keyframes (intra refresh) 0 would
+     * stop the video for good at the first loss.
+     */
+    unsigned damaged_run_max;
+    /*
+     * Go on without a keyframe after this many whole pictures were held back
+     * waiting for one, with the parameter sets in front. 0: wait for ever.
+     */
+    unsigned keyframe_wait_max;
 };
 
 struct oipc_rtp;
@@ -38,6 +50,9 @@ void oipc_rtp_destroy(struct oipc_rtp *rtp);
  * is updated to wait for the next keyframe.
  */
 int oipc_rtp_input(struct oipc_rtp *rtp, const uint8_t *pkt, size_t len);
+
+/* The picture passed on last could not be decoded: counts as a damaged one. May be called from on_access_unit. */
+void oipc_rtp_picture_lost(struct oipc_rtp *rtp);
 
 /* Clears in-flight frames and reorder state; keeps learned parameter sets. */
 void oipc_rtp_reset(struct oipc_rtp *rtp);

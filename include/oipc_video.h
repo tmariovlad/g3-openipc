@@ -11,11 +11,22 @@ extern "C" {
 
 struct oipc_video;
 
+enum oipc_video_state {
+    OIPC_VIDEO_RUNNING = 0,
+    OIPC_VIDEO_SIZE_CHANGED = 1,
+    OIPC_VIDEO_NO_DECODER = 2,
+};
+
 /*
  * RTP depacketiser feeding whole-picture Annex-B access units into the
  * hardware video_out path (VC8000D + VIDEO0). hide_gui: acquire
  * core.display gui_hide lease. Reorder depth matches oipc_rtp
  * (0 => default 64).
+ *
+ * width 0: the decoder is opened by the first picture that says its size, so
+ * until then the goggles' own interface stays. The decoder cannot be opened a
+ * second time in one process: when the size changes, the state says so and the
+ * caller has to end.
  *
  * Strip mode is not wired through this glue: it never calls
  * fpvos_video_submit_strip(), and always opens video_out in whole-picture mode.
@@ -30,7 +41,14 @@ struct oipc_video *oipc_video_create(enum oipc_rtp_codec codec, int width, int h
                                    unsigned reorder_depth);
 void oipc_video_destroy(struct oipc_video *v);
 
+/* NULL until the decoder is open. */
 struct fpvos_video_out *oipc_video_decoder(struct oipc_video *v);
+
+enum oipc_video_state oipc_video_state(const struct oipc_video *v);
+/* The size the decoder was opened with; 0 while there is none. */
+int oipc_video_size(const struct oipc_video *v, int *width, int *height);
+/* Pictures the decoder did not take. */
+unsigned oipc_video_refused(const struct oipc_video *v);
 
 int oipc_video_rtp_input(struct oipc_video *v, const uint8_t *pkt, size_t len);
 void oipc_video_rtp_reset(struct oipc_video *v);

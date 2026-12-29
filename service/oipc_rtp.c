@@ -37,6 +37,10 @@ struct oipc_rtp {
     void (*on_access_unit)(void *, const uint8_t *, size_t, int);
     void *on_ctx;
     unsigned reorder_depth;
+    unsigned damaged_run_max;
+    unsigned damaged_run;
+    unsigned keyframe_wait_max;
+    unsigned keyframe_waited;
 
     int have_seq;
     uint16_t next_seq;
@@ -620,10 +624,26 @@ static void clear_frame(struct oipc_rtp *r)
     r->fu_active = 0;
 }
 
+static void note_damaged_picture(struct oipc_rtp *r)
+{
+    r->damaged_run++;
+    if (!r->wait_keyframe && r->damaged_run >= r->damaged_run_max) {
+        r->wait_keyframe = 1;
+        r->keyframe_waited = 0;
+    }
+}
+
+static int ps_complete(const struct oipc_rtp *r)
+{
+    return r->ps_slot_len[0] && r->ps_slot_len[1] && (r->codec == OIPC_RTP_H264 || r->ps_slot_len[2]);
+}
+
 static void emit_au(struct oipc_rtp *r, int keyframe, int damaged)
 {
+    int without_keyframe = 0;
+
     if (damaged) {
-        r->wait_keyframe = 1;
+        note_damaged_picture(r);
         RTP_HIT(emit_damaged);
         return;
     }
@@ -631,7 +651,10 @@ static void emit_au(struct oipc_rtp *r, int keyframe, int damaged)
         return;
     }
     if (r->wait_keyframe && !keyframe) {
-        return;
+        if (r->keyframe_wait_max == 0u || !ps_complete(r) || ++r->keyframe_waited < r->keyframe_wait_max) {
+            return;
+        }
+        without_keyframe = 1;
     }
     if (keyframe && r->strict_key_slice && !au_first_vcl_slice_ok(r)) {
         r->wait_keyframe = 1;
@@ -644,7 +667,7 @@ static void emit_au(struct oipc_rtp *r, int keyframe, int damaged)
     int need_ps = 0;
     int is_h265 = r->codec == OIPC_RTP_H265;
     size_t ps_bytes = ps_cache_bytes(r, is_h265);
-    if (keyframe && ps_bytes) {
+    if ((keyframe || without_keyframe) && ps_bytes) {
         if (r->codec == OIPC_RTP_H264) {
             need_ps = !au_has_h264_ps(r->au, r->au_len);
         } else {
@@ -675,6 +698,8 @@ static void emit_au(struct oipc_rtp *r, int keyframe, int damaged)
     }
 
     r->wait_keyframe = 0;
+    r->keyframe_waited = 0;
+    r->damaged_run = 0;
     if (keyframe) {
         r->strict_key_slice = 0;
     }
@@ -971,6 +996,8 @@ struct oipc_rtp *oipc_rtp_create(const struct oipc_rtp_cfg *cfg)
     r->on_access_unit = cfg->on_access_unit;
     r->on_ctx = cfg->on_ctx;
     r->reorder_depth = depth;
+    r->damaged_run_max = cfg->damaged_run_max;
+    r->keyframe_wait_max = cfg->keyframe_wait_max;
     r->reorder = calloc(depth, sizeof *r->reorder);
     if (!r->reorder) {
         oipc_rtp_destroy(r);
@@ -991,6 +1018,13 @@ void oipc_rtp_destroy(struct oipc_rtp *rtp)
     free(rtp);
 }
 
+void oipc_rtp_picture_lost(struct oipc_rtp *rtp)
+{
+    if (rtp) {
+        note_damaged_picture(rtp);
+    }
+}
+
 void oipc_rtp_reset(struct oipc_rtp *rtp)
 {
     if (!rtp) {
@@ -1001,6 +1035,8 @@ void oipc_rtp_reset(struct oipc_rtp *rtp)
     rtp->reorder_count = 0;
     rtp->have_seq = 0;
     rtp->wait_keyframe = 1;
+    rtp->keyframe_waited = 0;
+    rtp->damaged_run = 0;
     rtp->strict_key_slice = 1;
     rtp->fu_active = 0;
     rtp->pending_gap = 0;
