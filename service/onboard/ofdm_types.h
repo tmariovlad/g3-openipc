@@ -98,7 +98,7 @@ typedef struct {
     uint64_t service_bad;
     uint64_t fcs_ok;
     uint64_t fcs_bad;
-    uint64_t fcs_bad_salvaged; /* CRC16-validated SBI subblocks salvaged from fcs_bad MPDUs */
+    uint64_t fcs_bad_salvaged; /* unused (Falcon salvage removed); always zero */
     uint64_t hdd_retries;
     uint64_t hdd_skipped;    /* H_dd 2nd-pass decodes skipped by CPU-load guard */
     uint64_t clip_events;    /* squelch blocks observing near-full-scale I/Q (peak >= 120) */

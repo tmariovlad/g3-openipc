@@ -26,15 +26,6 @@ static uint32_t crc32_ieee(const uint8_t *data, size_t len)
     return ~crc;
 }
 
-int ofdm_check_falcon_mac_hdr(const uint8_t *psdu, size_t len)
-{
-    if (!psdu || len < 24u) return 0;
-    if (psdu[0] != OFDM_FALCON_FC0 || (psdu[1] & 0x04u) != 0) return 0;
-    if (memcmp(psdu + 10, g_ofdm_falcon_sa, 6u) != 0) return 0;
-    if (memcmp(psdu + 16, g_ofdm_falcon_sa, 6u) != 0) return 0;
-    return 1;
-}
-
 int ofdm_check_fcs32(const uint8_t *psdu, size_t len)
 {
     if (!psdu || len < 4u) return 0;
@@ -65,7 +56,6 @@ void ofdm_stats_merge(ofdm_stage_stats_t *dst, const ofdm_stage_stats_t *src)
     dst->service_bad     += src->service_bad;
     dst->fcs_ok          += src->fcs_ok;
     dst->fcs_bad         += src->fcs_bad;
-    dst->fcs_bad_salvaged += src->fcs_bad_salvaged;
     dst->hdd_retries     += src->hdd_retries;
     dst->hdd_skipped     += src->hdd_skipped;
     dst->clip_events     += src->clip_events;

@@ -11,9 +11,11 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -227,6 +229,7 @@ static void test_gapless_gain_msg_bytes(void)
 
 int main(void)
 {
+    alarm(600);
     test_fw_guards_all_10();
     test_clamps_and_sizes();
     test_preflight_guards();

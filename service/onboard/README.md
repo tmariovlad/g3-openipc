@@ -15,10 +15,20 @@ commit `6511e516c225375950d3e0d9d5ceb6f2df4fd497`
   `ofdm_types.h` and `oipc_onboard.h`). No MAC-address or Falcon sub-block
   filtering remains.
 - Disabled early Viterbi MAC abort and Falcon SBI salvage on `fcs_bad` frames.
-- `transport_sparrow2_sdr.c` now preserves MPDU metadata through the optional
-  `falcon_rx_transport_opts_t::onboard_frame_cb` callback and queues every
-  good-FCS PSDU for `read()`. Host FIQ1 replay via `FALCON_SPARROW2_IQ_FILE`
-  is covered by `test/onboard/test_transport_sparrow2.c`.
+- `transport_sparrow2_sdr.c` preserves MPDU metadata through
+  `falcon_rx_transport_opts_t::onboard_frame_cb` and queues good-FCS PSDUs for
+  `read()`. The optional callback runs serially, in the same burst sequence
+  order as `read()`, from the reorder/output path under `o_mu` (never from
+  parallel OFDM workers). Host FIQ1 replay via `FALCON_SPARROW2_IQ_FILE` is
+  covered by `test/onboard/test_transport_sparrow2.c`.
+- **Delivery limits:** not every decoded frame reaches `read()` or the callback.
+  HT MCS outside 1–4 and PSDUs longer than 2048 bytes are rejected in the OFDM
+  decoder. On the goggles, bursts are dropped when the 48-slot burst queue is
+  full (real-time path). After decode, bursts that arrive too late for the
+  48-slot reorder window or after a hold timeout are discarded; the 64-slot
+  output queue drops the oldest entry when full (`o_drops`).
+- Added `ofdm_bench_main.c` for host offline replay benchmarking (not linked into
+  the goggles service).
 - Safety guards, temperature watchdog, flying/service.lock preflight, guardian
   restore of stock radio, and receive-only hook usage are unchanged.
 - Host tests: `test/lane-o-onb-port.sh` (unit tests, `iq_cap_safety`, synthetic

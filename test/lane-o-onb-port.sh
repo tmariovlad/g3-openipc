@@ -63,16 +63,18 @@ require_gt_zero() {
 }
 check_delivery_output() {
   local out="$1" want="$2" want_bytes="$3" label="$4"
-  local fcs_ok delivered bytes meta_missing snr_min
+  local fcs_ok delivered bytes meta_missing snr_min payload_bad
   fcs_ok="$(kv_get_num "$out" "fcs_ok")"
   delivered="$(kv_get_num "$out" "mpdu_delivered")"
   bytes="$(kv_get_num "$out" "bytes")"
   meta_missing="$(kv_get_num "$out" "meta_missing")"
+  payload_bad="$(kv_get_num "$out" "payload_bad")"
   snr_min="$(kv_get_num "$out" "snr_min_x10")"
   require_eq "$fcs_ok" "$want" "$label fcs_ok"
   require_eq "$delivered" "$want" "$label mpdu_delivered"
   require_eq "$bytes" "$want_bytes" "$label delivered bytes"
   require_eq "${meta_missing:-0}" "0" "$label metadata callback missing"
+  require_eq "${payload_bad:-0}" "0" "$label payload bytes mismatch"
   require_gt_zero "${snr_min:-0}" "$label snr_min_x10 should be non-zero"
 }
 check_ht_meta() {
@@ -150,13 +152,13 @@ cc -std=gnu11 -Wall -Wextra -Werror "${SAN[@]}" \
 "$work/onboard_iq_cap_tests"
 
 cc -std=gnu11 -Wall -Wextra -Werror "${SAN[@]}" \
-  -I"$ONB" \
+  -I"$ONB" -I"$ROOT/test/onboard" \
   "${OFDM_SRCS[@]}" \
   "$ONB/ofdm_bench_main.c" \
   -lm -lpthread -o "$work/onboard_ofdm_bench_san"
 
 cc -std=gnu11 -Wall -Wextra -Werror "${SAN[@]}" \
-  -I"$ONB" \
+  -I"$ONB" -I"$ROOT/test/onboard" \
   "${OFDM_SRCS[@]}" \
   "$ONB/iq_cap_safety.c" \
   "$ONB/transport_sparrow2_sdr.c" \

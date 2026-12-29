@@ -46,7 +46,7 @@ typedef struct {
     int agc_set;           /* sparrow2_sdr: 1 if agc_en explicitly provided */
     int ant_sel;           /* sparrow2_sdr: -1 = auto, 0..3 = manual antenna lock */
     int ant_set;           /* sparrow2_sdr: 1 if ant_sel explicitly provided */
-    oipc_onboard_frame_cb onboard_frame_cb;   /* optional per-MPDU metadata callback */
+    oipc_onboard_frame_cb onboard_frame_cb;   /* optional; serial in-order with read() */
     void *onboard_frame_user;                 /* user pointer for onboard_frame_cb */
 } falcon_rx_transport_opts_t;
 
@@ -57,7 +57,7 @@ typedef struct {
     uint64_t bursts;
     uint64_t fcs_ok;
     uint64_t fcs_bad;
-    uint64_t fcs_bad_salvaged;
+    uint64_t fcs_bad_salvaged; /* always 0 (Falcon salvage removed) */
     uint64_t mrc_retries;
     uint64_t mrc_recovered;
     uint64_t hdd_skipped;    /* H_dd 2nd passes skipped by the CPU-load guard */

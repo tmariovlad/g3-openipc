@@ -15,6 +15,8 @@
 extern "C" {
 #endif
 
+/* Invoked serially in burst sequence order (same as transport read()), from the
+ * reorder/output path; not from parallel OFDM worker threads. */
 typedef void (*oipc_onboard_frame_cb)(const uint8_t *psdu, size_t len,
                                       const ofdm_pkt_meta_t *meta, void *user);
 

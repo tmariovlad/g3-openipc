@@ -8,9 +8,11 @@
 #include "ofdm_types.h"
 #include <assert.h>
 #include <math.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -459,14 +461,14 @@ static void test_viterbi_r12_ex_early_mac_abort(void)
     psdu[0] = 0x80;
     size_t n_info = 0;
     encode_r12_frame(psdu, psdu_len, 0x2Du, llr, &n_info);
-    assert(ofdm_viterbi_decode_r12_ex(llr, n_info, dec, out, 1, 0) == 0);
+    assert(ofdm_viterbi_decode_r12_ex(llr, n_info, dec, out, 1) == 0);
 
     psdu[0] = 0x08;
     psdu[10] = 0x12;
     psdu[24] = 0xAB;
     psdu[psdu_len - 1] = 0xCD;
     encode_r12_frame(psdu, psdu_len, 0x2Du, llr, &n_info);
-    assert(ofdm_viterbi_decode_r12_ex(llr, n_info, dec, out, 1, 1) == 0);
+    assert(ofdm_viterbi_decode_r12_ex(llr, n_info, dec, out, 1) == 0);
     uint8_t seed = 0;
     assert(ofdm_descramble_and_pack(out, psdu_len, packed, &seed) == 0);
     assert(seed == 0x2Du && memcmp(packed, psdu, psdu_len) == 0);
@@ -610,19 +612,19 @@ static void test_viterbi_early_mac_abort(void)
     psdu[1] = 0x00;
     size_t pi = 0, n_info = 0;
     encode_r34_frame(psdu, psdu_len, 0x3Au, punc, &pi, &n_info);
-    int     rc = ofdm_viterbi_decode_r34_ex(punc, pi, n_info, dec, out, 0);
+    int     rc = ofdm_viterbi_decode_r34_ex(punc, pi, n_info, dec, out);
     assert(rc == 0);
 
     psdu[0] = 0x08;
     psdu[1] = 0x00;
     psdu[10] = 0x12;
     encode_r34_frame(psdu, psdu_len, 0x3Au, punc, &pi, &n_info);
-    rc = ofdm_viterbi_decode_r34_ex(punc, pi, n_info, dec, out, 0);
+    rc = ofdm_viterbi_decode_r34_ex(punc, pi, n_info, dec, out);
     assert(rc == 0);
     psdu[24] = 0xAB;
     psdu[psdu_len - 1] = 0xCD;
     encode_r34_frame(psdu, psdu_len, 0x3Au, punc, &pi, &n_info);
-    rc = ofdm_viterbi_decode_r34_ex(punc, pi, n_info, dec, out, 0);
+    rc = ofdm_viterbi_decode_r34_ex(punc, pi, n_info, dec, out);
     assert(rc == 0);
     uint8_t *packed = (uint8_t *)calloc(psdu_len, 1);
     uint8_t seed = 0;
@@ -1079,6 +1081,7 @@ static void test_tiered_cpu_guard_and_div4_clip(void)
 
 int main(void)
 {
+    alarm(600);
     test_fiq1_header();
     test_fft64_q15();
     test_resample_1536_to_1000();

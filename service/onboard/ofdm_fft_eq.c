@@ -1203,10 +1203,10 @@ static int viterbi_and_descramble(ofdm_rx_t *rx, size_t llr_pos, size_t total_in
             memset(rx->llrs + llr_pos, 0, need - llr_pos);
         }
         vrc = ofdm_viterbi_decode_r12_ex(rx->llrs, total_info_bits,
-                                         rx->vit_dec, rx->info_bits, 1, 0);
+                                         rx->vit_dec, rx->info_bits, 1);
     } else {
         vrc = ofdm_viterbi_decode_r34_ex(rx->llrs, llr_pos, total_info_bits,
-                                         rx->vit_dec, rx->info_bits, 0);
+                                         rx->vit_dec, rx->info_bits);
     }
     if (vrc == 0) {
         *out_drc = ofdm_descramble_and_pack(rx->info_bits, psdu_len, rx->psdu, out_seed);

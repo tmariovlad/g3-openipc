@@ -139,9 +139,11 @@ typedef struct {
 
 typedef struct {
     int      ready;
+    int      have_meta;
     size_t   len;
     uint32_t ts_ms;
     uint64_t seq;
+    ofdm_pkt_meta_t meta;
     uint8_t  data[SP2_OUT_MAX_BYTES];
 } sp2_reorder_slot_t;
 
@@ -213,7 +215,6 @@ typedef struct {
     uint64_t mrc_skipped;
     uint64_t ant_retries;
     uint64_t ant_recovered;
-    uint64_t salvaged_sbs;
     uint64_t dec_attempts;
     uint64_t usb_lost;
     uint64_t usb_restarts;
@@ -284,8 +285,12 @@ static void sp2_fatal(sp2_ctx_t *s, int err, const char *msg)
     sp2_signal_all(s);
 }
 
-static void sp2_out_push_locked(sp2_ctx_t *s, const uint8_t *data, size_t len, uint32_t ts_ms)
+static void sp2_out_push_locked(sp2_ctx_t *s, const uint8_t *data, size_t len, uint32_t ts_ms,
+                                const ofdm_pkt_meta_t *meta, int have_meta)
 {
+    if (len > 0u && s->onboard_frame_cb) {
+        s->onboard_frame_cb(data, len, (have_meta && meta) ? meta : NULL, s->onboard_frame_user);
+    }
     if (s->o_count == SP2_OUT_SLOTS) {
         s->o_head = (s->o_head + 1u) % SP2_OUT_SLOTS;
         s->o_count--;
@@ -312,7 +317,10 @@ static void sp2_reorder_flush_locked(sp2_ctx_t *s, uint64_t now_ns)
         for (;;) {
             sp2_reorder_slot_t *rs = &s->reorder[s->o_next_seq % SP2_REORDER_SLOTS];
             if (!rs->ready || rs->seq != s->o_next_seq) break;
-            if (rs->len > 0) sp2_out_push_locked(s, rs->data, rs->len, rs->ts_ms);
+            if (rs->len > 0) {
+                sp2_out_push_locked(s, rs->data, rs->len, rs->ts_ms,
+                                    rs->have_meta ? &rs->meta : NULL, rs->have_meta);
+            }
             rs->ready = 0;
             s->o_next_seq++;
         }
@@ -355,7 +363,10 @@ static void sp2_reorder_flush_locked(sp2_ctx_t *s, uint64_t now_ns)
                 for (uint64_t seq = s->o_next_seq; seq <= max_seq; seq++) {
                     sp2_reorder_slot_t *rs = &s->reorder[seq % SP2_REORDER_SLOTS];
                     if (rs->ready && rs->seq == seq) {
-                        if (rs->len > 0) sp2_out_push_locked(s, rs->data, rs->len, rs->ts_ms);
+                        if (rs->len > 0) {
+                            sp2_out_push_locked(s, rs->data, rs->len, rs->ts_ms,
+                                                rs->have_meta ? &rs->meta : NULL, rs->have_meta);
+                        }
                         rs->ready = 0;
                     }
                 }
@@ -371,7 +382,8 @@ static void sp2_reorder_flush_locked(sp2_ctx_t *s, uint64_t now_ns)
 }
 
 static void sp2_seq_complete(sp2_ctx_t *s, uint64_t seq, uint64_t enq_ns,
-                             const uint8_t *data, size_t len, uint32_t ts_ms)
+                             const uint8_t *data, size_t len, uint32_t ts_ms,
+                             const ofdm_pkt_meta_t *meta, int have_meta)
 {
     uint64_t now_ns = sp2_now_ns();
     uint32_t lat_us = (uint32_t)((now_ns > enq_ns ? (now_ns - enq_ns) : 0u) / 1000ULL);
@@ -386,7 +398,8 @@ static void sp2_seq_complete(sp2_ctx_t *s, uint64_t seq, uint64_t enq_ns,
         sp2_reorder_slot_t *old = &s->reorder[s->o_next_seq % SP2_REORDER_SLOTS];
         if (old->ready && old->seq == s->o_next_seq && old->len > 0) {
             s->reorder_to++;
-            sp2_out_push_locked(s, old->data, old->len, old->ts_ms);
+            sp2_out_push_locked(s, old->data, old->len, old->ts_ms,
+                                old->have_meta ? &old->meta : NULL, old->have_meta);
         }
         old->ready = 0;
         s->o_next_seq++;
@@ -401,12 +414,15 @@ static void sp2_seq_complete(sp2_ctx_t *s, uint64_t seq, uint64_t enq_ns,
     }
     sp2_reorder_slot_t *rs = &s->reorder[seq % SP2_REORDER_SLOTS];
     if (rs->ready && rs->seq != seq && rs->len > 0) {
-        sp2_out_push_locked(s, rs->data, rs->len, rs->ts_ms);
+        sp2_out_push_locked(s, rs->data, rs->len, rs->ts_ms,
+                            rs->have_meta ? &rs->meta : NULL, rs->have_meta);
     }
     rs->ready = 1;
     rs->seq = seq;
     rs->len = len;
     rs->ts_ms = ts_ms;
+    rs->have_meta = (have_meta && meta) ? 1 : 0;
+    if (rs->have_meta && meta) rs->meta = *meta;
     if (len > 0) memcpy(rs->data, data, len);
     sp2_reorder_flush_locked(s, now_ns);
     pthread_mutex_unlock(&s->o_mu);
@@ -415,8 +431,10 @@ static void sp2_seq_complete(sp2_ctx_t *s, uint64_t seq, uint64_t enq_ns,
 typedef struct {
     sp2_ctx_t *s;
     int got_mpdu;
+    int have_meta;
     size_t pay_len;
     uint32_t ts_ms;
+    ofdm_pkt_meta_t meta;
     uint8_t pay[SP2_OUT_MAX_BYTES];
 } sp2_worker_cb_t;
 
@@ -536,8 +554,11 @@ static void sp2_on_mpdu(const uint8_t *psdu, size_t len,
 {
     sp2_worker_cb_t *cb = (sp2_worker_cb_t *)user;
     if (!psdu || len == 0u || len > SP2_OUT_MAX_BYTES) return;
-    if (meta && cb->s->onboard_frame_cb) {
-        cb->s->onboard_frame_cb(psdu, len, meta, cb->s->onboard_frame_user);
+    if (meta) {
+        cb->meta = *meta;
+        cb->have_meta = 1;
+    } else {
+        cb->have_meta = 0;
     }
     memcpy(cb->pay, psdu, len);
     cb->pay_len = len;
@@ -570,7 +591,7 @@ static void *sp2_worker_thread(void *arg)
 
     uint64_t prev_fcs_ok = 0, prev_fcs_bad = 0, prev_htsig_ok = 0;
     uint64_t prev_hdd = 0, prev_hdd_skip = 0, prev_attempts = 0, prev_mrc_retry = 0, prev_mrc_ok = 0, prev_mrc_skip = 0;
-    uint64_t prev_ant_r = 0, prev_ant_ok = 0, prev_salv = 0;
+    uint64_t prev_ant_r = 0, prev_ant_ok = 0;
     for (;;) {
         pthread_mutex_lock(&s->b_mu);
         while (s->b_count == 0 && !__atomic_load_n(&s->squelch_done, __ATOMIC_ACQUIRE) &&
@@ -673,17 +694,14 @@ static void *sp2_worker_thread(void *arg)
             __atomic_fetch_add(&s->ant_recovered, cur->ant_recovered - prev_ant_ok, __ATOMIC_RELAXED);
             prev_ant_ok = cur->ant_recovered;
         }
-        if (cur->fcs_bad_salvaged > prev_salv) {
-            __atomic_fetch_add(&s->salvaged_sbs, cur->fcs_bad_salvaged - prev_salv, __ATOMIC_RELAXED);
-            prev_salv = cur->fcs_bad_salvaged;
-        }
         uint64_t cur_att = cur->pkts_decoded + cur->service_bad + cur->pkts_mac_drop;
         if (cur_att > prev_attempts) {
             __atomic_fetch_add(&s->dec_attempts, cur_att - prev_attempts, __ATOMIC_RELAXED);
             prev_attempts = cur_att;
         }
         sp2_seq_complete(s, local_seq, local_enq_ns,
-                         cb.pay, cb.got_mpdu ? cb.pay_len : 0u, cb.ts_ms);
+                         cb.pay, cb.got_mpdu ? cb.pay_len : 0u, cb.ts_ms,
+                         cb.have_meta ? &cb.meta : NULL, cb.have_meta);
     }
 
     const ofdm_stage_stats_t *st = ofdm_rx_stats(rx);
@@ -694,7 +712,10 @@ static void *sp2_worker_thread(void *arg)
         /* Drain any remaining reorder entries on clean shutdown. */
         for (size_t i = 0; i < SP2_REORDER_SLOTS; i++) {
             sp2_reorder_slot_t *rs = &s->reorder[(s->o_next_seq + i) % SP2_REORDER_SLOTS];
-            if (rs->ready && rs->len > 0) sp2_out_push_locked(s, rs->data, rs->len, rs->ts_ms);
+            if (rs->ready && rs->len > 0) {
+                sp2_out_push_locked(s, rs->data, rs->len, rs->ts_ms,
+                                    rs->have_meta ? &rs->meta : NULL, rs->have_meta);
+            }
             rs->ready = 0;
         }
     }
@@ -1786,7 +1807,7 @@ static int sparrow2_format_stats(falcon_rx_transport_t *t, char *out, size_t cap
     }
 
     int n = snprintf(out, cap,
-                     "sdr: ant=%d gain=%d agc=%d bw=%u bursts=%llu fcs_ok=%llu fcs_bad=%llu salv=%llu "
+                     "sdr: ant=%d gain=%d agc=%d bw=%u bursts=%llu fcs_ok=%llu fcs_bad=%llu "
                      "usb_lost=%llu ring_drop=%llu cpu_pct=%.1f q_max=%u p95_ms=%.1f hdd_pct=%.1f "
                      "hdd_skip=%llu mrc_retry=%llu mrc_ok=%llu mrc_skip=%llu reorder_to=%llu reorder_drop=%llu clip=%d",
                      ant, __atomic_load_n(&s->live_gain_db, __ATOMIC_RELAXED), s->agc_en,
@@ -1794,7 +1815,6 @@ static int sparrow2_format_stats(falcon_rx_transport_t *t, char *out, size_t cap
                      (unsigned long long)bursts,
                      (unsigned long long)fcs_ok,
                      (unsigned long long)fcs_bad,
-                     (unsigned long long)__atomic_load_n(&s->salvaged_sbs, __ATOMIC_RELAXED),
                      (unsigned long long)usb_lost,
                      (unsigned long long)ring_drop,
                      cpu_pct, q_max, p95_ms, hdd_pct,
@@ -1821,7 +1841,7 @@ static void sparrow2_get_diag(falcon_rx_transport_t *t, falcon_rx_transport_diag
     out->bursts = __atomic_load_n(&s->bursts, __ATOMIC_RELAXED);
     out->fcs_ok = fcs_ok;
     out->fcs_bad = fcs_bad;
-    out->fcs_bad_salvaged = __atomic_load_n(&s->salvaged_sbs, __ATOMIC_RELAXED);
+    out->fcs_bad_salvaged = 0;
     out->fcs_ok_pct = (fcs_ok + fcs_bad) > 0u
                           ? (100.0 * (double)fcs_ok / (double)(fcs_ok + fcs_bad))
                           : -1.0;

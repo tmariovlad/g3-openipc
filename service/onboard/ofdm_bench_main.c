@@ -12,6 +12,7 @@
 #include "fiq1.h"
 #include "ofdm_internal.h"
 #include "ofdm_types.h"
+#include "onboard_synth_payload.h"
 
 #include <math.h>
 #include <limits.h>
@@ -32,6 +33,7 @@ typedef struct {
     uint64_t mcs4;
     uint64_t rate_0a;
     uint64_t meta_missing;
+    uint64_t payload_bad;
     uint8_t ant_mask;
     int32_t snr_min_x10;
     int32_t snr_max_x10;
@@ -40,10 +42,10 @@ typedef struct {
 
 static void on_mpdu(const uint8_t *psdu, size_t len, const ofdm_pkt_meta_t *meta, void *user)
 {
-    (void)psdu;
     bench_sink_t *s = (bench_sink_t *)user;
     s->mpdu_delivered++;
     s->mpdu_bytes += len;
+    if (!onboard_synth_payload_ok(psdu, len)) s->payload_bad++;
     if (!meta) {
         s->meta_missing++;
         return;
@@ -632,7 +634,7 @@ int main(int argc, char **argv)
            (unsigned long long)tot_stats.mrc_fast_retries,
            (unsigned long long)tot_stats.mrc_hdd_recovered);
     printf("OIPC: mpdu_delivered=%llu\n", (unsigned long long)sink.mpdu_delivered);
-    printf("META: bytes=%llu ant_mask=0x%02x snr_min_x10=%d snr_max_x10=%d ht10_meta=%llu 11a10_meta=%llu mcs1_meta=%llu mcs2_meta=%llu mcs3_meta=%llu mcs4_meta=%llu rate_0a_meta=%llu meta_missing=%llu\n",
+    printf("META: bytes=%llu ant_mask=0x%02x snr_min_x10=%d snr_max_x10=%d ht10_meta=%llu 11a10_meta=%llu mcs1_meta=%llu mcs2_meta=%llu mcs3_meta=%llu mcs4_meta=%llu rate_0a_meta=%llu meta_missing=%llu payload_bad=%llu\n",
            (unsigned long long)sink.mpdu_bytes,
            sink.ant_mask,
            sink.have_snr ? sink.snr_min_x10 : 0,
@@ -644,7 +646,8 @@ int main(int argc, char **argv)
            (unsigned long long)sink.mcs3,
            (unsigned long long)sink.mcs4,
            (unsigned long long)sink.rate_0a,
-           (unsigned long long)sink.meta_missing);
+           (unsigned long long)sink.meta_missing,
+           (unsigned long long)sink.payload_bad);
     ofdm_ant_shared_destroy(ant_shared);
     free(samples);
     return 0;

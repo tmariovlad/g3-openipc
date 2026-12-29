@@ -8,7 +8,7 @@ under its own license and copyright.
 
 | Component | Source | License | Notes |
 |---|---|---|---|
-| Onboard OFDM and capture sources | https://github.com/djedenn/Tinkerglass-Mod-Falcon at `6511e516c225375950d3e0d9d5ceb6f2df4fd497` | AGPL-3.0-or-later | `service/onboard/*.c`, `service/onboard/*.h`, `test/onboard/test_ofdm.c`, `test/onboard/test_iq_cap.c`, and `tools/onboard_ofdm_forensics.py` are copied/adapted from Falcon and kept under AGPL-3.0-or-later with retained attribution. |
+| Onboard OFDM and capture sources | https://github.com/djedenn/Tinkerglass-Mod-Falcon at `6511e516c225375950d3e0d9d5ceb6f2df4fd497` | AGPL-3.0-or-later | Falcon-copied onboard C sources and headers (excluding `oipc_onboard.h`), plus `test/onboard/test_ofdm.c`, `test/onboard/test_iq_cap.c`, and `tools/onboard_ofdm_forensics.py`, kept under AGPL-3.0-or-later with retained attribution. |
 
 ## Adapted patterns
 
