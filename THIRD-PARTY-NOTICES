@@ -95,6 +95,16 @@ Tinkerglass-Mod-Falcon (copied sources)
   are kept beside those sources. Its third_party/falcon-link (GPL-2.0, from
   Falcon-FPV) is not copied.
 
+OpenOFDM (radio hook, fw/hook/)
+  https://github.com/OpenOFDM/openofdm at commit d744b93 (v0.2.4), an
+  AGPL-3.0-or-later project; each file keeps its own licence line.
+  hook.c, hook.ld and iq_pack.h: MIT License (the text above), Copyright (c) 2026
+  LAP87 and contributors (https://github.com/LAP87/OpenDJI, sdr/).
+  Cut down to what the Goggles 3 needs; each file says what changed.
+  g3_fw.h: addresses and words of DJI's radio firmware 01.00.1600 for the Goggles 3,
+  written by hand from that project's contract.json and hook.c. AGPL-3.0-or-later.
+  No DJI code or binary is in this repository.
+
 third_party/ceva-sdk
   The CEVA-XC assembler and simulator from https://github.com/wdunn001/g3-walksnail
   dsp/ceva/sdk/, first written for tinkerglass-mod-open-ofdm (git
