@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "oipc_usb_devourer.h"
+#include "oipc_usb_meta.h"
 #include "stub_state.h"
 
 using oipc_usb_devourer_stub::config;
@@ -43,18 +44,36 @@ int main()
     config().signal_stop_on_install = true;
     config().init_returns = false;
     config().emit_packet = true;
-    assert(oipc_usb_devourer_run(dev, channel_id, 44u, 40u, 5600u) == 0);
+    assert(oipc_usb_devourer_run(dev, channel_id, 44u, 40u, 5602u) == 0);
+    assert(stats().fwd_channel_id == channel_id);
+    assert(stats().fwd_udp_port == 5602u);
     assert(stats().radio_init_calls == 1);
     assert(stats().radio_stop_calls == 1);
     assert(stats().init_channel == 44u);
+    assert(stats().init_channel_offset == oipc_usb_wifi_channel_offset(44u, 40u));
     assert(stats().init_width_mhz == 40u);
     assert(stats().pkt_forward_calls == 1);
+    assert(stats().pkt_wifi_channel == 44u);
+    assert(stats().pkt_width_mhz == 40u);
+    assert(stats().pkt_phy_data_rate == 0x11u);
+    assert(stats().pkt_phy_bw == 1u);
+    assert(stats().pkt_phy_rssi0 == 75);
+    assert(stats().pkt_phy_snr0 == 12);
+    assert(stats().pkt_mpdu_len == 26u);
+    assert(stats().pkt_mpdu_tail == 0xadu);
     assert(stats().pkt_fcs == 1u);
     assert(stats().pkt_crc == 0u);
     assert(stats().pkt_icv == 1u);
     assert(stats().fwd_close_calls == 1);
     assert(stats().libusb_close_calls == 1);
     assert(stats().libusb_exit_calls == 1);
+
+    reset();
+    config().init_returns = true;
+    assert(oipc_usb_devourer_run(dev, channel_id, 36u, 20u, 5600u) == -EIO);
+    assert(stats().radio_init_calls == 1);
+    assert(stats().radio_stop_calls == 1);
+    assert(stats().fwd_close_calls == 1);
 
     reset();
     config().init_throws = true;

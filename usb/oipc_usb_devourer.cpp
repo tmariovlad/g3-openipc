@@ -172,6 +172,9 @@ extern "C" int oipc_usb_devourer_run(const char *usb_device_path, uint32_t chann
         try {
             auto proc = [&st](const Packet &p) { on_packet(&st, p); };
             radio->Init(proc, ch);
+            if (!g_devourer_should_stop.load()) {
+                rx_failed.store(true);
+            }
         } catch (...) {
             rx_failed.store(true);
         }

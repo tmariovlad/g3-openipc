@@ -15,7 +15,7 @@ typedef struct oipc_usb_fwd oipc_usb_fwd;
 
 /*
  * UDP datagrams to 127.0.0.1:udp_port with wrxfwd header + wfb-ng air payload
- * (802.11 header stripped), matching wfb-ng Forwarder behaviour.
+ * (802.11 header stripped). Datagram layout matches wfb-ng Forwarder; no dedup.
  */
 oipc_usb_fwd *oipc_usb_fwd_open(uint32_t channel_id, uint16_t udp_port);
 void oipc_usb_fwd_close(oipc_usb_fwd *fwd);

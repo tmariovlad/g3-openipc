@@ -3,119 +3,115 @@
 
 #include <string.h>
 
+/*
+ * Packed UDP meta header prepended by wfb-ng's rx forwarder (radiotap-derived
+ * fields as wire bytes). Layout: wlan_idx(1) + antenna[4] + rssi[4] + noise[4]
+ * + freq_be16(2) + mcs(1) + bandwidth(1).
+ */
 enum {
-    WRXFWD_WIRE_SIZE = 1u + OIPC_USB_RX_ANT_MAX + OIPC_USB_RX_ANT_MAX + OIPC_USB_RX_ANT_MAX + 2u + 1u + 1u
+    USB_FWD_OFF_WLAN = 0,
+    USB_FWD_OFF_ANT = 1,
+    USB_FWD_OFF_RSSI = USB_FWD_OFF_ANT + OIPC_USB_RX_ANT_MAX,
+    USB_FWD_OFF_NOISE = USB_FWD_OFF_RSSI + OIPC_USB_RX_ANT_MAX,
+    USB_FWD_OFF_FREQ = USB_FWD_OFF_NOISE + OIPC_USB_RX_ANT_MAX,
+    USB_FWD_OFF_MCS = USB_FWD_OFF_FREQ + 2,
+    USB_FWD_OFF_BW = USB_FWD_OFF_MCS + 1,
+    USB_FWD_HDR_LEN = USB_FWD_OFF_BW + 1,
 };
 
-static void write_be16(uint8_t *p, uint16_t v)
+/* 802.11 MAC header bytes used by the wfb-ng air filter (ToDS data / ToDS RTS). */
+enum {
+    DOT11_FC0 = 0,
+    DOT11_FC1 = 1,
+    DOT11_ADDR1 = 4,
+    DOT11_ADDR2 = 10,
+    DOT11_ADDR3 = 16,
+    DOT11_MPDU_HDR = 24,
+    DOT11_ADDR_WIDTH = 6,
+    DOT11_FC0_DATA = 0x08u,
+    DOT11_FC0_RTS = 0xb4u,
+    DOT11_FC1_TODS = 0x01u,
+    WFB_ETHERTYPE_MAC0 = 0x57u,
+    WFB_ETHERTYPE_MAC1 = 0x42u,
+    WFB_LINK_ID_OFF = 2,
+};
+
+static void put_be16(uint8_t *p, uint16_t v)
 {
     p[0] = (uint8_t)(v >> 8);
     p[1] = (uint8_t)v;
 }
 
-static uint32_t load_be32(const uint8_t *p)
+static uint32_t get_be32(const uint8_t *p)
 {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
-enum {
-    IEEE80211_HDR_LEN = 24u,
-    IEEE80211_ADDR_LEN = 6u,
-    IEEE80211_FC0_DATA = 0x08u,
-    IEEE80211_FC0_RTS = 0xb4u,
-    IEEE80211_FC1_TODS = 0x01u,
-    WFB_PREFIX_0 = 0x57u,
-    WFB_PREFIX_1 = 0x42u
-};
-
-typedef struct {
-    uint8_t fc0;
-    uint8_t fc1;
-    const uint8_t *receiver;
-    const uint8_t *source;
-    const uint8_t *bssid;
-} ieee80211_addrs;
-
-static int ieee80211_split(const uint8_t *buf, size_t len, ieee80211_addrs *out)
+size_t oipc_usb_wrxfwd_wire_size(void)
 {
-    if (len < IEEE80211_HDR_LEN || out == NULL) {
-        return 0;
-    }
-    out->fc0 = buf[0];
-    out->fc1 = buf[1];
-    out->receiver = buf + 4;
-    out->source = buf + 10;
-    out->bssid = buf + 16;
-    return 1;
+    return USB_FWD_HDR_LEN;
 }
 
-static int ieee80211_receiver_is_broadcast(const uint8_t *receiver)
+size_t oipc_usb_wrxfwd_encode(uint8_t *buf, size_t cap, const oipc_usb_wrxfwd *fwd)
 {
-    unsigned i;
-    for (i = 0; i < IEEE80211_ADDR_LEN; ++i) {
-        if (receiver[i] != 0xffu) {
+    if (cap < USB_FWD_HDR_LEN || fwd == NULL) {
+        return 0;
+    }
+    buf[USB_FWD_OFF_WLAN] = fwd->wlan_idx;
+    memcpy(buf + USB_FWD_OFF_ANT, fwd->antenna, OIPC_USB_RX_ANT_MAX);
+    memcpy(buf + USB_FWD_OFF_RSSI, fwd->rssi, OIPC_USB_RX_ANT_MAX);
+    memcpy(buf + USB_FWD_OFF_NOISE, fwd->noise, OIPC_USB_RX_ANT_MAX);
+    put_be16(buf + USB_FWD_OFF_FREQ, fwd->freq_mhz);
+    buf[USB_FWD_OFF_MCS] = fwd->mcs_index;
+    buf[USB_FWD_OFF_BW] = fwd->bandwidth;
+    return USB_FWD_HDR_LEN;
+}
+
+static int dot11_addr_all_ff(const uint8_t *addr)
+{
+    unsigned n;
+
+    for (n = 0; n < DOT11_ADDR_WIDTH; ++n) {
+        if (addr[n] != 0xffu) {
             return 0;
         }
     }
     return 1;
 }
 
-static int ieee80211_fc_allowed(uint8_t fc0, uint8_t fc1)
+static int dot11_fc_is_wfb_data_or_rts(uint8_t fc0, uint8_t fc1)
 {
-    return fc1 == IEEE80211_FC1_TODS && (fc0 == IEEE80211_FC0_DATA || fc0 == IEEE80211_FC0_RTS);
-}
-
-static uint32_t channel_id_from_mac(const uint8_t *mac)
-{
-    return load_be32(mac + 2);
-}
-
-size_t oipc_usb_wrxfwd_wire_size(void)
-{
-    return WRXFWD_WIRE_SIZE;
-}
-
-size_t oipc_usb_wrxfwd_encode(uint8_t *buf, size_t cap, const oipc_usb_wrxfwd *fwd)
-{
-    if (cap < WRXFWD_WIRE_SIZE || fwd == NULL) {
+    if (fc1 != DOT11_FC1_TODS) {
         return 0;
     }
-    buf[0] = fwd->wlan_idx;
-    memcpy(buf + 1, fwd->antenna, OIPC_USB_RX_ANT_MAX);
-    memcpy(buf + 1u + OIPC_USB_RX_ANT_MAX, fwd->rssi, OIPC_USB_RX_ANT_MAX);
-    memcpy(buf + 1u + 2u * OIPC_USB_RX_ANT_MAX, fwd->noise, OIPC_USB_RX_ANT_MAX);
-    write_be16(buf + 1u + 3u * OIPC_USB_RX_ANT_MAX, fwd->freq_mhz);
-    buf[1u + 3u * OIPC_USB_RX_ANT_MAX + 2u] = fwd->mcs_index;
-    buf[1u + 3u * OIPC_USB_RX_ANT_MAX + 3u] = fwd->bandwidth;
-    return WRXFWD_WIRE_SIZE;
+    return fc0 == DOT11_FC0_DATA || fc0 == DOT11_FC0_RTS;
 }
 
-static int wfb_fc_accepted(uint8_t fc0, uint8_t fc1)
+static uint32_t wfb_link_id_from_addr(const uint8_t *addr)
 {
-    return ieee80211_fc_allowed(fc0, fc1);
-}
-
-static int src_has_wfb_prefix(const uint8_t *source)
-{
-    return source[0] == WFB_PREFIX_0 && source[1] == WFB_PREFIX_1;
+    return get_be32(addr + WFB_LINK_ID_OFF);
 }
 
 oipc_usb_wire_status oipc_usb_ieee80211_match(const uint8_t *buf, size_t len, uint32_t channel_id)
 {
-    ieee80211_addrs f;
-    if (!ieee80211_split(buf, len, &f)) {
+    uint32_t id_src;
+    uint32_t id_bss;
+
+    if (len < DOT11_MPDU_HDR) {
         return OIPC_USB_WIRE_TRUNCATED;
     }
-    if (!wfb_fc_accepted(f.fc0, f.fc1)) {
+    if (!dot11_fc_is_wfb_data_or_rts(buf[DOT11_FC0], buf[DOT11_FC1])) {
         return OIPC_USB_WIRE_BAD_FRAME;
     }
-    if (!ieee80211_receiver_is_broadcast(f.receiver)) {
+    if (!dot11_addr_all_ff(buf + DOT11_ADDR1)) {
         return OIPC_USB_WIRE_BAD_FRAME;
     }
-    if (!src_has_wfb_prefix(f.source)) {
+    if (buf[DOT11_ADDR2] != WFB_ETHERTYPE_MAC0 || buf[DOT11_ADDR2 + 1] != WFB_ETHERTYPE_MAC1) {
         return OIPC_USB_WIRE_BAD_MAC;
     }
-    if (channel_id_from_mac(f.source) != channel_id || channel_id_from_mac(f.bssid) != channel_id) {
+    id_src = wfb_link_id_from_addr(buf + DOT11_ADDR2);
+    id_bss = wfb_link_id_from_addr(buf + DOT11_ADDR3);
+    if (id_src != channel_id || id_bss != channel_id) {
         return OIPC_USB_WIRE_BAD_CHANNEL;
     }
     return OIPC_USB_WIRE_OK;
@@ -128,14 +124,14 @@ oipc_usb_wire_status oipc_usb_ieee80211_payload(const uint8_t *buf, size_t len, 
     if (st != OIPC_USB_WIRE_OK) {
         return st;
     }
-    if (len <= IEEE80211_HDR_LEN) {
+    if (len <= DOT11_MPDU_HDR) {
         return OIPC_USB_WIRE_BAD_FRAME;
     }
     if (payload != NULL) {
-        *payload = buf + IEEE80211_HDR_LEN;
+        *payload = buf + DOT11_MPDU_HDR;
     }
     if (payload_len != NULL) {
-        *payload_len = len - IEEE80211_HDR_LEN;
+        *payload_len = len - DOT11_MPDU_HDR;
     }
     return OIPC_USB_WIRE_OK;
 }

@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * wrxfwd wire layout plus a local 802.11 frame gate for the GPL-2.0 usb
- * forwarder. This file intentionally stands alone and does not include AGPL or
- * GPL-3.0 headers from this repository.
+ * UDP forwarder header and 802.11 MPDU filter for the GPL-2.0 usb program only.
+ * Field sizes match the wfb-ng forwarder datagram documented in upstream
+ * wifibroadcast.hpp (wrxfwd_t); parity with the AGPL/GPL-3.0 service is checked
+ * in test/oipc_usb_wire_layout_test.c against include/oipc_wire.h.
  */
 #ifndef OIPC_USB_WIRE_H
 #define OIPC_USB_WIRE_H
@@ -41,7 +42,7 @@ size_t oipc_usb_wrxfwd_encode(uint8_t *buf, size_t cap, const oipc_usb_wrxfwd *f
 oipc_usb_wire_status oipc_usb_ieee80211_match(const uint8_t *buf, size_t len, uint32_t channel_id);
 
 oipc_usb_wire_status oipc_usb_ieee80211_payload(const uint8_t *buf, size_t len, uint32_t channel_id,
-                                                  const uint8_t **payload, size_t *payload_len);
+                                                const uint8_t **payload, size_t *payload_len);
 
 #ifdef __cplusplus
 }

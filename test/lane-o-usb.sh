@@ -45,7 +45,7 @@ cc -x c++ "${CXXFLAGS[@]}" -Itest/devourer_stubs test/oipc_usb_devourer_test.cpp
 "$DEVOURER_TEST"
 
 # Receive only: no devourer TX, libusb transfer submission, or suffixed/cased variants.
-TX_RE='send_packet|send_packets|InitWrite|Inject|pcap_inject|pcap_sendpacket|txdemo|libusb_bulk_transfer|libusb_interrupt_transfer|libusb_control_transfer|libusb_submit_transfer|[Ss]end_[Pp]acket|[Ss]end_[Pp]ackets'
+TX_RE='send_packet|send_packets|InitWrite|StartBeacon|UpdateBeaconPayload|SendTrigger|StartCwTone|StopCwTone|SetAckResponder|WriteTsf|Inject|pcap_inject|pcap_sendpacket|txdemo|libusb_bulk_transfer|libusb_interrupt_transfer|libusb_control_transfer|libusb_submit_transfer|[Ss]end_[Pp]acket|[Ss]end_[Pp]ackets'
 if grep -rniE "$TX_RE" usb/; then
   echo "transmit or injection call referenced in usb sources" >&2
   exit 1

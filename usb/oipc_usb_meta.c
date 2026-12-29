@@ -28,9 +28,6 @@ uint8_t oipc_usb_desc_rate_to_mcs(uint16_t data_rate)
     if (data_rate >= DESC_RATEMCS0 && data_rate <= 0x1bu) {
         return (uint8_t)(data_rate - DESC_RATEMCS0);
     }
-    if (data_rate >= 4u && data_rate <= 11u) {
-        return (uint8_t)(data_rate - 4u);
-    }
     return 0;
 }
 
@@ -87,10 +84,19 @@ static int8_t pwdb_to_dbm(uint8_t pwdb)
 
 static int8_t noise_dbm(int8_t rssi_dbm, int8_t snr_half_db)
 {
+    int noise;
+
     if (snr_half_db == 0) {
         return rssi_dbm;
     }
-    return (int8_t)(rssi_dbm - (snr_half_db / 2));
+    noise = (int)rssi_dbm - (snr_half_db / 2);
+    if (noise > 127) {
+        return 127;
+    }
+    if (noise < -128) {
+        return -128;
+    }
+    return (int8_t)noise;
 }
 
 void oipc_usb_wrxfwd_from_phy(const oipc_usb_rx_phy *phy, uint8_t wifi_channel, unsigned width_mhz,

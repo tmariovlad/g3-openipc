@@ -57,6 +57,7 @@ class FakeRadio : public IRadio {
 
         st.radio_init_calls += 1;
         st.init_channel = ch.Channel;
+        st.init_channel_offset = ch.ChannelOffset;
         st.init_width_mhz = (ch.ChannelWidth == CHANNEL_WIDTH_40) ? 40u : ((ch.ChannelWidth == CHANNEL_WIDTH_80) ? 80u : 20u);
 
         if (cfg.init_throws) {
@@ -105,10 +106,11 @@ static libusb_device g_device;
 
 extern "C" oipc_usb_fwd *oipc_usb_fwd_open(uint32_t channel_id, uint16_t udp_port)
 {
-    (void)channel_id;
-    (void)udp_port;
     using namespace oipc_usb_devourer_stub;
-    stats().fwd_open_calls += 1;
+    Stats &st = stats();
+    st.fwd_open_calls += 1;
+    st.fwd_channel_id = channel_id;
+    st.fwd_udp_port = udp_port;
     if (config().fwd_open_fails) {
         errno = ENOMEM;
         return nullptr;
@@ -127,14 +129,21 @@ extern "C" int oipc_usb_pkt_forward(oipc_usb_fwd *fwd, const oipc_usb_rx_phy *ph
                                     int crc_err, int icv_err)
 {
     (void)fwd;
-    (void)phy;
-    (void)wifi_channel;
-    (void)width_mhz;
-    (void)mpdu;
-    (void)mpdu_len;
     using namespace oipc_usb_devourer_stub;
     Stats &st = stats();
     st.pkt_forward_calls += 1;
+    st.pkt_wifi_channel = wifi_channel;
+    st.pkt_width_mhz = width_mhz;
+    if (phy != nullptr) {
+        st.pkt_phy_data_rate = phy->data_rate;
+        st.pkt_phy_bw = phy->bw;
+        st.pkt_phy_rssi0 = (int8_t)phy->rssi_pwdb[0];
+        st.pkt_phy_snr0 = phy->snr_half_db[0];
+    }
+    st.pkt_mpdu_len = mpdu_len;
+    if (mpdu != nullptr && mpdu_len > 0) {
+        st.pkt_mpdu_tail = mpdu[mpdu_len - 1];
+    }
     st.pkt_fcs = (uint8_t)(fcs_present != 0);
     st.pkt_crc = (uint8_t)(crc_err != 0);
     st.pkt_icv = (uint8_t)(icv_err != 0);
