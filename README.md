@@ -37,7 +37,7 @@ B: onboard radio      -> capture and OFDM decode -------+
 - Falcon's receiver handles 10 MHz channels. **Unverified:** that a stock
   OpenIPC air unit can transmit them.
 
-Both paths are receive only: the mod has no transmit path. Radio start-up
+Neither path transmits: the mod has no transmit code yet. Radio start-up
 calibration may still emit RF, so keep antennas fitted. The receive key is
 uploaded by the user; no key is stored in this repository.
 

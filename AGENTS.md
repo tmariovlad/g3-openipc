@@ -3,7 +3,11 @@
 ## Hard rules
 
 1. Never write `/system` or `/vendor` on the goggles.
-2. Receive only. No transmit call anywhere in the mod.
+2. Transmitting is allowed, but nothing in the mod transmits yet. The checks in
+   `test/host-tests.sh` and `test/lane-o-usb.sh` keep it that way until a
+   transmit feature lands; that change updates them. It must also limit the
+   power and stop when the amplifier temperature is unknown or does not change:
+   with radio firmware of our own nothing measures it.
 3. Never commit keys, vendor firmware, DJI dumps, device serials or decompiled code.
 4. This repository is public: no host names, IP addresses other than loopback,
    local paths, user names or credentials in files or commit messages.
