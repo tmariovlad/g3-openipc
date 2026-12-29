@@ -149,7 +149,7 @@ int main(int argc, char **argv)
     memset(&opts, 0, sizeof(opts));
     opts.source = iq_file;
     opts.channel = wifi_channel;
-    opts.bw_mhz = 10;
+    opts.bw_mhz = (width_mhz == 20) ? 20 : 10;
     opts.onboard_frame_cb = on_frame;
     opts.onboard_frame_user = &run;
 

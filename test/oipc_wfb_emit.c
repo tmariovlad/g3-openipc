@@ -99,6 +99,7 @@ static void init_session(emitter_t *e)
         memcpy(tmp + 15, e->session_key, 32);
     }
 
+    memset(e->session_packet, 0, sizeof(e->session_packet));
     e->session_packet[0] = OIPC_WFB_PACKET_SESSION;
     randombytes_buf(nonce, sizeof(nonce));
     memcpy(e->session_packet + 1, nonce, sizeof(nonce));
