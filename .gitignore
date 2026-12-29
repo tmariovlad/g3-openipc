@@ -1,0 +1,9 @@
+out/
+build/
+*.o
+*.so
+*.key
+*.pcap
+/tinkerglass
+.DS_Store
+__pycache__/

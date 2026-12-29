@@ -1,0 +1,32 @@
+{
+  "$schema": "https://tinkerglass.org/contract/mod.schema.json",
+  "schema": 3,
+  "platforms": {
+    "zv902": "1.0.1600"
+  },
+  "sdk": "^1.0.0",
+  "id": "openipc",
+  "name": "OpenIPC",
+  "version": "0.1.0",
+  "summary": "Receive OpenIPC (wfb-ng) video on DJI Goggles 3 with a USB Wi-Fi adapter.",
+  "description": "Work in progress. Skeleton only: it receives nothing yet. The plan is a receive only wfb-ng link with an RTL8812EU adapter on the goggles' USB port.",
+  "authors": [
+    {
+      "name": "wdunn001",
+      "github": "https://github.com/wdunn001"
+    }
+  ],
+  "license": "AGPL-3.0-or-later",
+  "maturity": "alpha",
+  "default": false,
+  "capabilities": [
+    "none yet: the only program prints the mod version"
+  ],
+  "build": {
+    "bins": {
+      "openipc_info": {
+        "src": ["service/openipc_info.c"]
+      }
+    }
+  }
+}

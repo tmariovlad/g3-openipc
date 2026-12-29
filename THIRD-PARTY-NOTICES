@@ -1,0 +1,23 @@
+g3-openipc does not bundle proprietary binaries or keys.
+
+third_party/wfb-ng
+  https://github.com/svpcom/wfb-ng at commit 1e7f0bdf080d3fb26e2eff0261bbbfaba90e5ac3.
+  A subset, unmodified: src/, Makefile, version.py, README.md, LICENSE.txt and
+  doc/wfb-ng-std-draft.md. GPL-3.0 (third_party/wfb-ng/LICENSE.txt), except:
+
+  src/zfex*.c, src/zfex*.h (Zooko Wilcox-O'Hearn, Wojciech Migda, Luigi Rizzo
+  and others). The header of zfex.c does not name the licence of zfex itself: it
+  says "See README.rst for licensing information", and quotes a two clause BSD
+  style licence for the older fec code it derives from. The README.rst of the
+  upstream project, https://github.com/WojciechMigda/zfex, offers the package
+  under the GNU GPL version 2 or later, or the Transitive Grace Period Public
+  Licence 1.0 or later, at the user's choice. This project uses it under the
+  GPL, version 3.
+
+  src/radiotap.c (Andy Green, Johannes Berg): GPL-2.0 or BSD, as its header
+  states. src/ieee80211_radiotap.h: see the file.
+
+Referenced, not bundled:
+  tinkerglass (AGPL-3.0-or-later) https://github.com/tinkerglass-org/tinkerglass
+  devourer (GPL-2.0) https://github.com/OpenIPC/devourer
+  tinkerglass-mod-fpvos (AGPL-3.0-or-later) https://github.com/bkleiner/tinkerglass-mod-fpvos

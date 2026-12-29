@@ -1,0 +1,13 @@
+g3-openipc
+Copyright (c) 2026 wdunn001
+
+This project is licensed under the GNU Affero General Public License v3.0 or
+later (AGPL-3.0-or-later); see LICENSE.
+
+Based on the mod layout of tinkerglass-org/tinkerglass (AGPL-3.0-or-later).
+
+third_party/wfb-ng is part of svpcom/wfb-ng by Vasily Evseenko, under the GNU
+General Public License version 3; see third_party/wfb-ng/LICENSE.txt. Code
+derived from it keeps that licence and its copyright notices.
+
+Not affiliated with, authorized, or endorsed by DJI, OpenIPC or wfb-ng.
