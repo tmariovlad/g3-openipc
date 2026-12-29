@@ -140,19 +140,22 @@ static int parse_log_timestamps_ms(const char *log_text, const char *needle, int
     int n = 0;
 
     while (p != NULL && *p != '\0' && n < max_out) {
+        const char *line_end = strchr(p, '\n');
+
         if (*p == '[') {
             char *end = NULL;
+            const char *hit = NULL;
             long long ts = strtoll(p + 1, &end, 10);
 
-            if (end != NULL && *end == ']' && strstr(p, needle) != NULL) {
+            hit = strstr(p, needle);
+            if (end != NULL && *end == ']' && hit != NULL && (line_end == NULL || hit < line_end)) {
                 out[n++] = (int64_t)ts;
             }
         }
-        p = strchr(p, '\n');
-        if (p == NULL) {
+        if (line_end == NULL) {
             break;
         }
-        p++;
+        p = line_end + 1;
     }
     return n;
 }
