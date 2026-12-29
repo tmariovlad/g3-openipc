@@ -59,9 +59,6 @@ def main() -> int:
 
     work = subprocess.check_output(["mktemp", "-d"], text=True).strip()
     try:
-        stub = os.path.join(root, "test/mod_build_link_stub.c")
-        assert os.path.isfile(stub)
-
         for name, unit in bins.items():
             if unit.get("language") in ("cxx", "c++"):
                 continue
@@ -72,15 +69,6 @@ def main() -> int:
             includes = unit.get("include") or []
             cflags = list(unit.get("cflags") or [])
             libs = list(unit.get("libs") or [])
-            extra_srcs: list[str] = []
-            defines: list[str] = []
-
-            if name == "oipc_session":
-                defines.append("-DOIPC_SESSION_TEST_BUILD")
-                extra_srcs.append(stub)
-            elif name == "oipc_view":
-                defines.append("-DOIPC_VIEW_TEST")
-                extra_srcs.append(stub)
 
             out = os.path.join(work, name)
             cmd = [
@@ -89,13 +77,11 @@ def main() -> int:
                 "-Wall",
                 "-Wextra",
                 "-Werror",
-                *defines,
             ]
             for inc in includes:
                 cmd += ["-I", os.path.join(root, inc)]
             cmd += cflags
             cmd += [os.path.join(root, s) for s in srcs]
-            cmd += extra_srcs
             cmd += ["-o", out]
             for lib in libs:
                 cmd += [f"-l{lib}"]
