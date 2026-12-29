@@ -6,6 +6,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import json
+import os
 import struct
 import sys
 from pathlib import Path
@@ -29,6 +30,7 @@ AEAD_KEY = 32
 AEAD_ABYTES = 16
 
 MAGIC = b"WFBV1\x00"
+ZFEX_SIMD_ALIGNMENT = 16
 EXPECTED_CASES = [
     {"name": "k1_n1_s1", "k": 1, "n": 1, "payload_len": 1, "seed_base": 1001},
     {"name": "k1_n1_s64", "k": 1, "n": 1, "payload_len": 64, "seed_base": 1002},
@@ -188,6 +190,82 @@ def cleartext_user_payload(decrypted: bytes) -> bytes | None:
     return decrypted[3 : 3 + psz]
 
 
+def _round_up_simd(size: int) -> int:
+    mask = ZFEX_SIMD_ALIGNMENT - 1
+    return (size + mask) & ~mask
+
+
+def _load_zfex():
+    path = os.environ.get("WFB_VECTOR_ZFEX_SO")
+    if not path:
+        raise RuntimeError("WFB_VECTOR_ZFEX_SO not set")
+    lib = ctypes.CDLL(path)
+    lib.fec_new.argtypes = [
+        ctypes.c_uint16,
+        ctypes.c_uint16,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.fec_new.restype = ctypes.c_int
+    lib.fec_free.argtypes = [ctypes.c_void_p]
+    lib.fec_free.restype = ctypes.c_int
+    lib.fec_encode_simd.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)),
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)),
+        ctypes.c_size_t,
+    ]
+    lib.fec_encode_simd.restype = ctypes.c_int
+    return lib
+
+
+def _aligned_block(data: bytes, block_sz: int) -> ctypes.Array:
+    buf = (ctypes.c_uint8 * block_sz)()
+    if len(data) > block_sz:
+        raise ValueError("fec block overflow")
+    if data:
+        ctypes.memmove(buf, data, len(data))
+    return buf
+
+
+def verify_block0_fec(
+    lib,
+    k: int,
+    n: int,
+    shards: dict[int, bytes],
+) -> None:
+    if set(shards.keys()) != set(range(n)):
+        raise AssertionError(f"block 0 missing fragments: have {sorted(shards)} need 0..{n - 1}")
+
+    max_packet_size = max(len(shards[i]) for i in range(k))
+    block_sz = _round_up_simd(max_packet_size)
+
+    fec_p = ctypes.c_void_p()
+    if lib.fec_new(k, n, ctypes.byref(fec_p)) != 0:
+        raise RuntimeError("fec_new failed")
+
+    try:
+        prim_ptrs = (ctypes.POINTER(ctypes.c_uint8) * k)()
+        prim_bufs = [_aligned_block(shards[i], block_sz) for i in range(k)]
+        for i in range(k):
+            prim_ptrs[i] = ctypes.cast(prim_bufs[i], ctypes.POINTER(ctypes.c_uint8))
+
+        parity_ptrs = (ctypes.POINTER(ctypes.c_uint8) * (n - k))()
+        parity_bufs = [(ctypes.c_uint8 * block_sz)() for _ in range(n - k)]
+        for i in range(n - k):
+            parity_ptrs[i] = ctypes.cast(parity_bufs[i], ctypes.POINTER(ctypes.c_uint8))
+
+        if lib.fec_encode_simd(fec_p, prim_ptrs, parity_ptrs, block_sz) != 0:
+            raise RuntimeError("fec_encode_simd failed")
+
+        for j in range(k, n):
+            got = shards[j]
+            expect = bytes(parity_bufs[j - k][: len(got)])
+            if got != expect:
+                raise AssertionError(f"parity fragment {j} does not match zfex encode")
+    finally:
+        lib.fec_free(fec_p)
+
+
 def parse_fragment_nonce(pkt: bytes) -> tuple[int, int]:
     body = pkt[WRXFWD_SIZE:]
     if len(body) < WBLOCK_HDR_SIZE:
@@ -196,7 +274,7 @@ def parse_fragment_nonce(pkt: bytes) -> tuple[int, int]:
     return (nonce >> 8), (nonce & 0xFF)
 
 
-def verify_case(lib, case_dir: Path, spec: dict[str, int | str]) -> None:
+def verify_case(lib, zfex, case_dir: Path, spec: dict[str, int | str]) -> None:
     meta = json.loads((case_dir / "meta.json").read_text())
     if int(meta["k"]) != int(spec["k"]) or int(meta["n"]) != int(spec["n"]):
         raise AssertionError(
@@ -207,6 +285,9 @@ def verify_case(lib, case_dir: Path, spec: dict[str, int | str]) -> None:
         raise AssertionError(
             f"{case_dir.name}: expected epoch/link_id/radio_port = 0/0/0 in meta"
         )
+    for port_key in ("input_port", "debug_port"):
+        if port_key not in meta or int(meta[port_key]) <= 0 or int(meta[port_key]) > 65535:
+            raise AssertionError(f"{case_dir.name}: invalid or missing {port_key} in meta")
 
     want_payload_specs = expected_payload_specs(spec)
     if meta.get("payloads") != want_payload_specs:
@@ -263,8 +344,7 @@ def verify_case(lib, case_dir: Path, spec: dict[str, int | str]) -> None:
     if not data_packets:
         raise AssertionError(f"{case_dir.name}: no data packets captured")
 
-    seen_payloads: list[bytes] = []
-    fragments_by_block: dict[int, set[int]] = {}
+    fragments_by_block: dict[int, dict[int, bytes]] = {}
     for pkt in data_packets:
         dec = decrypt_data(lib, pkt, session_key)
         if dec is None:
@@ -275,25 +355,39 @@ def verify_case(lib, case_dir: Path, spec: dict[str, int | str]) -> None:
             raise AssertionError(
                 f"{case_dir.name}: fragment index {fragment_idx} out of range for n={spec['n']}"
             )
-        fragments_by_block.setdefault(block_idx, set()).add(fragment_idx)
-
-        user = cleartext_user_payload(dec)
-        if user is not None:
-            seen_payloads.append(user)
-
-    if not seen_payloads:
-        raise AssertionError(f"{case_dir.name}: no decrypted data payloads")
+        block = fragments_by_block.setdefault(block_idx, {})
+        if fragment_idx in block:
+            raise AssertionError(
+                f"{case_dir.name}: duplicate fragment block={block_idx} idx={fragment_idx}"
+            )
+        block[fragment_idx] = dec
 
     full_fragment_set = set(range(int(spec["n"])))
-    if not any(fragments == full_fragment_set for fragments in fragments_by_block.values()):
-        have = sorted((blk, sorted(frags)) for blk, frags in fragments_by_block.items())
+    if not any(set(frags.keys()) == full_fragment_set for frags in fragments_by_block.values()):
+        have = sorted(
+            (blk, sorted(frags.keys())) for blk, frags in fragments_by_block.items()
+        )
         raise AssertionError(
             f"{case_dir.name}: no block has all fragment indices 0..{int(spec['n']) - 1}; got {have}"
         )
 
-    for want in expected_payloads:
-        if want not in seen_payloads:
-            raise AssertionError(f"{case_dir.name}: missing payload len={len(want)}")
+    block0 = fragments_by_block.get(0)
+    if block0 is None:
+        raise AssertionError(f"{case_dir.name}: no block 0 in capture")
+
+    k = int(spec["k"])
+    n = int(spec["n"])
+    for i in range(k):
+        user = cleartext_user_payload(block0[i])
+        if user is None:
+            raise AssertionError(f"{case_dir.name}: block0 fragment {i} has no user payload")
+        if user != expected_payloads[i]:
+            raise AssertionError(
+                f"{case_dir.name}: block0 fragment {i} payload mismatch "
+                f"(len {len(user)} vs expected {len(expected_payloads[i])})"
+            )
+
+    verify_block0_fec(zfex, k, n, block0)
 
 
 def main(argv: list[str]) -> int:
@@ -310,9 +404,10 @@ def main(argv: list[str]) -> int:
         )
 
     lib = _load_sodium()
+    zfex = _load_zfex()
     for name in want_cases:
         print(f"verify {name}", flush=True)
-        verify_case(lib, out / name, EXPECTED_BY_NAME[name])
+        verify_case(lib, zfex, out / name, EXPECTED_BY_NAME[name])
     print(f"verified {len(want_cases)} vector case(s)", flush=True)
     return 0
 

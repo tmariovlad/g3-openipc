@@ -7,7 +7,7 @@ format is stored in the repository (no keys, no packet dumps).
 
 ```text
 OUT_DIR/
-  index.json          # list of case directory names
+  index.json          # object `{"cases": [<case names>]}` in capture order
   <case>/
     meta.json         # generator parameters and payload seed/length specs
     gs.key            # RX keypair (gs secret + drone public), mode 0600, ephemeral

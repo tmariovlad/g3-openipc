@@ -23,6 +23,22 @@ else
 fi
 mkdir -p "$OUT_DIR" "$TOOL_DIR"
 
+repo_real="$(cd "$REPO_ROOT" && pwd)"
+out_real="$(cd "$OUT_DIR" && pwd)"
+tool_real="$(cd "$TOOL_DIR" && pwd)"
+case "$out_real" in
+  "$repo_real" | "$repo_real"/*)
+    echo "OUT_DIR must be outside the repository" >&2
+    exit 1
+    ;;
+esac
+case "$tool_real" in
+  "$repo_real" | "$repo_real"/*)
+    echo "TOOL_DIR must be outside the repository" >&2
+    exit 1
+    ;;
+esac
+
 cleanup() {
   if [ "$OWN_TOOL_DIR" -eq 1 ]; then
     rm -rf "$TOOL_DIR"
@@ -73,14 +89,10 @@ CASES=(
 )
 
 index_cases=()
-base_port=45000
 
 run_case() {
   local name="$1" k="$2" n="$3" plen="$4" seed="$5"
   local case_dir="$OUT_DIR/$name"
-  local input_port debug_port
-  input_port=$((base_port++))
-  debug_port=$((base_port++))
   mkdir -p "$case_dir"
 
   (
@@ -106,14 +118,12 @@ run_case() {
   "epoch": 0,
   "link_id": 0,
   "radio_port": 0,
-  "input_port": $input_port,
-  "debug_port": $debug_port,
   "wlan_label": "vectordummy",
   "payloads": $payloads_json
 }
 EOF
 
-  python3 - "$case_dir" "$input_port" "$debug_port" <<'PY'
+  python3 - "$case_dir" <<'PY'
 import json
 import os
 import socket
@@ -127,9 +137,24 @@ from pathlib import Path
 import numpy as np
 
 case_dir = Path(sys.argv[1])
-input_port = int(sys.argv[2])
-debug_port = int(sys.argv[3])
 meta = json.loads((case_dir / "meta.json").read_text())
+k = int(meta["k"])
+n = int(meta["n"])
+
+
+def bind_ephemeral():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", 0))
+    port = int(sock.getsockname()[1])
+    return sock, port
+
+
+cap, debug_port = bind_ephemeral()
+_send_probe, input_port = bind_ephemeral()
+_send_probe.close()
+meta["input_port"] = input_port
+meta["debug_port"] = debug_port
+(case_dir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
 wfb_tx_guard = os.environ["WFB_TX_GUARD"]
 wfb_tx = str(Path(os.environ["TOOL_DIR"]) / "wfb_tx")
 
@@ -144,17 +169,23 @@ def payload_bytes(spec):
     return rng.integers(0, 256, n, dtype=np.uint8).tobytes()
 
 
-def capture_worker(sock, parts, done):
+def datagram_count(parts):
+    return (len(parts) - 1) // 2
+
+
+def capture_worker(sock, parts, done, need_datagrams):
     sock.settimeout(0.2)
     while True:
         try:
             data, _ = sock.recvfrom(65535)
         except socket.timeout:
-            if done.is_set():
+            if done.is_set() and datagram_count(parts) >= need_datagrams:
                 return
             continue
         parts.append(struct.pack(">I", len(data)))
         parts.append(data)
+        if done.is_set() and datagram_count(parts) >= need_datagrams:
+            return
 
 
 def stop_tx(proc):
@@ -168,11 +199,12 @@ def stop_tx(proc):
     return stderr_data.decode(errors="replace") if stderr_data else ""
 
 
-cap = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-cap.bind(("127.0.0.1", debug_port))
 parts = [MAGIC]
 done = threading.Event()
-cap_thread = threading.Thread(target=capture_worker, args=(cap, parts, done), daemon=True)
+need_datagrams = 1 + int(meta["n"])
+cap_thread = threading.Thread(
+    target=capture_worker, args=(cap, parts, done, need_datagrams), daemon=True
+)
 cap_thread.start()
 
 cmd = [
@@ -198,7 +230,11 @@ cmd = [
     meta["wlan_label"],
 ]
 tx = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-time.sleep(0.3)
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    if tx.poll() is not None:
+        break
+    time.sleep(0.05)
 if tx.poll() is not None:
     err = stop_tx(tx)
     raise SystemExit(f"wfb_tx exited early: {err}")
@@ -207,9 +243,11 @@ send = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 for spec in meta["payloads"]:
     send.sendto(payload_bytes(spec), ("127.0.0.1", input_port))
 
-time.sleep(0.4)
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline and datagram_count(parts) < need_datagrams:
+    time.sleep(0.05)
 done.set()
-cap_thread.join(timeout=2.0)
+cap_thread.join(timeout=3.0)
 if len(parts) <= 1:
     err = stop_tx(tx)
     raise SystemExit(f"no debug packets captured for {case_dir.name}: {err}")
