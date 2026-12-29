@@ -74,11 +74,12 @@ mode behind `tools/run_wfb_tx_guard.sh`, and `tools/make_ofdm_vectors.py` turns 
 - **`mod.json` is under test.** `tools/check_build.sh` and `test/mod_build_manifest.py` both require a fixed phrase in
   its `description` and require that `oipc_usb` and `oipc_onboard` are absent from `build.bins`. One `.cpp` entry
   there breaks the whole device build, because the tinkerglass builder compiles only C.
-- **`oipc_onboard` exists, although some text says it does not.** `service/oipc_onboard.c` is on `main` and
-  `test/lane-o-onb-wfb.sh` builds and tests it. `docs/device-build.md`, the `mod.json` description and the two checks
-  above still say otherwise; update them together.
+- **`oipc_onboard` is built only by the host tests** (`test/lane-o-onb-wfb.sh`). It stays out of `build.bins` until its
+  goggles build has been checked. When that changes, update the `mod.json` description, `docs/device-build.md` and the
+  two checks above together.
 - **`oipc_onboard` rejects the default channel.** It accepts only 5470-5969 MHz, and the default channel 36 is
-  5180 MHz. The width is always 10 MHz for onboard, and USB turns 10 into 20.
+  5180 MHz; the channel help in `mod.json` says that it needs 94 or higher. The width is always
+  10 MHz for onboard, and USB turns 10 into 20.
 - `host-tests.sh` fails if a transmit call name (such as `pcap_inject` or `AF_PACKET`) appears anywhere in `service/`,
   `usb/` or `include/`, comments included, or if any `*.key` file is in the tree.
 - Copied code (`third_party/`, `service/onboard/`, the `fpvos_*` files) has its origin and commit recorded in
@@ -92,7 +93,8 @@ mode behind `tools/run_wfb_tx_guard.sh`, and `tools/make_ofdm_vectors.py` turns 
 - [docs/usb-probe.md](docs/usb-probe.md): `tools/usb_probe.sh`, which checks on the goggles whether the USB-C port can
   be a host (OTG) for the RTL8812EU adapter.
 - [docs/onboard-radio.md](docs/onboard-radio.md): what an OpenIPC air unit must transmit for the onboard decoder
-  (10 MHz, MCS 1-4, no STBC or LDPC); stock firmware does not.
+  (10 MHz, MCS 1-4, no STBC or LDPC); stock firmware does not. Its Falcon MAC filter section describes the original
+  code; the port here has that filter off.
 - [docs/onboard-dsp.md](docs/onboard-dsp.md): cost of moving the onboard receiver to the radio's CEVA DSP; the FFT
   kernel in `dsp/` runs only in the simulator.
 - [service/onboard/README.md](service/onboard/README.md): changes from Falcon and which frames are dropped.
