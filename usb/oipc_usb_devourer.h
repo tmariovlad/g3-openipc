@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 
-/* Return 0 on success; positive errno-style failure otherwise. */
+/* Return 0 on success; negative errno on failure. */
 int oipc_usb_devourer_run(const char *usb_device_path, uint32_t channel_id, uint8_t wifi_channel,
                           unsigned width_mhz, uint16_t udp_port);
 

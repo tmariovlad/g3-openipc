@@ -5,6 +5,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #include "oipc_usb_wire.h"
 
 typedef struct oipc_usb_fwd oipc_usb_fwd;
@@ -22,5 +26,9 @@ void oipc_usb_fwd_close(oipc_usb_fwd *fwd);
  */
 int oipc_usb_fwd_frame(oipc_usb_fwd *fwd, const oipc_usb_wrxfwd *meta, const uint8_t *ieee80211, size_t ieee_len,
                        int fcs_present);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* OIPC_USB_FWD_H */

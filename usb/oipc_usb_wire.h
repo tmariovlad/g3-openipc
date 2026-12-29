@@ -1,14 +1,18 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * wrxfwd and IEEE 802.11 filter constants for the GPL-2.0 usb forwarder.
- * Wire layout matches wfb-ng wrxfwd_t and include/oipc_wire.h; this header must
- * not include any AGPL or GPL-3.0 file from this repository.
+ * wrxfwd wire layout and wfb-ng air-frame filter for the GPL-2.0 usb forwarder.
+ * wrxfwd layout matches wfb-ng wrxfwd_t; this header must not include any AGPL
+ * or GPL-3.0 file from this repository.
  */
 #ifndef OIPC_USB_WIRE_H
 #define OIPC_USB_WIRE_H
 
 #include <stddef.h>
 #include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 #define OIPC_USB_RX_ANT_MAX 4u
 
@@ -48,5 +52,9 @@ oipc_usb_wire_status oipc_usb_ieee80211_match(const uint8_t *buf, size_t len, ui
 
 oipc_usb_wire_status oipc_usb_ieee80211_payload(const uint8_t *buf, size_t len, uint32_t channel_id,
                                                   const uint8_t **payload, size_t *payload_len);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* OIPC_USB_WIRE_H */

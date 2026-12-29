@@ -7,12 +7,12 @@
 #include "oipc_usb_devourer.h"
 
 #include "oipc_usb_fwd.h"
+#include "oipc_usb_meta.h"
+#include "oipc_usb_pkt.h"
 
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <fcntl.h>
 #include <memory>
 #include <thread>
@@ -26,7 +26,6 @@
 #include "SignalStop.h"
 #include "UsbOpen.h"
 #include "WiFiDriver.h"
-#include "env_config.h"
 
 namespace {
 
@@ -39,59 +38,16 @@ struct RunState {
     unsigned width_mhz = 20;
 };
 
-static uint16_t ieee_channel_freq_mhz(uint8_t channel)
+static oipc_usb_rx_phy phy_from_attrib(const rx_pkt_attrib &a)
 {
-    if (channel >= 1 && channel <= 14) {
-        if (channel == 14) {
-            return 2484;
-        }
-        return (uint16_t)(2407 + channel * 5);
-    }
-    return (uint16_t)(5000 + channel * 5);
-}
-
-static uint8_t desc_rate_to_mcs(uint16_t data_rate)
-{
-    if (data_rate >= 0x100) {
-        return (uint8_t)((data_rate >> 4) & 0x0f);
-    }
-    if (data_rate >= 0x80) {
-        return (uint8_t)(data_rate & 0x7f);
-    }
-    return (uint8_t)(data_rate & 0x0f);
-}
-
-static uint8_t attrib_bw_to_mhz(uint8_t bw, unsigned default_mhz)
-{
-    switch (bw) {
-    case 0:
-        return 20;
-    case 1:
-        return 40;
-    case 2:
-        return 80;
-    default:
-        return (uint8_t)default_mhz;
-    }
-}
-
-static void fill_wrxfwd(const RunState &st, const rx_pkt_attrib &a, oipc_usb_wrxfwd *out)
-{
-    out->wlan_idx = 0;
+    oipc_usb_rx_phy phy{};
+    phy.data_rate = a.data_rate;
+    phy.bw = a.bw;
     for (unsigned i = 0; i < OIPC_USB_RX_ANT_MAX; ++i) {
-        if (i < 2 && a.rssi[i] != 0) {
-            out->antenna[i] = (uint8_t)i;
-            out->rssi[i] = (int8_t)a.rssi[i];
-            out->noise[i] = a.snr[i] != 0 ? (int8_t)(out->rssi[i] - (int8_t)a.snr[i]) : out->rssi[i];
-        } else {
-            out->antenna[i] = 0xff;
-            out->rssi[i] = -127;
-            out->noise[i] = 127;
-        }
+        phy.rssi_pwdb[i] = a.rssi[i];
+        phy.snr_half_db[i] = a.snr[i];
     }
-    out->freq_mhz = ieee_channel_freq_mhz(st.wifi_channel);
-    out->mcs_index = desc_rate_to_mcs(a.data_rate);
-    out->bandwidth = attrib_bw_to_mhz(a.bw, st.width_mhz);
+    return phy;
 }
 
 static void on_packet(RunState *st, const Packet &packet)
@@ -99,14 +55,10 @@ static void on_packet(RunState *st, const Packet &packet)
     if (st == nullptr || st->fwd == nullptr || packet.Data.empty()) {
         return;
     }
-    if (packet.RxAtrib.crc_err || packet.RxAtrib.icv_err) {
-        return;
-    }
-
-    oipc_usb_wrxfwd meta{};
-    fill_wrxfwd(*st, packet.RxAtrib, &meta);
+    const oipc_usb_rx_phy phy = phy_from_attrib(packet.RxAtrib);
     const int fcs = packet.RxAtrib.fcs_present ? 1 : 0;
-    (void)oipc_usb_fwd_frame(st->fwd, &meta, packet.Data.data(), packet.Data.size(), fcs);
+    (void)oipc_usb_pkt_forward(st->fwd, &phy, st->wifi_channel, st->width_mhz, packet.Data.data(), packet.Data.size(),
+                               fcs, packet.RxAtrib.crc_err ? 1 : 0, packet.RxAtrib.icv_err ? 1 : 0);
 }
 
 static ChannelWidth_t width_enum(unsigned mhz)
@@ -126,6 +78,12 @@ extern "C" int oipc_usb_devourer_run(const char *usb_device_path, uint32_t chann
                                      unsigned width_mhz, uint16_t udp_port)
 {
     RunState st{};
+    std::unique_ptr<IRadio> radio;
+    libusb_device_handle *handle = nullptr;
+    libusb_context *ctx = nullptr;
+    int usb_fd = -1;
+    int rc = 0;
+
     st.wifi_channel = wifi_channel;
     st.width_mhz = width_mhz;
     st.fwd = oipc_usb_fwd_open(channel_id, udp_port);
@@ -138,21 +96,20 @@ extern "C" int oipc_usb_devourer_run(const char *usb_device_path, uint32_t chann
         return -EINVAL;
     }
 
-    int usb_fd = open(usb_device_path, O_RDWR | O_CLOEXEC);
+    usb_fd = open(usb_device_path, O_RDWR | O_CLOEXEC);
     if (usb_fd < 0) {
+        rc = -errno;
         oipc_usb_fwd_close(st.fwd);
-        return -errno;
+        return rc;
     }
 
-    libusb_context *ctx = nullptr;
     if (libusb_init(&ctx) != 0) {
         close(usb_fd);
         oipc_usb_fwd_close(st.fwd);
         return -EIO;
     }
 
-    libusb_device_handle *handle = nullptr;
-    int rc = libusb_wrap_sys_device(ctx, static_cast<intptr_t>(usb_fd), &handle);
+    rc = libusb_wrap_sys_device(ctx, static_cast<intptr_t>(usb_fd), &handle);
     if (rc != 0 || handle == nullptr) {
         libusb_exit(ctx);
         close(usb_fd);
@@ -160,26 +117,28 @@ extern "C" int oipc_usb_devourer_run(const char *usb_device_path, uint32_t chann
         return -EIO;
     }
 
-    libusb_device *dev = libusb_get_device(handle);
-    struct libusb_device_descriptor desc{};
-    if (libusb_get_device_descriptor(dev, &desc) != 0) {
-        libusb_close(handle);
-        libusb_exit(ctx);
-        close(usb_fd);
-        oipc_usb_fwd_close(st.fwd);
-        return -EIO;
-    }
-    if (desc.idVendor != kVid || desc.idProduct != kPid) {
-        libusb_close(handle);
-        libusb_exit(ctx);
-        close(usb_fd);
-        oipc_usb_fwd_close(st.fwd);
-        return -ENODEV;
+    {
+        libusb_device *dev = libusb_get_device(handle);
+        struct libusb_device_descriptor desc{};
+        if (libusb_get_device_descriptor(dev, &desc) != 0) {
+            libusb_close(handle);
+            libusb_exit(ctx);
+            close(usb_fd);
+            oipc_usb_fwd_close(st.fwd);
+            return -EIO;
+        }
+        if (desc.idVendor != kVid || desc.idProduct != kPid) {
+            libusb_close(handle);
+            libusb_exit(ctx);
+            close(usb_fd);
+            oipc_usb_fwd_close(st.fwd);
+            return -ENODEV;
+        }
     }
 
     auto logger = std::make_shared<Logger>();
     std::shared_ptr<devourer::UsbDeviceLock> usb_lock;
-    int iface = devourer::find_wifi_interface(handle);
+    const int iface = devourer::find_wifi_interface(handle);
     rc = devourer::claim_interface_then_reset(handle, iface, logger, true, usb_lock, {}, ctx);
     if (rc != 0) {
         libusb_close(handle);
@@ -189,8 +148,11 @@ extern "C" int oipc_usb_devourer_run(const char *usb_device_path, uint32_t chann
         return -EBUSY;
     }
 
-    WiFiDriver driver(logger);
-    std::unique_ptr<IRadio> radio = driver.CreateRadio(handle, ctx, usb_lock, devourer_config_from_env());
+    {
+        WiFiDriver driver(logger);
+        const devourer::DeviceConfig cfg{};
+        radio = driver.CreateRadio(handle, ctx, usb_lock, cfg);
+    }
     if (!radio) {
         libusb_close(handle);
         libusb_exit(ctx);
@@ -201,17 +163,27 @@ extern "C" int oipc_usb_devourer_run(const char *usb_device_path, uint32_t chann
 
     SelectedChannel ch{};
     ch.Channel = wifi_channel;
-    ch.ChannelOffset = 0;
+    ch.ChannelOffset = oipc_usb_wifi_channel_offset(wifi_channel, width_mhz);
     ch.ChannelWidth = width_enum(width_mhz);
 
     install_devourer_signal_handlers();
+    std::atomic<bool> rx_failed{false};
     std::thread rx_thread([&]() {
-        auto proc = [&st](const Packet &p) { on_packet(&st, p); };
-        radio->Init(proc, ch);
+        try {
+            auto proc = [&st](const Packet &p) { on_packet(&st, p); };
+            radio->Init(proc, ch);
+        } catch (...) {
+            rx_failed.store(true);
+        }
+        g_devourer_should_stop.store(true);
     });
 
     while (!g_devourer_should_stop.load()) {
         usleep(200000);
+    }
+
+    if (rx_failed.load()) {
+        rc = -EIO;
     }
 
     radio->StopRxLoop();
@@ -219,9 +191,12 @@ extern "C" int oipc_usb_devourer_run(const char *usb_device_path, uint32_t chann
         rx_thread.join();
     }
 
+    radio.reset();
+    usb_lock.reset();
+
     oipc_usb_fwd_close(st.fwd);
     libusb_close(handle);
     libusb_exit(ctx);
     close(usb_fd);
-    return 0;
+    return rc;
 }

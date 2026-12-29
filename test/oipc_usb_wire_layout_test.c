@@ -9,6 +9,8 @@
 
 int main(void)
 {
+    unsigned i;
+
     assert(oipc_usb_wrxfwd_wire_size() == oipc_wrxfwd_wire_size());
     assert(oipc_usb_wrxfwd_wire_size() == 17u);
     assert(sizeof(oipc_usb_wrxfwd) == sizeof(oipc_wrxfwd));
@@ -34,8 +36,11 @@ int main(void)
     assert(dec.freq_mhz == enc.freq_mhz);
     assert(dec.mcs_index == enc.mcs_index);
     assert(dec.bandwidth == enc.bandwidth);
-    assert(dec.rssi[0] == enc.rssi[0]);
-    assert(dec.noise[1] == enc.noise[1]);
+    for (i = 0; i < OIPC_USB_RX_ANT_MAX; ++i) {
+        assert(dec.antenna[i] == enc.antenna[i]);
+        assert(dec.rssi[i] == enc.rssi[i]);
+        assert(dec.noise[i] == enc.noise[i]);
+    }
 
     return 0;
 }

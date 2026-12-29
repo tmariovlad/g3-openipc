@@ -11,47 +11,28 @@ trap 'rm -rf "$TMPDIR"' EXIT
 
 LAYOUT_TEST="$TMPDIR/oipc_usb_wire_layout_test"
 FWD_TEST="$TMPDIR/oipc_usb_fwd_test"
+META_TEST="$TMPDIR/oipc_usb_meta_test"
+PKT_TEST="$TMPDIR/oipc_usb_pkt_test"
+OPTS_TEST="$TMPDIR/oipc_usb_opts_test"
+USB_PKT=(usb/oipc_usb_wire.c usb/oipc_usb_meta.c usb/oipc_usb_pkt.c usb/oipc_usb_fwd.c)
 
 cc "${CFLAGS[@]}" test/oipc_usb_wire_layout_test.c usb/oipc_usb_wire.c service/oipc_wire.c -o "$LAYOUT_TEST"
 cc "${CFLAGS[@]}" test/oipc_usb_fwd_test.c usb/oipc_usb_wire.c usb/oipc_usb_fwd.c service/oipc_wire.c -o "$FWD_TEST"
+cc "${CFLAGS[@]}" test/oipc_usb_meta_test.c usb/oipc_usb_meta.c -o "$META_TEST"
+cc "${CFLAGS[@]}" test/oipc_usb_pkt_test.c "${USB_PKT[@]}" -o "$PKT_TEST"
+cc "${CFLAGS[@]}" test/oipc_usb_opts_test.c usb/oipc_usb_opts.c -o "$OPTS_TEST"
 
 "$LAYOUT_TEST"
 "$FWD_TEST"
+"$META_TEST"
+"$PKT_TEST"
+"$OPTS_TEST"
 
-# Receive only: usb sources must not invoke devourer TX or libusb injection paths.
-if grep -rnwE 'send_packet|send_packets|InitWrite|Inject|pcap_inject|pcap_sendpacket|txdemo' usb/; then
+# Receive only: no devourer TX, libusb transfer submission, or suffixed/cased variants.
+TX_RE='send_packet|send_packets|InitWrite|Inject|pcap_inject|pcap_sendpacket|txdemo|libusb_bulk_transfer|libusb_interrupt_transfer|libusb_control_transfer|libusb_submit_transfer|[Ss]end_[Pp]acket|[Ss]end_[Pp]ackets'
+if grep -rniE "$TX_RE" usb/; then
   echo "transmit or injection call referenced in usb sources" >&2
   exit 1
 fi
-
-python3 - <<'PY'
-import struct
-
-# Cross-check usb encoder against the same wrxfwd bytes as lane-o-headers.
-from pathlib import Path
-
-wire_c = Path("usb/oipc_usb_wire.c").read_text()
-assert "WRXFWD_WIRE_SIZE" in wire_c
-enc = struct.pack(
-    ">B4B4b4bHBB",
-    2,
-    0,
-    1,
-    255,
-    255,
-    -30,
-    -127,
-    -127,
-    -127,
-    4,
-    127,
-    127,
-    127,
-    5745,
-    3,
-    20,
-)
-assert len(enc) == 17
-PY
 
 echo "oipc_usb: ok"
