@@ -26,8 +26,14 @@ tinkerglass-mod-fpvos (derived C sources)
   https://github.com/bkleiner/tinkerglass-mod-fpvos at commit ec095364.
   service/video_out.c, service/panel_out.c, service/fpvos_enlarge.c, include/video_out.h,
   include/panel_out.h, include/fpvos_enlarge.h, include/fpvos_panel.h, include/fpvos_hz.h,
-  include/fpvos_lead.h, and include/fpvos_sps.h: adapted for g3-openipc with include/tg_contract.h
-  constants only where the full tinkerglass generated header is not vendored. AGPL-3.0-or-later.
+  and include/fpvos_sps.h: adapted for g3-openipc. AGPL-3.0-or-later.
+
+  include/fpvos_lead.h comes from the same fpvos commit above; that file documents
+  that its LEAD logic is a C adaptation of kestrel-gnd display/lead_lock.hpp,
+  lock_target.hpp and lead_runner.hpp, with figures, under GPL-3.0.
+
+  include/tg_contract.h is new in this repository: a minimal stand-in for the
+  generated tinkerglass tg_contract.h used by video_out's gui_hide run-path constants.
 
 Referenced, not bundled:
   tinkerglass (AGPL-3.0-or-later) https://github.com/tinkerglass-org/tinkerglass

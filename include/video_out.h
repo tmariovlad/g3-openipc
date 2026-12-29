@@ -28,7 +28,7 @@ typedef struct fpvos_video_out fpvos_video_out;
 /* Open VC8000D hardware decoder + VIDEO0 display plane (VOP0) and acquire the
  * core.display gui_hide lease so the picture is visible beneath the UI. 1280x720 is enlarged to the whole panel.
  * strips: how many a picture comes in (2..FPVOS_STRIPS_MAX), else whole ones. Then the decoders open only with the first pictures, of one kind or
- * the other: one that opens beside another that already decodes has restarted the goggles (fpvos_strips_gate.h).
+ * the other; running strip and whole-picture decoder setups together has restarted goggles in upstream fpvos testing.
  * hide_gui: 0 no lease. While the UI shows it gets all the buttons.
  * Returns NULL on failure (e.g. non-goggles host or display unavailable). */
 fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui, int strips);

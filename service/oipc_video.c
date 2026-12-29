@@ -35,7 +35,7 @@ static void on_access_unit(void *ctx, const uint8_t *data, size_t len, int keyfr
     (void)fpvos_video_submit_au(v->vout, data, len, mono_us());
 }
 
-struct oipc_video *oipc_video_create(enum oipc_rtp_codec codec, int width, int height, int hide_gui, int strips,
+struct oipc_video *oipc_video_create(enum oipc_rtp_codec codec, int width, int height, int hide_gui,
                                      unsigned reorder_depth)
 {
     struct oipc_video *v = calloc(1, sizeof *v);
@@ -43,7 +43,8 @@ struct oipc_video *oipc_video_create(enum oipc_rtp_codec codec, int width, int h
         return NULL;
     }
     int vcodec = codec == OIPC_RTP_H265 ? FPVOS_CODEC_HEVC : FPVOS_CODEC_H264;
-    v->vout = fpvos_video_open(vcodec, width, height, hide_gui, strips);
+    /* Strip submit path is not connected to oipc_rtp access units yet. */
+    v->vout = fpvos_video_open(vcodec, width, height, hide_gui, 0);
     if (!v->vout) {
         free(v);
         return NULL;

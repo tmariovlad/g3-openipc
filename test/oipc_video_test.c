@@ -89,7 +89,7 @@ static void test_rtp_to_fake_decoder(void)
     const size_t exp_len = build_h265_key_annexb_au(exp);
 
     oipc_video_hal_fake_reset();
-    struct oipc_video *pipe = oipc_video_create(OIPC_RTP_H265, 1920, 1080, 0, 0, 0);
+    struct oipc_video *pipe = oipc_video_create(OIPC_RTP_H265, 1920, 1080, 0, 0);
     expect(pipe != NULL, "oipc_video_create");
     if (!pipe) {
         return;
@@ -124,7 +124,7 @@ static void test_nonkey_before_key_no_submit(void)
     uint8_t rtp[128];
 
     oipc_video_hal_fake_reset();
-    struct oipc_video *pipe = oipc_video_create(OIPC_RTP_H265, 1920, 1080, 0, 0, 0);
+    struct oipc_video *pipe = oipc_video_create(OIPC_RTP_H265, 1920, 1080, 0, 0);
     expect(pipe != NULL, "oipc_video_create nonkey");
     if (!pipe) {
         return;
