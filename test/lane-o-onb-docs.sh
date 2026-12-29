@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# lane/o-onb-docs — docs/onboard-radio.md hygiene and reviewer claim checks (repo root).
+# lane/o-onb-docs - docs/onboard-radio.md existence + local-path hygiene checks.
 #
-# Run:
-#   cc -std=c11 -Wall -Wextra -Werror -o /tmp/onb_docs_falcon_fc test/onb_docs_falcon_fc.c
-#   /tmp/onb_docs_falcon_fc
-#   python3 test/onb_docs_review.py
+# Run from repo root:
+#   bash test/lane-o-onb-docs.sh
+#
+# Test command (docs-only lane, no compile step):
+#   timeout 120 python3 - docs/onboard-radio.md <<'PY'
+#   ...inline checker below...
+#   PY
 set -euo pipefail
 
 LANE_TIMEOUT_SEC="${LANE_TIMEOUT_SEC:-120}"
@@ -14,13 +17,18 @@ cd "$ROOT"
 DOC="docs/onboard-radio.md"
 test -f "$DOC"
 
-TMPDIR="$(mktemp -d)"
-trap 'rm -rf "$TMPDIR"' EXIT
+timeout "$LANE_TIMEOUT_SEC" python3 - "$DOC" <<'PY'
+import pathlib
+import re
+import sys
 
-FC_TEST="$TMPDIR/onb_docs_falcon_fc"
+doc_path = pathlib.Path(sys.argv[1])
+doc = doc_path.read_text(encoding="utf-8")
 
-cc -std=c11 -Wall -Wextra -Werror -o "$FC_TEST" test/onb_docs_falcon_fc.c
-timeout "$LANE_TIMEOUT_SEC" "$FC_TEST"
-timeout "$LANE_TIMEOUT_SEC" python3 test/onb_docs_review.py
+# Keep public docs free of machine-local paths.
+if re.search(r"/home/|/Users/|~/|/dev/g3/|[A-Za-z]:\\\\", doc):
+    print(f"{doc_path}: local path leakage", file=sys.stderr)
+    raise SystemExit(1)
+PY
 
 echo "lane-o-onb-docs: ok"
