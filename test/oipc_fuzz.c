@@ -1170,7 +1170,7 @@ static void fuzz_rx_round(oipc_rx *rx, struct fuzz_rx_ctx *ctx, uint8_t *pkt,
     }
     if ((ctx->rounds % 37u) == 19u) {
         memset(pay, 0x3c, sizeof pay);
-        dlen = pack_data(pkt, ctx->session_key, ctx->next_block + 200u, 0, pay, 20u, 0, 0);
+        dlen = pack_data(pkt, ctx->session_key, ctx->next_block, 0, pay, 20u, 0, 0);
         rx_feed(rx, pkt, dlen);
         usleep(8000);
         oipc_rx_flush(rx);
@@ -1181,10 +1181,17 @@ static void fuzz_rx_round(oipc_rx *rx, struct fuzz_rx_ctx *ctx, uint8_t *pkt,
     ctx->rounds++;
 }
 
-static void assert_fuzz_rx_phase(const oipc_rx_fuzz_hit *before)
+static void assert_fuzz_rx_phase(const oipc_rx_fuzz_hit *before, unsigned rounds)
 {
     const oipc_rx_fuzz_hit *x = oipc_rx_fuzz_hits();
+    unsigned done_delta = x->data_block_done - before->data_block_done;
+    unsigned min_done = rounds / 6u;
 
+    if (min_done < 10u) {
+        min_done = 10u;
+    }
+
+    assert(done_delta >= min_done);
     assert(x->data_block_done > before->data_block_done);
     assert(x->data_fec_apply > before->data_fec_apply);
     assert(x->data_bad_frag > before->data_bad_frag);
@@ -1975,9 +1982,6 @@ static void run_fuzz_seed(uint32_t seed, unsigned rounds, const char *keypath, u
     rx_feed(rx_fuzz, fuzz_pkt, fuzz_slen);
     script_rx_fuzz_deep_paths(rx_fuzz, &fuzz_ctx, fuzz_pkt, pk_rx, sk_tx, rx_ch_fuzz);
 
-    oipc_rx_fuzz_hit rx_before = *oipc_rx_fuzz_hits();
-    oipc_rtp_fuzz_hit rtp_before = *oipc_rtp_fuzz_hits();
-
     memset(&rtp_st, 0, sizeof rtp_st);
     rtp_st.seq_h264 = (uint16_t)(2000u + (seed & 0xffu));
     rtp_st.seq_h265 = (uint16_t)(6000u + (seed & 0xffu));
@@ -1987,6 +1991,9 @@ static void run_fuzz_seed(uint32_t seed, unsigned rounds, const char *keypath, u
     oipc_rtp_reset(h264);
     oipc_rtp_reset(h265);
 
+    oipc_rx_fuzz_hit rx_before = *oipc_rx_fuzz_hits();
+    oipc_rtp_fuzz_hit rtp_before = *oipc_rtp_fuzz_hits();
+
     for (unsigned r = 0; r < rounds; r++) {
         if ((r & 3u) == 0u) {
             fuzz_wire_slop(r + seed);
@@ -1995,7 +2002,7 @@ static void run_fuzz_seed(uint32_t seed, unsigned rounds, const char *keypath, u
         fuzz_rtp_round(h264, h265, &rtp_st, r);
     }
 
-    assert_fuzz_rx_phase(&rx_before);
+    assert_fuzz_rx_phase(&rx_before, rounds);
     assert_fuzz_rtp_phase(&rtp_before);
     script_rx_fuzz_tail_probes(rx_fuzz, &fuzz_ctx, fuzz_pkt, pk_rx, sk_tx, rx_ch_fuzz);
     oipc_rx_flush(rx_fuzz);
