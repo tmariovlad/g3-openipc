@@ -64,7 +64,11 @@ static void test_ieee80211_match(void)
     memcpy(frame + OIPC_IEEE80211_HDR_LEN, "WFB!", 4);
 
     assert(oipc_ieee80211_match(frame, sizeof(frame), ch) == OIPC_WIRE_OK);
-    assert(oipc_ieee80211_read_channel_id(frame) == ch);
+    uint32_t parsed_ch = 0;
+    assert(oipc_ieee80211_read_channel_id(frame, sizeof(frame), &parsed_ch) == OIPC_WIRE_OK);
+    assert(parsed_ch == ch);
+    assert(oipc_ieee80211_read_channel_id(frame, OIPC_IEEE80211_CHANNEL_ID_OFF + 3u, &parsed_ch) ==
+           OIPC_WIRE_TRUNCATED);
 
     const uint8_t *payload = NULL;
     size_t plen = 0;
@@ -81,10 +85,13 @@ static void test_ieee80211_match(void)
     assert(oipc_ieee80211_match(frame, sizeof(frame), ch + 1u) == OIPC_WIRE_BAD_CHANNEL);
 
     fill_wfb_ieee(frame, ch, OIPC_IEEE80211_FC0_DATA);
+    write_be32(frame + WFB_SRC_CHANNEL_OFF, ch + 1u);
+    assert(oipc_ieee80211_match(frame, sizeof(frame), ch) == OIPC_WIRE_BAD_CHANNEL);
+
+    fill_wfb_ieee(frame, ch, OIPC_IEEE80211_FC0_DATA);
     write_be32(frame + WFB_DST_CHANNEL_OFF, ch + 1u);
     assert(oipc_ieee80211_match(frame, sizeof(frame), ch) == OIPC_WIRE_BAD_CHANNEL);
 
-    frame[10] = 0x00;
     fill_wfb_ieee(frame, ch, OIPC_IEEE80211_FC0_DATA);
     frame[10] = 0x00;
     assert(oipc_ieee80211_match(frame, sizeof(frame), ch) == OIPC_WIRE_BAD_MAC);
@@ -163,6 +170,8 @@ static void test_inner_headers(void)
     assert(oipc_wsession_hdr_decode(session, 24, &sh) == OIPC_WIRE_TRUNCATED);
     assert(oipc_wsession_hdr_decode(session, 25, &sh) == OIPC_WIRE_OK);
     assert(sh.packet_type == OIPC_WFB_PACKET_SESSION);
+    assert(sh.session_nonce[0] == 0x01);
+    assert(sh.session_nonce[OIPC_CRYPTO_BOX_NONCEBYTES - 1u] == OIPC_CRYPTO_BOX_NONCEBYTES);
 
     uint8_t body[64];
     memset(body, 0, sizeof(body));

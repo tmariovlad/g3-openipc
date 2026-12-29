@@ -34,9 +34,15 @@ uint32_t oipc_channel_id(uint32_t link_id, uint8_t radio_port)
     return (link_id << 8) | (uint32_t)radio_port;
 }
 
-uint32_t oipc_ieee80211_read_channel_id(const uint8_t *ieee_hdr)
+oipc_wire_status oipc_ieee80211_read_channel_id(const uint8_t *buf, size_t len, uint32_t *channel_id)
 {
-    return read_be32(ieee_hdr + OIPC_IEEE80211_CHANNEL_ID_OFF);
+    if (len < OIPC_IEEE80211_CHANNEL_ID_OFF + 4u) {
+        return OIPC_WIRE_TRUNCATED;
+    }
+    if (channel_id != NULL) {
+        *channel_id = read_be32(buf + OIPC_IEEE80211_CHANNEL_ID_OFF);
+    }
+    return OIPC_WIRE_OK;
 }
 
 static oipc_wire_status ieee80211_check_layout(const uint8_t *buf, size_t len)
@@ -116,7 +122,7 @@ oipc_wire_status oipc_wrxfwd_decode(const uint8_t *buf, size_t len, oipc_wrxfwd 
 }
 
 oipc_wire_status oipc_fwd_datagram(const uint8_t *buf, size_t len, oipc_wrxfwd *fwd,
-                                     const uint8_t **payload, size_t *payload_len)
+                                   const uint8_t **payload, size_t *payload_len)
 {
     oipc_wire_status st = oipc_wrxfwd_decode(buf, len, fwd);
     if (st != OIPC_WIRE_OK) {
@@ -126,7 +132,7 @@ oipc_wire_status oipc_fwd_datagram(const uint8_t *buf, size_t len, oipc_wrxfwd *
         *payload = buf + WRXFWD_WIRE_SIZE;
     }
     if (payload_len != NULL) {
-        *payload_len = (len >= WRXFWD_WIRE_SIZE) ? (len - WRXFWD_WIRE_SIZE) : 0u;
+        *payload_len = len - WRXFWD_WIRE_SIZE;
     }
     return OIPC_WIRE_OK;
 }

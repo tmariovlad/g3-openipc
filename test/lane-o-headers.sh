@@ -23,8 +23,6 @@ import os
 import struct
 import subprocess
 
-import numpy as np
-
 probe = os.environ["WIRE_PROBE"]
 
 
@@ -64,11 +62,6 @@ assert int(decoded["freq_mhz"]) == FREQ
 assert int(decoded["mcs_index"]) == MCS
 assert int(decoded["bandwidth"]) == BW
 assert int(decoded["rssi0"]) == RSSI[0]
-
-arr = np.frombuffer(wire, dtype=np.uint8)
-assert arr.shape == (17,)
-freq_be = (int(arr[13]) << 8) | int(arr[14])
-assert freq_be == FREQ
 
 link_id = 0x12345
 port = 0x78

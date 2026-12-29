@@ -96,12 +96,18 @@ typedef struct {
 
 uint32_t oipc_channel_id(uint32_t link_id, uint8_t radio_port);
 
+/*
+ * Deliberately stricter than upstream's rx filter: validate frame-control bytes,
+ * broadcast receiver, source MAC prefix, and both channel_id copies.
+ */
 oipc_wire_status oipc_ieee80211_match(const uint8_t *buf, size_t len, uint32_t channel_id);
 
+/* len must exclude any trailing IEEE 802.11 FCS bytes. */
 oipc_wire_status oipc_ieee80211_payload(const uint8_t *buf, size_t len, uint32_t channel_id,
                                         const uint8_t **payload, size_t *payload_len);
 
-uint32_t oipc_ieee80211_read_channel_id(const uint8_t *ieee_hdr);
+oipc_wire_status oipc_ieee80211_read_channel_id(const uint8_t *buf, size_t len,
+                                                 uint32_t *channel_id);
 
 oipc_wire_status oipc_wrxfwd_decode(const uint8_t *buf, size_t len, oipc_wrxfwd *out);
 
@@ -110,7 +116,7 @@ oipc_wire_status oipc_fwd_datagram(const uint8_t *buf, size_t len, oipc_wrxfwd *
 
 oipc_wire_status oipc_wsession_hdr_decode(const uint8_t *buf, size_t len, oipc_wsession_hdr *out);
 
-/* buf is the ChaCha20-Poly1305 plaintext body, not ciphertext from the air. */
+/* buf is the crypto_box_open_easy plaintext body, not ciphertext from the air. */
 oipc_wire_status oipc_wsession_data_decode(const uint8_t *buf, size_t len, oipc_wsession_data *out,
                                            size_t *tags_len);
 
