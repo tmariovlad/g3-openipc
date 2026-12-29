@@ -11,7 +11,7 @@
 #   OIPC_PROBE_OTG_READ="$work/otg_readback" ... sh tools/usb_probe.sh --host ... (readback 9 stable-drift test)
 #   python3 - "$before" "$after" "$allowed" <<'PY' ... PY
 #   OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_INTERVAL=1 OIPC_SYS_CLASS="$work/sys/class" OIPC_USB_DEVICES="$work/sys/bus/usb/devices" \
-#     sh tools/usb_probe.sh --duration 1 --log "$work/ro.log"
+#     sh tools/usb_probe.sh --duration 3 --log "$work/ro.log"
 #   OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_INTERVAL=10 OIPC_SYS_CLASS="$work/sys/class" OIPC_USB_DEVICES="$work/sys/bus/usb/devices" \
 #     sh tools/usb_probe.sh --host --duration 5 --log "$work/host.log"
 #   PATH="$work/fake-bin:$PATH" OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_INTERVAL=5 OIPC_SYS_CLASS="$work/sys/class" OIPC_USB_DEVICES="$work/sys/bus/usb/devices" \
@@ -148,7 +148,7 @@ export OIPC_USB_DEVICES="$work/sys/bus/usb/devices"
 setup_sysfs one
 log_ro="$work/ro.log"
 cp -a "$work/sys" "$work/sys_before_ro"
-$PROBE --duration 1 --log "$log_ro"
+$PROBE --duration 3 --log "$log_ro"
 grep -q 'target rtl8812eu' "$log_ro"
 grep -q 'otg_state=3' "$log_ro"
 grep -q 'attach_state=as_ufp' "$log_ro"
