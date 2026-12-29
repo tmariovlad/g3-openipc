@@ -17,6 +17,11 @@ third_party/wfb-ng
   src/radiotap.c (Andy Green, Johannes Berg): GPL-2.0 or BSD, as its header
   states. src/ieee80211_radiotap.h: see the file.
 
+third_party/tweetnacl
+  TweetNaCl (20140427), https://tweetnacl.cr.yp.to — public domain.
+  tweetnacl.c and tweetnacl.h copied unmodified. Used for crypto_box open
+  (curve25519-xsalsa20-poly1305) on receive.
+
 Referenced, not bundled:
   tinkerglass (AGPL-3.0-or-later) https://github.com/tinkerglass-org/tinkerglass
   devourer (GPL-2.0) https://github.com/OpenIPC/devourer
