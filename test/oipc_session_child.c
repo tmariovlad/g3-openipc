@@ -80,6 +80,9 @@ int main(int argc, char **argv)
     }
 
     (void)log_argv(role, argv);
+    if (getenv("OIPC_SESSION_FAKE_STDERR") != NULL) {
+        fprintf(stderr, "%s: %s\n", role, getenv("OIPC_SESSION_FAKE_STDERR"));
+    }
 
     if (strcmp(mode, "exit") == 0) {
         return atoi(getenv("OIPC_SESSION_FAKE_EXIT") ? getenv("OIPC_SESSION_FAKE_EXIT") : "1");

@@ -32,6 +32,7 @@
 
 #define OIPC_SESSION_KEY_NAME "gs.key"
 #define OIPC_SESSION_LOG_NAME "openipc.log"
+#define OIPC_SESSION_LOG_MAX_DEFAULT (512 * 1024)
 #define OIPC_SESSION_AGG_PORT_DEFAULT 5602
 #define OIPC_SESSION_CLIENT_PORT_DEFAULT 5600
 #define OIPC_SESSION_RADIO_PORT_DEFAULT 0u
@@ -788,18 +789,24 @@ static int key_usable(const char *path)
 
 static FILE *g_log;
 
+static void log_msg(const char *fmt, ...);
+
+static int log_path(char *out, size_t cap)
+{
+    const char *override = getenv("OIPC_SESSION_LOG");
+
+    if (override != NULL && *override != '\0') {
+        return snprintf(out, cap, "%s", override) > 0 ? 0 : -1;
+    }
+    return run_dir_path(out, cap, OIPC_SESSION_LOG_NAME);
+}
+
 static void log_open(void)
 {
     char path[PATH_MAX];
-    const char *override = getenv("OIPC_SESSION_LOG");
     int fd;
 
-    if (g_log != NULL) {
-        return;
-    }
-    if (override != NULL && *override != '\0') {
-        (void)snprintf(path, sizeof path, "%s", override);
-    } else if (run_dir_path(path, sizeof path, OIPC_SESSION_LOG_NAME) != 0) {
+    if (g_log != NULL || log_path(path, sizeof path) != 0) {
         return;
     }
     fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
@@ -811,6 +818,41 @@ static void log_open(void)
         setvbuf(g_log, NULL, _IOLBF, 0);
     } else {
         close(fd);
+    }
+}
+
+/* Keep the log bounded: its contents move to <log>.1. The children write to this same file (O_APPEND), so it is
+ * emptied, not renamed. */
+static void log_rotate(long max_bytes)
+{
+    char path[PATH_MAX];
+    char old_path[PATH_MAX + 2];
+    char buf[4096];
+    struct stat st;
+    ssize_t n;
+    int in;
+    int out;
+
+    if (g_log == NULL || fstat(fileno(g_log), &st) != 0 || st.st_size <= max_bytes ||
+        log_path(path, sizeof path) != 0) {
+        return;
+    }
+    (void)snprintf(old_path, sizeof old_path, "%s.1", path);
+    in = open(path, O_RDONLY | O_CLOEXEC);
+    out = open(old_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    while (in >= 0 && out >= 0 && (n = read(in, buf, sizeof buf)) > 0) {
+        if (write(out, buf, (size_t)n) != n) {
+            break;
+        }
+    }
+    if (in >= 0) {
+        close(in);
+    }
+    if (out >= 0) {
+        close(out);
+    }
+    if (ftruncate(fileno(g_log), 0) != 0) {
+        log_msg("cannot empty the log: %s", strerror(errno));
     }
 }
 
@@ -969,133 +1011,115 @@ static void stop_children(oipc_session_children *ch, oipc_session_counters *ctr)
     reap_child(&ch->view_pid, &ctr->view_exits, NULL);
 }
 
-static int spawn_usb(const oipc_session_children *ch, uint32_t channel_id, int wifi_channel, int width_mhz,
-                     int agg_port)
+/* The programs of the mod are installed in one directory, which is not in the PATH the menu starts us with. */
+static int child_path(char *out, size_t cap, const char *env_name, const char *name)
 {
-    const char *bin = env_str("OIPC_SESSION_USB_BIN", "oipc_usb");
-    char ch_hex[16];
-    char wifi[8];
-    char width[8];
-    char port[8];
-    pid_t pid;
+    const char *over = getenv(env_name);
+    char *slash;
+    ssize_t n;
 
-    (void)snprintf(ch_hex, sizeof ch_hex, "%08x", channel_id);
-    (void)snprintf(wifi, sizeof wifi, "%d", wifi_channel);
-    (void)snprintf(width, sizeof width, "%d", width_mhz);
-    (void)snprintf(port, sizeof port, "%d", agg_port);
-
-    log_msg("start oipc_usb device=%s channel_id=%s", ch->device_path, ch_hex);
-    pid = fork();
-    if (pid < 0) {
+    if (over != NULL && *over != '\0') {
+        return (size_t)snprintf(out, cap, "%s", over) < cap ? 0 : -1;
+    }
+    n = readlink("/proc/self/exe", out, cap - 1u);
+    if (n <= 0) {
         return -1;
     }
-    if (pid == 0) {
-        char device[sizeof ch->device_path];
-        char *argv[] = {(char *)"oipc_usb", (char *)"--device", device, (char *)"--channel-id", ch_hex,
-                        (char *)"--wifi-channel", wifi, (char *)"--width", width, (char *)"--udp-port", port, NULL};
-
-        (void)snprintf(device, sizeof device, "%s", ch->device_path);
-#ifdef __linux__
-        (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
-#endif
-        execvp(bin, argv);
-        _exit(127);
+    out[n] = '\0';
+    slash = strrchr(out, '/');
+    if (slash == NULL) {
+        return -1;
     }
-    return (int)pid;
+    slash++;
+    return (size_t)snprintf(slash, cap - (size_t)(slash - out), "%s", name) < cap - (size_t)(slash - out) ? 0 : -1;
 }
 
-static int spawn_onboard(uint32_t channel_id, int wifi_channel, int width_mhz, int agg_port)
+/* Start one program with its stderr in the session log. */
+static pid_t spawn_program(const char *env_name, char *const argv[])
 {
-    const char *bin = env_str("OIPC_SESSION_ONBOARD_BIN", "oipc_onboard");
-    char ch_hex[16];
-    char wifi[8];
-    char width[8];
-    char port[8];
+    char bin[PATH_MAX];
     pid_t pid;
 
+    if (child_path(bin, sizeof bin, env_name, argv[0]) != 0) {
+        log_msg("cannot form the path of %s", argv[0]);
+        return -1;
+    }
+    log_open();
+    pid = fork();
+    if (pid != 0) {
+        return pid;
+    }
+#ifdef __linux__
+    (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+#endif
+    if (g_log != NULL) {
+        (void)dup2(fileno(g_log), STDERR_FILENO);
+    }
+    execv(bin, argv);
+    dprintf(STDERR_FILENO, "cannot start %s: %s\n", bin, strerror(errno));
+    _exit(127);
+}
+
+static pid_t spawn_radio(const oipc_session_children *ch, uint32_t channel_id, int width_mhz, int agg_port)
+{
+    char device[sizeof ch->device_path];
+    char ch_hex[16];
+    char wifi[12];
+    char width[12];
+    char port[12];
+
+    (void)snprintf(device, sizeof device, "%s", ch->device_path);
     (void)snprintf(ch_hex, sizeof ch_hex, "%08x", channel_id);
-    (void)snprintf(wifi, sizeof wifi, "%d", wifi_channel);
+    (void)snprintf(wifi, sizeof wifi, "%d", ch->channel);
     (void)snprintf(width, sizeof width, "%d", width_mhz);
     (void)snprintf(port, sizeof port, "%d", agg_port);
 
-    log_msg("start oipc_onboard channel_id=%s", ch_hex);
-    pid = fork();
-    if (pid < 0) {
-        return -1;
-    }
-    if (pid == 0) {
+    if (ch->source == OIPC_SETTINGS_SRC_ONBOARD) {
         char *argv[] = {(char *)"oipc_onboard", (char *)"--channel-id", ch_hex, (char *)"--wifi-channel", wifi,
                         (char *)"--width", width, (char *)"--udp-port", port, NULL};
 
-#ifdef __linux__
-        (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
-#endif
-        execvp(bin, argv);
-        _exit(127);
+        log_msg("start oipc_onboard channel_id=%s", ch_hex);
+        return spawn_program("OIPC_SESSION_ONBOARD_BIN", argv);
     }
-    return (int)pid;
+    {
+        char *argv[] = {(char *)"oipc_usb", (char *)"--device", device, (char *)"--channel-id", ch_hex,
+                        (char *)"--wifi-channel", wifi, (char *)"--width", width, (char *)"--udp-port", port, NULL};
+
+        log_msg("start oipc_usb device=%s channel_id=%s", device, ch_hex);
+        return spawn_program("OIPC_SESSION_USB_BIN", argv);
+    }
 }
 
-static int spawn_view(int client_port, const char *codec)
+static pid_t spawn_view(int client_port, const char *codec)
 {
-    const char *bin = env_str("OIPC_SESSION_VIEW_BIN", "oipc_view");
-    char port[8];
-    pid_t pid;
+    char port[12];
+    char codec_buf[16];
+    char *argv[] = {(char *)"oipc_view", (char *)"-p", port, (char *)"-c", codec_buf, NULL};
 
     (void)snprintf(port, sizeof port, "%d", client_port);
-
+    (void)snprintf(codec_buf, sizeof codec_buf, "%s", codec);
     log_msg("start oipc_view port=%s codec=%s", port, codec);
-    pid = fork();
-    if (pid < 0) {
-        return -1;
-    }
-    if (pid == 0) {
-        char codec_buf[16];
-        char *argv[] = {(char *)"oipc_view", (char *)"-p", port, (char *)"-c", codec_buf, NULL};
-
-        (void)snprintf(codec_buf, sizeof codec_buf, "%s", codec);
-#ifdef __linux__
-        (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
-#endif
-        execvp(bin, argv);
-        _exit(127);
-    }
-    return (int)pid;
+    return spawn_program("OIPC_SESSION_VIEW_BIN", argv);
 }
 
-static int spawn_rx(const oipc_session_children *ch, int agg_port, int client_port, uint32_t link_id,
-                    uint8_t radio_port)
+static pid_t spawn_rx(const oipc_session_children *ch, int agg_port, int client_port, uint32_t link_id,
+                      uint8_t radio_port)
 {
-    const char *bin = env_str("OIPC_SESSION_RX_BIN", "oipc_rx");
-    char listen[8];
-    char client[8];
+    char keypath[sizeof ch->key_path];
+    char listen[12];
+    char client[12];
     char link[16];
     char port[8];
-    pid_t pid;
+    char *argv[] = {(char *)"oipc_rx", (char *)"-K", keypath, (char *)"-a", listen, (char *)"-c",
+                    (char *)"127.0.0.1", (char *)"-u", client, (char *)"-i", link, (char *)"-p", port, NULL};
 
+    (void)snprintf(keypath, sizeof keypath, "%s", ch->key_path);
     (void)snprintf(listen, sizeof listen, "%d", agg_port);
     (void)snprintf(client, sizeof client, "%d", client_port);
     (void)snprintf(link, sizeof link, "%u", link_id);
     (void)snprintf(port, sizeof port, "%u", (unsigned)radio_port);
-
     log_msg("start oipc_rx key=%s listen=%s", OIPC_SESSION_KEY_NAME, listen);
-    pid = fork();
-    if (pid < 0) {
-        return -1;
-    }
-    if (pid == 0) {
-        char keypath[sizeof ch->key_path];
-        char *argv[] = {(char *)"oipc_rx", (char *)"-K", keypath, (char *)"-a", listen, (char *)"-c",
-                        (char *)"127.0.0.1", (char *)"-u", client, (char *)"-i", link, (char *)"-p", port, NULL};
-
-        (void)snprintf(keypath, sizeof keypath, "%s", ch->key_path);
-#ifdef __linux__
-        (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
-#endif
-        execvp(bin, argv);
-        _exit(127);
-    }
-    return (int)pid;
+    return spawn_program("OIPC_SESSION_RX_BIN", argv);
 }
 
 static void apply_backoff(int64_t *until_ms, int64_t now, int base_ms, int max_ms, int failures)
@@ -1168,6 +1192,7 @@ static int session_loop(void)
     const uint8_t radio_port = (uint8_t)strtoul(env_str("OIPC_SESSION_RADIO_PORT", "0"), NULL, 10);
     const int counter_every = env_ms("OIPC_SESSION_COUNT_EVERY", 20, 1);
     const int min_uptime_ms = env_ms("OIPC_SESSION_MIN_UPTIME_MS", 2000, 1);
+    const long log_max = env_ms("OIPC_SESSION_LOG_MAX", OIPC_SESSION_LOG_MAX_DEFAULT, 1);
     char state_path[PATH_MAX];
 
     oipc_session_counters ctr = {0};
@@ -1209,6 +1234,7 @@ static int session_loop(void)
         uint32_t channel_id;
         int radio_width_mhz;
         ctr.poll_loops++;
+        log_rotate(log_max);
         read_session_settings(&ch, &cfg);
         channel_id = oipc_channel_id(ch.link_id & OIPC_WFB_LINK_ID_MASK, radio_port);
         radio_width_mhz = oipc_settings_radio_width_mhz(ch.source, ch.width_mhz);
@@ -1367,13 +1393,8 @@ static int session_loop(void)
 
         now = mono_ms();
         if (ch.radio_pid <= 0 && now >= ch.radio_backoff_until_ms) {
-            int pid;
+            pid_t pid = spawn_radio(&ch, channel_id, radio_width_mhz, agg_port);
 
-            if (ch.source == OIPC_SETTINGS_SRC_USB) {
-                pid = spawn_usb(&ch, channel_id, ch.channel, radio_width_mhz, agg_port);
-            } else {
-                pid = spawn_onboard(channel_id, ch.channel, radio_width_mhz, agg_port);
-            }
             if (pid > 0) {
                 if (ch.source == OIPC_SETTINGS_SRC_USB) {
                     ctr.usb_starts++;
@@ -1393,7 +1414,7 @@ static int session_loop(void)
         }
 
         if (ch.rx_pid <= 0 && now >= ch.rx_backoff_until_ms) {
-            int pid = spawn_rx(&ch, agg_port, client_port, ch.link_id & OIPC_WFB_LINK_ID_MASK, radio_port);
+            pid_t pid = spawn_rx(&ch, agg_port, client_port, ch.link_id & OIPC_WFB_LINK_ID_MASK, radio_port);
 
             if (pid > 0) {
                 ctr.rx_starts++;
@@ -1409,7 +1430,7 @@ static int session_loop(void)
         }
 
         if (ch.view_pid <= 0 && now >= ch.view_backoff_until_ms) {
-            int pid = spawn_view(client_port, ch.codec);
+            pid_t pid = spawn_view(client_port, ch.codec);
 
             if (pid > 0) {
                 ctr.view_starts++;

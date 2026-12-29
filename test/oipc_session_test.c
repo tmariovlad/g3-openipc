@@ -789,6 +789,106 @@ static void test_missing_key(const char *fake_bin)
     assert(waitpid(sup, NULL, 0) == sup);
 }
 
+/* On the goggles the menu starts the session by its full path, with a PATH that does not name the mod's directory. */
+static void test_children_next_to_program(const char *fake_bin)
+{
+    static const char *const names[] = {"oipc_usb", "oipc_rx", "oipc_view"};
+    static const char *const vars[] = {"OIPC_SESSION_USB_BIN", "OIPC_SESSION_ONBOARD_BIN", "OIPC_SESSION_RX_BIN",
+                                       "OIPC_SESSION_VIEW_BIN"};
+    char log_path[OIPC_TEST_PATH];
+    char usb_root[OIPC_TEST_PATH];
+    char self_dir[OIPC_TEST_PATH];
+    char old_path[4096];
+    char cmd[2048];
+    pid_t sup;
+    ssize_t n;
+
+    case_begin("next_to_program");
+    path_cat(log_path, sizeof log_path, g_case, "/run/next.log");
+    env_common(fake_bin, log_path);
+    setenv("OIPC_SESSION_FAKE_MODE", "run", 1);
+    path_cat(usb_root, sizeof usb_root, g_case, "/sys/bus/usb/devices");
+    setup_sysfs(usb_root, 1);
+
+    n = readlink("/proc/self/exe", self_dir, sizeof self_dir - 1u);
+    assert(n > 0);
+    self_dir[n] = '\0';
+    *strrchr(self_dir, '/') = '\0';
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        int k = snprintf(cmd, sizeof cmd, "cp '%s' '%s/%s'", fake_bin, self_dir, names[i]);
+        assert(k > 0 && (size_t)k < sizeof cmd);
+        assert(system(cmd) == 0);
+    }
+    for (size_t i = 0; i < sizeof vars / sizeof vars[0]; i++) {
+        unsetenv(vars[i]);
+    }
+    (void)snprintf(old_path, sizeof old_path, "%s", getenv("PATH"));
+    setenv("PATH", "/nonexistent", 1);
+
+    sup = start_supervisor();
+    setenv("PATH", old_path, 1);
+    {
+        const char *roles[] = {"usb", "rx", "view"};
+        wait_for_children_started(roles, 3, 4000);
+    }
+    kill(sup, SIGTERM);
+    assert(waitpid(sup, NULL, 0) == sup);
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        char path[OIPC_TEST_PATH + 32];
+        (void)snprintf(path, sizeof path, "%s/%s", self_dir, names[i]);
+        assert(unlink(path) == 0);
+    }
+}
+
+/* What a child writes to stderr, and a child that cannot be started, must be in the session's log. */
+static void test_child_errors_in_log(const char *fake_bin)
+{
+    char log_path[OIPC_TEST_PATH];
+    char usb_root[OIPC_TEST_PATH];
+    char *sup_log = NULL;
+    pid_t sup;
+    int found = 0;
+
+    case_begin("child_errors");
+    path_cat(log_path, sizeof log_path, g_case, "/run/errors.log");
+    env_common(fake_bin, log_path);
+    setenv("OIPC_SESSION_FAKE_MODE", "run", 1);
+    setenv("OIPC_SESSION_FAKE_STDERR", "fake child says why", 1);
+    setenv("OIPC_SESSION_VIEW_BIN", "/nonexistent/oipc_view", 1);
+    setenv("OIPC_SESSION_LOG_MAX", "4000", 1);
+    path_cat(usb_root, sizeof usb_root, g_case, "/sys/bus/usb/devices");
+    setup_sysfs(usb_root, 1);
+
+    sup = start_supervisor();
+    for (int i = 0; i < 100 && !found; i++) {
+        sup_log = read_all(log_path);
+        found = sup_log != NULL && strstr(sup_log, "fake child says why") != NULL &&
+                strstr(sup_log, "cannot start /nonexistent/oipc_view") != NULL;
+        if (sup_log != NULL) {
+            assert_no_key_bytes(sup_log);
+        }
+        free(sup_log);
+        usleep(30000);
+    }
+    /* counters are written every few polls, so an unbounded log passes this size within the wait */
+    sleep(3);
+    kill(sup, SIGTERM);
+    assert(waitpid(sup, NULL, 0) == sup);
+    unsetenv("OIPC_SESSION_FAKE_STDERR");
+    unsetenv("OIPC_SESSION_LOG_MAX");
+    if (!found) {
+        fprintf(stderr, "child errors missing from the session log\n");
+        abort();
+    }
+    {
+        struct stat st;
+        char old_log[OIPC_TEST_PATH];
+        path_cat(old_log, sizeof old_log, log_path, ".1");
+        assert(stat(log_path, &st) == 0 && st.st_size < 8000);
+        assert(stat(old_log, &st) == 0 && st.st_size > 0);
+    }
+}
+
 int main(int argc, char **argv)
 {
     alarm(180);
@@ -803,6 +903,8 @@ int main(int argc, char **argv)
     test_codec_restart(argv[1]);
     test_usb_width_fallback(argv[1]);
     test_missing_key(argv[1]);
+    test_children_next_to_program(argv[1]);
+    test_child_errors_in_log(argv[1]);
     {
         char cmd[OIPC_TEST_PATH + 32];
         snprintf(cmd, sizeof cmd, "rm -rf '%s'", g_root);
