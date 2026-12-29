@@ -32,7 +32,7 @@ B: onboard radio      -> capture and OFDM decode -------+
 
 - Reuses the capture and OFDM decoder of
   [Tinkerglass-Mod-Falcon](https://github.com/djedenn/Tinkerglass-Mod-Falcon)
-  (AGPL-3.0-or-later). Not ported yet.
+  (AGPL-3.0-or-later), copied into `service/onboard/`. Not ported or built yet.
 - Falcon's receiver handles 10 MHz channels. **Unverified:** that a stock
   OpenIPC air unit can transmit them.
 
