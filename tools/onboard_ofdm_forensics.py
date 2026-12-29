@@ -247,8 +247,8 @@ def modulate_packet_10m(psdu, is_ht, seed=0x5D, mcs=2, data_gain=1.0):
     ht_ndbps = {1: 52, 2: 78, 3: 104, 4: 156}
     qam16 = is_ht and mcs in (3, 4)
 
-    # L-SIG: RATE=0x0A (11a QPSK 3/4) or 0x0D (HT-MF spoofed 6 Mbps)
-    rate_val = 0x0D if is_ht else 0x0A
+    # L-SIG: RATE=0x0E (11a QPSK 3/4, 18 Mbps) or 0x0D (HT-MF spoofed 6 Mbps)
+    rate_val = 0x0D if is_ht else 0x0E
     lsig_len = psdu_len
     if is_ht:
         # Approximate HT airtime in 6 Mbps legacy length field (matches 802.11n)

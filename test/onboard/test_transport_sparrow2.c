@@ -15,13 +15,32 @@
 #include <string.h>
 #include <unistd.h>
 
+#define EXPECT_PKTS 140u
+
 typedef struct {
     uint64_t pkts;
     uint64_t bytes;
     uint64_t snr_nonzero;
     uint64_t payload_bad;
+    uint64_t seq_bad;
+    int have_last_seq;
+    unsigned last_seq;
     uint8_t ant_mask;
 } sink_t;
+
+static int seq_ok(sink_t *s, const uint8_t *psdu, size_t len)
+{
+    unsigned seq = onboard_synth_seq_num(psdu, len);
+    if (seq >= 0x1000u) return 0;
+    if (!s->have_last_seq) {
+        s->have_last_seq = 1;
+        s->last_seq = seq;
+        return 1;
+    }
+    if (seq != s->last_seq + 1u) return 0;
+    s->last_seq = seq;
+    return 1;
+}
 
 static void on_frame(const uint8_t *psdu, size_t len, const ofdm_pkt_meta_t *meta, void *user)
 {
@@ -29,6 +48,7 @@ static void on_frame(const uint8_t *psdu, size_t len, const ofdm_pkt_meta_t *met
     s->pkts++;
     s->bytes += len;
     if (!onboard_synth_payload_ok(psdu, len)) s->payload_bad++;
+    if (!seq_ok(s, psdu, len)) s->seq_bad++;
     if (meta) {
         if (meta->snr_db_x10 != 0) s->snr_nonzero++;
         if (meta->ant_used <= 3u) s->ant_mask |= (uint8_t)(1u << meta->ant_used);
@@ -59,6 +79,9 @@ int main(void)
     uint64_t read_pkts = 0;
     uint64_t read_bytes = 0;
     uint64_t read_payload_bad = 0;
+    uint64_t read_seq_bad = 0;
+    int read_have_last = 0;
+    unsigned read_last_seq = 0;
     for (;;) {
         size_t len = 0;
         uint32_t ts_ms = 0;
@@ -68,6 +91,17 @@ int main(void)
             read_pkts++;
             read_bytes += len;
             if (!onboard_synth_payload_ok(buf, len)) read_payload_bad++;
+            unsigned seq = onboard_synth_seq_num(buf, len);
+            if (seq >= 0x1000u) {
+                read_seq_bad++;
+            } else if (!read_have_last) {
+                read_have_last = 1;
+                read_last_seq = seq;
+            } else if (seq != read_last_seq + 1u) {
+                read_seq_bad++;
+            } else {
+                read_last_seq = seq;
+            }
             continue;
         }
         if (rc == 0) continue;
@@ -78,13 +112,15 @@ int main(void)
 
     falcon_transport_sparrow2_sdr.close(&t);
 
-    assert(read_pkts > 0);
+    assert(read_pkts == EXPECT_PKTS);
     assert(read_pkts == sink.pkts);
     assert(read_bytes == sink.bytes);
     assert(sink.snr_nonzero == sink.pkts);
     assert(sink.ant_mask != 0u);
     assert(sink.payload_bad == 0);
     assert(read_payload_bad == 0);
+    assert(sink.seq_bad == 0);
+    assert(read_seq_bad == 0);
     printf("[PASS] sparrow2_sdr replay open/read/close delivers metadata (pkts=%llu bytes=%llu ant_mask=0x%02x)\n",
            (unsigned long long)sink.pkts,
            (unsigned long long)sink.bytes,

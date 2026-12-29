@@ -31,7 +31,7 @@ typedef struct {
     uint64_t mcs2;
     uint64_t mcs3;
     uint64_t mcs4;
-    uint64_t rate_0a;
+    uint64_t rate_0e;
     uint64_t meta_missing;
     uint64_t payload_bad;
     uint8_t ant_mask;
@@ -52,7 +52,8 @@ static void on_mpdu(const uint8_t *psdu, size_t len, const ofdm_pkt_meta_t *meta
     }
     if (meta->phy == OFDM_DET_HT10) s->phy_ht10++;
     else if (meta->phy == OFDM_DET_11A10) s->phy_11a10++;
-    if (meta->phy == OFDM_DET_11A10 && meta->mcs_or_rate == 0x0Au) s->rate_0a++;
+    if (meta->phy == OFDM_DET_11A10 && meta->mcs_or_rate == OFDM_LSIG_RATE_QPSK_34)
+        s->rate_0e++;
     if (meta->phy == OFDM_DET_HT10) {
         if (meta->mcs_or_rate == 1u) s->mcs1++;
         else if (meta->mcs_or_rate == 2u) s->mcs2++;
@@ -634,7 +635,7 @@ int main(int argc, char **argv)
            (unsigned long long)tot_stats.mrc_fast_retries,
            (unsigned long long)tot_stats.mrc_hdd_recovered);
     printf("OIPC: mpdu_delivered=%llu\n", (unsigned long long)sink.mpdu_delivered);
-    printf("META: bytes=%llu ant_mask=0x%02x snr_min_x10=%d snr_max_x10=%d ht10_meta=%llu 11a10_meta=%llu mcs1_meta=%llu mcs2_meta=%llu mcs3_meta=%llu mcs4_meta=%llu rate_0a_meta=%llu meta_missing=%llu payload_bad=%llu\n",
+    printf("META: bytes=%llu ant_mask=0x%02x snr_min_x10=%d snr_max_x10=%d ht10_meta=%llu 11a10_meta=%llu mcs1_meta=%llu mcs2_meta=%llu mcs3_meta=%llu mcs4_meta=%llu rate_0e_meta=%llu meta_missing=%llu payload_bad=%llu\n",
            (unsigned long long)sink.mpdu_bytes,
            sink.ant_mask,
            sink.have_snr ? sink.snr_min_x10 : 0,
@@ -645,7 +646,7 @@ int main(int argc, char **argv)
            (unsigned long long)sink.mcs2,
            (unsigned long long)sink.mcs3,
            (unsigned long long)sink.mcs4,
-           (unsigned long long)sink.rate_0a,
+           (unsigned long long)sink.rate_0e,
            (unsigned long long)sink.meta_missing,
            (unsigned long long)sink.payload_bad);
     ofdm_ant_shared_destroy(ant_shared);

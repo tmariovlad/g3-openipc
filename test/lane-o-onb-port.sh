@@ -98,10 +98,10 @@ check_11a_meta() {
   local a11 ht rate
   a11="$(kv_get_num "$out" "11a10_meta")"
   ht="$(kv_get_num "$out" "ht10_meta")"
-  rate="$(kv_get_num "$out" "rate_0a_meta")"
+  rate="$(kv_get_num "$out" "rate_0e_meta")"
   require_eq "$a11" "$want" "$label 11a metadata count"
   require_eq "${ht:-0}" "0" "$label unexpected ht metadata"
-  require_eq "$rate" "$want" "$label rate_0a metadata"
+  require_eq "$rate" "$want" "$label rate_0e metadata"
 }
 
 (

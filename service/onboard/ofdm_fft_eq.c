@@ -1489,6 +1489,12 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
         }
     }
 
+    if (!is_ht && lsig_rate != OFDM_LSIG_RATE_QPSK_34) {
+        rx->stats.sync_fail++;
+        rx->stats.ns_fft_eq += ofdm_now_ns() - t_start;
+        return -1;
+    }
+
     /* Post-equalization SNR estimate from the final channel and L-LTF noise residual. */
     double snr_acc_1 = 0.0;
     for (size_t i = 0; i < n_data_tones; i++) {
@@ -2717,6 +2723,12 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
             rx->stats.ns_fft_eq += ofdm_now_ns() - t_start;
             return -1;
         }
+    }
+
+    if (!is_ht && lsig_rate != OFDM_LSIG_RATE_QPSK_34) {
+        rx->stats.sync_fail++;
+        rx->stats.ns_fft_eq += ofdm_now_ns() - t_start;
+        return -1;
     }
 
     size_t n_dbps = is_ht ? (mcs_or_rate == 1u ? 52u : mcs_or_rate == 2u ? 78u :

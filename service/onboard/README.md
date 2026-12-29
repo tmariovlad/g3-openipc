@@ -23,7 +23,10 @@ commit `6511e516c225375950d3e0d9d5ceb6f2df4fd497`
   covered by `test/onboard/test_transport_sparrow2.c`.
 - **Delivery limits:** not every decoded frame reaches `read()` or the callback.
   HT MCS outside 1–4 and PSDUs longer than 2048 bytes are rejected in the OFDM
-  decoder. On the goggles, bursts are dropped when the 48-slot burst queue is
+  decoder. Legacy 802.11a 10 MHz is demodulated only as 48-tone QPSK 3/4 (L-SIG
+  rate `0x0E`, 18 Mbps); other legacy L-SIG rates are rejected before data
+  demodulation (BPSK, QPSK 1/2, 16-QAM, and 64-QAM will not deliver). On the
+  goggles, bursts are dropped when the 48-slot burst queue is
   full (real-time path). After decode, bursts that arrive too late for the
   48-slot reorder window or after a hold timeout are discarded; the 64-slot
   output queue drops the oldest entry when full (`o_drops`).
@@ -33,6 +36,8 @@ commit `6511e516c225375950d3e0d9d5ceb6f2df4fd497`
   restore of stock radio, and receive-only hook usage are unchanged.
 - Host tests: `test/lane-o-onb-port.sh` (unit tests, `iq_cap_safety`, synthetic
   10 MHz replay for MCS1–MCS4 and 802.11a, noise/CFO/truncated/corrupt checks).
+- `test/onboard/test_ofdm.c`: Falcon MAC filter, salvage, and early-abort tests
+  removed; added bad-FCS and synthetic replay cases wired through lane env vars.
 
 Radio hook loading still comes from the installed analog mod at runtime; this
 tree does not ship `radio_hook.bin`.
