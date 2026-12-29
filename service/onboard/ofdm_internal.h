@@ -133,6 +133,7 @@ struct ofdm_rx {
     int16_t sym_im[OFDM_MAX_DATA_SYMS][56];
     float   pil_th0[OFDM_MAX_DATA_SYMS];
     float   pil_th1[OFDM_MAX_DATA_SYMS];
+    float   pil_k[OFDM_MAX_DATA_SYMS];   /* the tone pil_th0 belongs to */
     float   pil_th0_sm[OFDM_MAX_DATA_SYMS];
     int8_t  win_shift[OFDM_MAX_DATA_SYMS]; /* samples the FFT window of a symbol was moved to follow the sender's clock */
 
@@ -147,11 +148,20 @@ struct ofdm_rx {
     uint8_t  psdu_bak[OFDM_MAX_PSDU_BYTES + 16];
 };
 
+/* Rates of the two codes; the numbers are those of ofdm_ldpc.h */
+typedef enum {
+    OFDM_RATE_12 = 0,
+    OFDM_RATE_23 = 1,
+    OFDM_RATE_34 = 2,
+    OFDM_RATE_56 = 3,
+} ofdm_code_rate_t;
+
 /* Shared read-only tables (ofdm_tables.c) */
 extern const int8_t  g_ofdm_lltf_freq[64];
 extern const int8_t  g_ofdm_htltf_freq[64];
 extern const int8_t  g_ofdm_pilot_pol[127];
 extern const int8_t  g_ofdm_ht_psi[4][4];
+extern const int8_t  g_ofdm_stbc_psi[2][4];
 extern const int8_t  g_ofdm_pilot_idx[4];
 extern const int8_t  g_ofdm_data_idx_48[48];
 extern const int8_t  g_ofdm_data_idx_52[52];

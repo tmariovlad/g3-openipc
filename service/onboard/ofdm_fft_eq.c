@@ -403,9 +403,10 @@ static void fft_symbol_scaled(ofdm_rx_t *rx, size_t offset)
                           rx->fft_re, rx->fft_im);
 }
 
-/* Estimate residual CPE (theta0) and linear phase slope (theta1) from the 4 pilots {-21,-7,+7,+21}. */
+/* Phase left on the 4 pilots {-21,-7,+7,+21}: theta0 at tone kbar, theta1 more for every tone above it. kbar is where the
+ * weight of the pilots lies: 0 for a flat channel, off centre when some of them fade. */
 static void track_pilots_f(const int64_t zr[4], const int64_t zi[4],
-                           const int8_t exp_pol[4], float *theta0, float *theta1)
+                           const int8_t exp_pol[4], float *theta0, float *theta1, float *kbar)
 {
     static const float pk[4] = {-21.0f, -7.0f, 7.0f, 21.0f};
     static const float k_pi = (float)M_PI;
@@ -425,17 +426,29 @@ static void track_pilots_f(const int64_t zr[4], const int64_t zi[4],
         wsum += w[i];
     }
     float base = ofdm_atan2f(si, sr);
-    float num_s = 0.0f, den_s = 0.0f;
-    float mean_d = 0.0f;
+    float a[4], mean_a = 0.0f, mean_k = 0.0f;
     for (int i = 0; i < 4; i++) {
-        float a = ofdm_atan2f(pi_a[i], pr_a[i]) - base;
-        if (a > k_pi) a -= k_2pi;
-        else if (a < -k_pi) a += k_2pi;
-        mean_d += w[i] * a;
-        num_s += w[i] * pk[i] * a;
-        den_s += w[i] * pk[i] * pk[i];
+        a[i] = ofdm_atan2f(pi_a[i], pr_a[i]) - base;
+        if (a[i] > k_pi) a[i] -= k_2pi;
+        else if (a[i] < -k_pi) a[i] += k_2pi;
+        mean_a += w[i] * a[i];
+        mean_k += w[i] * pk[i];
     }
-    *theta0 = base + (wsum > 1e-3f ? mean_d / wsum : 0.0f);
+    if (wsum > 1e-3f) {
+        mean_a /= wsum;
+        mean_k /= wsum;
+    } else {
+        mean_a = 0.0f;
+        mean_k = 0.0f;
+    }
+    float num_s = 0.0f, den_s = 0.0f;
+    for (int i = 0; i < 4; i++) {
+        const float dk = pk[i] - mean_k;
+        num_s += w[i] * dk * (a[i] - mean_a);
+        den_s += w[i] * dk * dk;
+    }
+    *theta0 = base + mean_a;
+    *kbar = mean_k;
     float t1 = (den_s > 1e-3f) ? (num_s / den_s) : 0.0f;
     if (t1 > 0.20f) t1 = 0.20f;
     if (t1 < -0.20f) t1 = -0.20f;
@@ -499,14 +512,14 @@ static int decode_lsig(ofdm_rx_t *rx, size_t sym_off, int8_t pol,
         pr[i] = yr * hr + yi * hi;
         pi[i] = yi * hr - yr * hi;
     }
-    float th0 = 0.0f, th1 = 0.0f;
-    track_pilots_f(pr, pi, ep, &th0, &th1);
+    float th0 = 0.0f, th1 = 0.0f, kb = 0.0f;
+    track_pilots_f(pr, pi, ep, &th0, &th1, &kb);
 
     float zr[48], zabs = 0.0f;
     for (int i = 0; i < 48; i++) {
         int b = g_ofdm_data_idx_48[i];
         int k = b <= 31 ? b : b - 64;
-        float ang = -(th0 + th1 * (float)k);
+        float ang = -(th0 + th1 * ((float)k - kb));
         float ca = cosf(ang), sa = sinf(ang);
         float yr = (float)rx->fft_re[b], yi = (float)rx->fft_im[b];
         float hr = (float)rx->h_re[b], hi = (float)rx->h_im[b];
@@ -550,21 +563,86 @@ float ofdm_atan2f(float y, float x)
     return y < 0.0f ? -r : r;
 }
 
-/* STBC, LDPC and the short guard interval would only give frames with a bad checksum. Counted apart, because the
- * remedy is a setting of the air unit. */
-static int htsig_refuse(ofdm_rx_t *rx, const uint8_t bits[48])
+/* How the Data field of a frame is sent */
+typedef struct {
+    uint8_t  is_ht;
+    uint8_t  mcs_or_rate;  /* as in ofdm_pkt_meta_t */
+    uint8_t  bpsc;         /* coded bits on a tone: 2 = QPSK, 4 = 16-QAM */
+    uint8_t  rate;         /* ofdm_code_rate_t */
+    uint8_t  stbc;
+    uint16_t psdu_len;
+    const int8_t  *tones;
+    const uint8_t *deint;
+    size_t   n_tones, n_cbps, n_dbps, n_syms, info_bits;
+} data_mode_t;
+
+/* The numbers that follow from the rate and the length. Returns 0 when the frame fits the buffers. */
+static int mode_sizes(data_mode_t *md)
 {
-    const int stbc = (bits[28] | bits[29]) & 1, ldpc = bits[30] & 1, sgi = bits[31] & 1;
-    rx->stats.ht_stbc += (uint64_t)stbc;
-    rx->stats.ht_ldpc += (uint64_t)ldpc;
-    rx->stats.ht_sgi += (uint64_t)sgi;
-    return stbc || ldpc || sgi;
+    static const uint8_t num[] = {1u, 2u, 3u, 5u}, den[] = {2u, 3u, 4u, 6u}; /* by ofdm_code_rate_t */
+    const size_t step = md->stbc ? 2u : 1u; /* symbols are sent in pairs with STBC */
+    md->n_cbps = md->n_tones * md->bpsc;
+    md->n_dbps = md->n_cbps * num[md->rate] / den[md->rate];
+    md->info_bits = 16u + (size_t)md->psdu_len * 8u + 6u;
+    md->n_syms = step * ((md->info_bits + step * md->n_dbps - 1u) / (step * md->n_dbps));
+    return md->n_syms * md->n_cbps <= OFDM_MAX_CODED_BITS && md->n_syms * md->n_dbps <= OFDM_MAX_INFO_BITS &&
+           md->n_syms <= OFDM_MAX_DATA_SYMS ? 0 : -1;
+}
+
+static data_mode_t legacy_mode(uint8_t rate, uint16_t psdu_len)
+{
+    data_mode_t md = {.mcs_or_rate = rate, .bpsc = 2u, .rate = OFDM_RATE_34, .psdu_len = psdu_len,
+                      .tones = g_ofdm_data_idx_48, .n_tones = 48u, .deint = ofdm_tbl_deint_96()};
+    return md;
+}
+
+static uint32_t bits_lsb_first(const uint8_t *bits, unsigned n)
+{
+    uint32_t v = 0;
+    for (unsigned i = 0; i < n; i++) v |= (uint32_t)(bits[i] & 1u) << i;
+    return v;
+}
+
+/* bits: HT-SIG after the Viterbi decoder. Returns 1 and the mode when the frame can be decoded, else -1. LDPC and the short
+ * guard interval would only give frames with a bad checksum; they are counted apart, because the remedy is a setting of
+ * the air unit. */
+static int parse_htsig(ofdm_rx_t *rx, const uint8_t bits[48], data_mode_t *md)
+{
+    static const uint8_t bpsc[8] = {1u, 2u, 2u, 4u, 4u, 6u, 6u, 6u};
+    static const uint8_t rate[8] = {OFDM_RATE_12, OFDM_RATE_12, OFDM_RATE_34, OFDM_RATE_12,
+                                    OFDM_RATE_34, OFDM_RATE_23, OFDM_RATE_34, OFDM_RATE_56};
+    const uint8_t crc = ofdm_htsig_crc8(bits, 34u);
+    uint8_t got = 0;
+    for (int i = 0; i < 8; i++) got = (uint8_t)((got << 1) | (bits[34 + i] & 1u));
+    if (crc != got) return -1;
+
+    const uint32_t mcs = bits_lsb_first(bits, 7u), len = bits_lsb_first(bits + 8, 16u);
+    const uint32_t stbc = bits_lsb_first(bits + 28, 2u), ldpc = bits[30] & 1u, sgi = bits[31] & 1u;
+    rx->stats.ht_stbc += stbc != 0u;
+    rx->stats.ht_ldpc += ldpc;
+    rx->stats.ht_sgi += sgi;
+    if (stbc > 1u || ldpc || sgi) return -1;
+    if (mcs < 1u || mcs > 4u) return -1;
+    if (len < 14u || len > OFDM_MAX_PSDU_BYTES) return -1;
+
+    memset(md, 0, sizeof(*md));
+    md->is_ht = 1u;
+    md->mcs_or_rate = (uint8_t)mcs;
+    md->bpsc = bpsc[mcs];
+    md->rate = rate[mcs];
+    md->stbc = (uint8_t)stbc;
+    md->psdu_len = (uint16_t)len;
+    md->tones = g_ofdm_data_idx_52;
+    md->n_tones = 52u;
+    md->deint = md->bpsc == 4u ? ofdm_tbl_deint_208() : ofdm_tbl_deint_104();
+    rx->last_htsig_mcs = (uint8_t)mcs;
+    return 1;
 }
 
 /* Check Q-BPSK rotation on HT-SIG1 and decode 48-bit HT-SIG if present.
  * Returns 1 if valid HT-SIG decoded, 0 if legacy 11a (BPSK), -1 if invalid HT-SIG. */
 static int check_and_decode_htsig(ofdm_rx_t *rx, size_t sym1_off, size_t sym2_off,
-                                  int force_ht, uint8_t *out_mcs, uint16_t *out_len)
+                                  int force_ht, data_mode_t *md)
 {
     const uint8_t *d48 = ofdm_tbl_deint_48();
     int8_t llr96[96];
@@ -583,14 +661,14 @@ static int check_and_decode_htsig(ofdm_rx_t *rx, size_t sym1_off, size_t sym2_of
             pr[i] = yr * hr + yi * hi;
             pi[i] = yi * hr - yr * hi;
         }
-        float th0 = 0.0f, th1 = 0.0f;
-        track_pilots_f(pr, pi, ep, &th0, &th1);
+        float th0 = 0.0f, th1 = 0.0f, kb = 0.0f;
+        track_pilots_f(pr, pi, ep, &th0, &th1, &kb);
 
         float zr[48], zi[48], zabs = 0.0f;
         for (int i = 0; i < 48; i++) {
             int b = g_ofdm_data_idx_48[i];
             int k = b <= 31 ? b : b - 64;
-            float ang = -(th0 + th1 * (float)k);
+            float ang = -(th0 + th1 * ((float)k - kb));
             float ca = cosf(ang), sa = sinf(ang);
             float yr = (float)rx->fft_re[b], yi = (float)rx->fft_im[b];
             float hr = (float)rx->h_re[b], hi = (float)rx->h_im[b];
@@ -616,24 +694,7 @@ static int check_and_decode_htsig(ofdm_rx_t *rx, size_t sym1_off, size_t sym2_of
     uint8_t bits[48];
     uint64_t dec[48];
     ofdm_viterbi_decode_r12(llr96, 48u, dec, bits, 1);
-
-    uint8_t crc_calc = ofdm_htsig_crc8(bits, 34u);
-    uint8_t crc_rx = 0;
-    for (int i = 0; i < 8; i++) {
-        crc_rx = (uint8_t)((crc_rx << 1) | (bits[34 + i] & 1u));
-    }
-    if (crc_calc != crc_rx) return -1;
-
-    if (htsig_refuse(rx, bits)) return -1;
-    uint8_t mcs = 0;
-    for (int i = 0; i < 7; i++) mcs |= (uint8_t)((bits[i] & 1u) << i);
-    uint16_t len = 0;
-    for (int i = 0; i < 16; i++) len |= (uint16_t)((bits[8 + i] & 1u) << i);
-    if (len < 14u || len > OFDM_MAX_PSDU_BYTES) return -1;
-
-    *out_mcs = mcs;
-    *out_len = len;
-    return 1;
+    return parse_htsig(rx, bits, md);
 }
 
 /* 64-tap complex cross-correlation sum_{k=0..63} a[k] * conj(ltf[k]) using NEON vmlal_s16. */
@@ -766,6 +827,74 @@ static void fit_linear_f(const float *y, size_t n, float *out_mean, float *out_s
     }
     *out_mean = ym;
     *out_slope = (den > 1e-6f) ? (num / den) : 0.0f;
+}
+
+/* pil_th0 -> pil_th0_sm. The pilots give the phase where their weight lies, which changes from symbol to symbol; the line
+ * of the slopes takes it to the centre tone. */
+static void smooth_phase(ofdm_rx_t *rx, size_t actual_syms, int qam, float th1_a, float th1_b, float mid_m)
+{
+    static const float k_pi = (float)M_PI;
+    static const float k_2pi = (float)(2.0 * M_PI);
+    for (size_t m = 0; m < actual_syms; m++) {
+        const float th0 = rx->pil_th0[m] - slope_at(rx, m, th1_a, th1_b, mid_m) * rx->pil_k[m];
+        float d = m > 0 ? th0 - rx->pil_th0[m - 1u] : 0.0f;
+        while (d > k_pi) d -= k_2pi;
+        while (d < -k_pi) d += k_2pi;
+        rx->pil_th0[m] = m > 0 ? rx->pil_th0[m - 1u] + d : th0;
+    }
+    /* Pilot CPE smoothing. 16-QAM (MCS3/MCS4) uses a burst-wide linear least-squares trend:
+     * on long real-RF 16-QAM packets the 4-pilot phase estimate is noisy and a 5-symbol
+     * moving average leaves enough per-symbol jitter to lose FCS. QPSK/legacy keeps the
+     * proven 5-symbol centered MA (exact on linear drift and robust to pilot outliers). */
+    if (!qam) {
+        if (actual_syms <= 2u) {
+            for (size_t m = 0; m < actual_syms; m++) rx->pil_th0_sm[m] = rx->pil_th0[m];
+        } else if (actual_syms < 5u) {
+            float ym = 0.0f, sl = 0.0f;
+            fit_linear_f(rx->pil_th0, actual_syms, &ym, &sl);
+            float xm = 0.5f * (float)(actual_syms - 1u);
+            for (size_t m = 0; m < actual_syms; m++) {
+                rx->pil_th0_sm[m] = ym + sl * ((float)m - xm);
+            }
+        } else {
+            float l_ym = 0.0f, l_sl = 0.0f;
+            fit_linear_f(rx->pil_th0, 5u, &l_ym, &l_sl);
+            rx->pil_th0_sm[0] = l_ym + l_sl * (-2.0f);
+            rx->pil_th0_sm[1] = l_ym + l_sl * (-1.0f);
+            for (size_t m = 2u; m + 2u < actual_syms; m++) {
+                rx->pil_th0_sm[m] = 0.2f * (rx->pil_th0[m - 2u] + rx->pil_th0[m - 1u] +
+                                            rx->pil_th0[m] + rx->pil_th0[m + 1u] +
+                                            rx->pil_th0[m + 2u]);
+            }
+            float r_ym = 0.0f, r_sl = 0.0f;
+            fit_linear_f(rx->pil_th0 + (actual_syms - 5u), 5u, &r_ym, &r_sl);
+            rx->pil_th0_sm[actual_syms - 2u] = r_ym + r_sl * 1.0f;
+            rx->pil_th0_sm[actual_syms - 1u] = r_ym + r_sl * 2.0f;
+        }
+    } else if (actual_syms <= 2u) {
+        for (size_t m = 0; m < actual_syms; m++) rx->pil_th0_sm[m] = rx->pil_th0[m];
+    } else {
+        float c_ym = 0.0f, c_sl = 0.0f;
+        fit_linear_f(rx->pil_th0, actual_syms, &c_ym, &c_sl);
+        float c_xm = 0.5f * (float)(actual_syms - 1u);
+        for (size_t m = 0; m < actual_syms; m++) {
+            rx->pil_th0_sm[m] = c_ym + c_sl * ((float)m - c_xm);
+        }
+    }
+}
+
+/* Burst-wide linear SFO trend th1(m) = th1_a + th1_b * (m - mid) */
+static void fit_slope(const ofdm_rx_t *rx, size_t actual_syms, float *th1_a, float *th1_b, float *mid_m)
+{
+    *th1_a = 0.0f;
+    *th1_b = 0.0f;
+    *mid_m = 0.5f * (float)(actual_syms > 0 ? actual_syms - 1u : 0u);
+    if (actual_syms < 4u) {
+        for (size_t m = 0; m < actual_syms; m++) *th1_a += rx->pil_th1[m];
+        if (actual_syms > 0) *th1_a /= (float)actual_syms;
+    } else {
+        fit_linear_f(rx->pil_th1, actual_syms, th1_a, th1_b);
+    }
 }
 
 static inline void compute_sfo_lut(int16_t sfo_re[56], int16_t sfo_im[56],
@@ -943,13 +1072,15 @@ static void compute_hdd_from_derotated(ofdm_rx_t *rx, size_t actual_syms,
  * When apply_cpe_sfo_inplace==1, CPE/SFO derotation is applied and stored back into sym_re/im
  * so an optional retry-only H_dd pass reuses already-derotated symbols with zero trig cost. */
 static size_t eq_llr_deint_pass(ofdm_rx_t *rx, size_t actual_syms,
-                                size_t n_data_tones, size_t n_cbps,
-                                const uint8_t *deint_bits,
+                                const data_mode_t *md,
                                 const int16_t h_cur_re[56], const int16_t h_cur_im[56],
                                 const int8_t k_arr[56],
                                 float th1_a, float th1_b, float mid_m, int skip_sfo,
-                                int apply_cpe_sfo_inplace, int qam16)
+                                int apply_cpe_sfo_inplace)
 {
+    const size_t n_data_tones = md->n_tones, n_cbps = md->n_cbps;
+    const uint8_t *deint_bits = md->deint;
+    const int qam16 = md->bpsc == 4u;
     double h2_sum = 0.0;
     int16_t h_max = 1;
     for (size_t i = 0; i < n_data_tones; i++) {
@@ -1264,32 +1395,418 @@ static size_t eq_llr_deint_pass(ofdm_rx_t *rx, size_t actual_syms,
     return llr_pos;
 }
 
-/* Decode the Viterbi payload for HT MCS1/MCS3 (R=1/2) or MCS2/MCS4/11a (R=3/4) and
- * descramble. Returns the Viterbi status (0 or -1) and, on success, the descramble
- * result in *out_drc. */
-static int viterbi_and_descramble(ofdm_rx_t *rx, size_t llr_pos, size_t total_info_bits,
-                                  int is_ht, uint8_t mcs_or_rate, uint16_t psdu_len,
-                                  int *out_drc, uint8_t *out_seed)
+/* Scales the channel to the level of the data symbols (rx->sym_*): the training symbols may be louder or quieter. */
+static void match_gain(const ofdm_rx_t *rx, size_t actual_syms, size_t n_data_tones,
+                       int16_t h_cur_re[56], int16_t h_cur_im[56])
 {
-    int vrc;
-    *out_drc = -1;
-    *out_seed = 0;
-    if (is_ht && (mcs_or_rate == 1u || mcs_or_rate == 3u)) {
-        size_t need = total_info_bits * 2u;
-        if (llr_pos < need) {
-            if (need > sizeof(rx->llrs)) return -1;
-            memset(rx->llrs + llr_pos, 0, need - llr_pos);
+    /* Linear OFDM: preserve exact per-tone multipath notches using a single burst-wide
+     * SNR-debiased scalar gain ratio across all data tones and symbols. */
+    double sum_y2 = 0.0, sum_h2 = 0.0;
+    for (size_t i = 0; i < n_data_tones; i++) {
+        double hr = (double)h_cur_re[i], hi = (double)h_cur_im[i];
+        sum_h2 += hr * hr + hi * hi;
+        for (size_t m = 0; m < actual_syms; m++) {
+            double yr = (double)rx->sym_re[m][i];
+            double yi = (double)rx->sym_im[m][i];
+            sum_y2 += yr * yr + yi * yi;
         }
-        vrc = ofdm_viterbi_decode_r12_ex(rx->llrs, total_info_bits,
-                                         rx->vit_dec, rx->info_bits, 1);
+    }
+    if (sum_h2 > 1.0 && sum_y2 > 1.0) {
+        double inv_snr = 0.0;
+        if (rx->last_snr_db_x10 > 0) {
+            inv_snr = pow(10.0, -((double)rx->last_snr_db_x10 * 0.1) * 0.1);
+            if (inv_snr > 0.5) inv_snr = 0.5;
+        }
+        double g_global = sqrt((sum_y2 / ((double)actual_syms * (1.0 + inv_snr))) / sum_h2);
+        if (g_global < 0.65) g_global = 0.65;
+        if (g_global > 1.50) g_global = 1.50;
+        if (fabs(g_global - 1.0) > 0.01) {
+            float gf = (float)g_global;
+            for (size_t i = 0; i < n_data_tones; i++) {
+                h_cur_re[i] = q15_sat((int32_t)lrintf((float)h_cur_re[i] * gf));
+                h_cur_im[i] = q15_sat((int32_t)lrintf((float)h_cur_im[i] * gf));
+            }
+        }
+    }
+}
+
+enum { PAYLOAD_NONE = 0, PAYLOAD_BAD = 1, PAYLOAD_GOOD = 2 };
+
+/* rx->llrs -> rx->psdu. NONE: no SERVICE field came out; BAD: the checksum is wrong. */
+static int decode_payload(ofdm_rx_t *rx, size_t llr_pos, const data_mode_t *md, uint8_t *seed)
+{
+    const uint64_t t_vit = ofdm_now_ns();
+    int rc;
+    if (md->rate == OFDM_RATE_12) {
+        const size_t need = md->info_bits * 2u;
+        if (llr_pos < need) memset(rx->llrs + llr_pos, 0, need - llr_pos);
+        rc = ofdm_viterbi_decode_r12_ex(rx->llrs, md->info_bits, rx->vit_dec, rx->info_bits, 1);
     } else {
-        vrc = ofdm_viterbi_decode_r34_ex(rx->llrs, llr_pos, total_info_bits,
-                                         rx->vit_dec, rx->info_bits);
+        rc = ofdm_viterbi_decode_r34_ex(rx->llrs, llr_pos, md->info_bits, rx->vit_dec, rx->info_bits);
     }
-    if (vrc == 0) {
-        *out_drc = ofdm_descramble_and_pack(rx->info_bits, psdu_len, rx->psdu, out_seed);
+    if (rc == 0) rc = ofdm_descramble_and_pack(rx->info_bits, md->psdu_len, rx->psdu, seed);
+    rx->stats.ns_viterbi += ofdm_now_ns() - t_vit;
+    if (rc != 0) return PAYLOAD_NONE;
+    return ofdm_check_fcs32(rx->psdu, md->psdu_len) ? PAYLOAD_GOOD : PAYLOAD_BAD;
+}
+
+/* The same after a better channel estimate. Keeps the result of the first attempt unless this one has a good checksum. */
+static int decode_payload_again(ofdm_rx_t *rx, size_t llr_pos, const data_mode_t *md, int first, uint8_t *seed)
+{
+    if (first != PAYLOAD_NONE) memcpy(rx->psdu_bak, rx->psdu, md->psdu_len);
+    uint8_t seed2 = 0;
+    const int second = decode_payload(rx, llr_pos, md, &seed2);
+    if (second == PAYLOAD_GOOD || first == PAYLOAD_NONE) {
+        *seed = seed2;
+        return second;
     }
-    return vrc;
+    memcpy(rx->psdu, rx->psdu_bak, md->psdu_len);
+    return first;
+}
+
+/* Fills meta and the counters of a frame whose payload came out */
+static int finish_frame(ofdm_rx_t *rx, const data_mode_t *md, int result, uint8_t seed, ofdm_pkt_meta_t *meta)
+{
+    if (result == PAYLOAD_NONE) {
+        rx->stats.service_bad++;
+        return -1;
+    }
+    meta->phy = md->is_ht ? OFDM_DET_HT10 : OFDM_DET_11A10;
+    meta->mcs_or_rate = md->mcs_or_rate;
+    meta->psdu_len = md->psdu_len;
+    meta->scrambler_seed = seed;
+    if (md->is_ht) rx->stats.pkts_ht10++; else rx->stats.pkts_11a10++;
+    rx->stats.pkts_decoded++;
+    return 0;
+}
+
+/* May the primary's second attempt run? CPU-load guard: skipped, and counted, under queue pressure. */
+static int hdd_wanted(ofdm_rx_t *rx)
+{
+    if (!(rx->defer_hdd == 0 || (rx->defer_hdd == 2 && rx->last_snr_db_x10 >= 190))) return 0;
+    if (rx->retry_budget_disabled || rx->hdd_budget_disabled) {
+        rx->stats.hdd_skipped++;
+        return 0;
+    }
+    return 1;
+}
+
+/* STBC: two transmit chains send one stream over pairs of symbols (IEEE 802.11-2016 table 19-18):
+ *   first chain   s0,  s1        r0 = h1 s0 - h2 s1*
+ *   second chain -s1*, s0*       r1 = h1 s1 + h2 s0*
+ * One receiving antenna is enough. The receiver forms conj(h1) r0 + h2 conj(r1) and conj(h1) r1 - h2 conj(r0), which are
+ * s0 and s1 times |h1|^2 + |h2|^2. Summed over the antennas, each over its noise power, and divided by the root of the
+ * whole gain, they look like the symbols of a single stream through a real channel with the same noise on every tone. */
+
+/* What the combination needs of the channel, per antenna */
+typedef struct {
+    int16_t h1_re[56], h1_im[56], h2_re[56], h2_im[56];
+    int16_t c1_re[56], c1_im[56], c2_re[56], c2_im[56]; /* the same over the root of the gain, Q14 */
+    double  weight;  /* lowest noise power of all antennas over this one's: 1 or less */
+} stbc_ant_t;
+
+/* h -> c, and the channel of the combined symbols in h_eff. Returns the shift that brings those symbols to a good size. */
+static int stbc_weights(stbc_ant_t *ant, uint8_t n_ants, size_t n_tones, int16_t h_eff[56])
+{
+    double root[56] = {0.0}, top = 1.0;
+    for (size_t i = 0; i < n_tones; i++) {
+        double g = 0.0;
+        for (uint8_t a = 0; a < n_ants; a++) {
+            const stbc_ant_t *t = &ant[a];
+            g += t->weight * ((double)t->h1_re[i] * t->h1_re[i] + (double)t->h1_im[i] * t->h1_im[i] +
+                              (double)t->h2_re[i] * t->h2_re[i] + (double)t->h2_im[i] * t->h2_im[i]);
+        }
+        root[i] = sqrt(g);
+        if (root[i] > top) top = root[i];
+    }
+    int sh = 0;
+    while (sh < 8 && top * (double)(2 << sh) <= 8192.0) sh++;
+    for (size_t i = 0; i < 56u; i++) {
+        h_eff[i] = (int16_t)fmin(lrint(root[i] * (double)(1 << sh)), 32767.0);
+        for (uint8_t a = 0; a < n_ants; a++) {
+            stbc_ant_t *t = &ant[a];
+            const double q = root[i] > 0.0 ? 16384.0 * t->weight / root[i] : 0.0;
+            t->c1_re[i] = (int16_t)lrint(t->h1_re[i] * q);
+            t->c1_im[i] = (int16_t)lrint(t->h1_im[i] * q);
+            t->c2_re[i] = (int16_t)lrint(t->h2_re[i] * q);
+            t->c2_im[i] = (int16_t)lrint(t->h2_im[i] * q);
+        }
+    }
+    return sh;
+}
+
+/* Turns the tones of one symbol by (c0 + j s0) and, unless skipped, tone i by (sfo_re + j sfo_im)[i] */
+static void derotate_tones(int16_t re[56], int16_t im[56], int16_t c0, int16_t s0,
+                           const int16_t sfo_re[56], const int16_t sfo_im[56], int skip_sfo)
+{
+#if defined(__ARM_FEATURE_QRDMX) && defined(__ARM_NEON)
+    for (size_t i = 0; i < 56u; i += 8u) {
+        int16x8_t r, q;
+        cmul_q15_vec8(vld1q_s16(re + i), vld1q_s16(im + i), vdupq_n_s16(c0), vdupq_n_s16(s0), &r, &q);
+        if (!skip_sfo) {
+            int16x8_t r2, q2;
+            cmul_q15_vec8(r, q, vld1q_s16(sfo_re + i), vld1q_s16(sfo_im + i), &r2, &q2);
+            r = r2;
+            q = q2;
+        }
+        vst1q_s16(re + i, r);
+        vst1q_s16(im + i, q);
+    }
+#else
+    for (size_t i = 0; i < 56u; i++) {
+        int16_t r = q15_sat((int32_t)q15_mul(re[i], c0) - (int32_t)q15_mul(im[i], s0));
+        int16_t q = q15_sat((int32_t)q15_mul(re[i], s0) + (int32_t)q15_mul(im[i], c0));
+        if (!skip_sfo) {
+            const int16_t r2 = q15_sat((int32_t)q15_mul(r, sfo_re[i]) - (int32_t)q15_mul(q, sfo_im[i]));
+            q = q15_sat((int32_t)q15_mul(r, sfo_im[i]) + (int32_t)q15_mul(q, sfo_re[i]));
+            r = r2;
+        }
+        re[i] = r;
+        im[i] = q;
+    }
+#endif
+}
+
+/* Pairs of rx->mrc_fft_* -> rx->sym_*. Tones stay below 2^13 and the squares of an antenna's c sum to 2^28 at most, so the
+ * sums over four antennas fit 32 bits. */
+static void stbc_combine(ofdm_rx_t *rx, size_t n_syms, const stbc_ant_t *ant, uint8_t n_ants, int sh)
+{
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    const int32x4_t down = vdupq_n_s32(sh - 14);
+#define STBC_SUM(lo, hi, op, x, y) do {                                        \
+    lo = vml##op##_s16(lo, vget_low_s16(x), vget_low_s16(y));                  \
+    hi = vml##op##_high_s16(hi, x, y);                                         \
+} while (0)
+#define STBC_OUT(lo, hi) vqmovn_high_s32(vqmovn_s32(vrshlq_s32(lo, down)), vrshlq_s32(hi, down))
+    for (size_t m = 0; m + 2u <= n_syms; m += 2u) {
+        for (size_t i = 0; i < 56u; i += 8u) {
+            int32x4_t r0l = vdupq_n_s32(0), r0h = r0l, i0l = r0l, i0h = r0l;
+            int32x4_t r1l = r0l, r1h = r0l, i1l = r0l, i1h = r0l;
+            for (uint8_t a = 0; a < n_ants; a++) {
+                const int16x8_t ar = vld1q_s16(rx->mrc_fft_re[a][m] + i), ai = vld1q_s16(rx->mrc_fft_im[a][m] + i);
+                const int16x8_t br = vld1q_s16(rx->mrc_fft_re[a][m + 1u] + i), bi = vld1q_s16(rx->mrc_fft_im[a][m + 1u] + i);
+                const int16x8_t pr = vld1q_s16(ant[a].c1_re + i), pi = vld1q_s16(ant[a].c1_im + i);
+                const int16x8_t qr = vld1q_s16(ant[a].c2_re + i), qi = vld1q_s16(ant[a].c2_im + i);
+                STBC_SUM(r0l, r0h, al, pr, ar); STBC_SUM(r0l, r0h, al, pi, ai);
+                STBC_SUM(r0l, r0h, al, qr, br); STBC_SUM(r0l, r0h, al, qi, bi);
+                STBC_SUM(i0l, i0h, al, pr, ai); STBC_SUM(i0l, i0h, sl, pi, ar);
+                STBC_SUM(i0l, i0h, al, qi, br); STBC_SUM(i0l, i0h, sl, qr, bi);
+                STBC_SUM(r1l, r1h, al, pr, br); STBC_SUM(r1l, r1h, al, pi, bi);
+                STBC_SUM(r1l, r1h, sl, qr, ar); STBC_SUM(r1l, r1h, sl, qi, ai);
+                STBC_SUM(i1l, i1h, al, pr, bi); STBC_SUM(i1l, i1h, sl, pi, br);
+                STBC_SUM(i1l, i1h, sl, qi, ar); STBC_SUM(i1l, i1h, al, qr, ai);
+            }
+            vst1q_s16(rx->sym_re[m] + i, STBC_OUT(r0l, r0h));
+            vst1q_s16(rx->sym_im[m] + i, STBC_OUT(i0l, i0h));
+            vst1q_s16(rx->sym_re[m + 1u] + i, STBC_OUT(r1l, r1h));
+            vst1q_s16(rx->sym_im[m + 1u] + i, STBC_OUT(i1l, i1h));
+        }
+    }
+#undef STBC_SUM
+#undef STBC_OUT
+#else
+    const int64_t half = 1LL << (13 - sh);
+    for (size_t m = 0; m + 2u <= n_syms; m += 2u) {
+        for (size_t i = 0; i < 56u; i++) {
+            int64_t r0 = half, i0 = half, r1 = half, i1 = half;
+            for (uint8_t a = 0; a < n_ants; a++) {
+                const int32_t ar = rx->mrc_fft_re[a][m][i], ai = rx->mrc_fft_im[a][m][i];
+                const int32_t br = rx->mrc_fft_re[a][m + 1u][i], bi = rx->mrc_fft_im[a][m + 1u][i];
+                const int32_t pr = ant[a].c1_re[i], pi = ant[a].c1_im[i], qr = ant[a].c2_re[i], qi = ant[a].c2_im[i];
+                r0 += (int64_t)pr * ar + (int64_t)pi * ai + (int64_t)qr * br + (int64_t)qi * bi;
+                i0 += (int64_t)pr * ai - (int64_t)pi * ar + (int64_t)qi * br - (int64_t)qr * bi;
+                r1 += (int64_t)pr * br + (int64_t)pi * bi - (int64_t)qr * ar - (int64_t)qi * ai;
+                i1 += (int64_t)pr * bi - (int64_t)pi * br - (int64_t)qi * ar + (int64_t)qr * ai;
+            }
+            rx->sym_re[m][i] = q15_sat((int32_t)(r0 >> (14 - sh)));
+            rx->sym_im[m][i] = q15_sat((int32_t)(i0 >> (14 - sh)));
+            rx->sym_re[m + 1u][i] = q15_sat((int32_t)(r1 >> (14 - sh)));
+            rx->sym_im[m + 1u][i] = q15_sat((int32_t)(i1 >> (14 - sh)));
+        }
+    }
+#endif
+}
+
+/* Nearest point of the constellation on one axis, as an odd number: z in units of half the distance between points */
+static inline int nearest_level(double z, int highest)
+{
+    int v = 2 * (int)(fabs(z) * 0.5) + 1;
+    if (v > highest) v = highest;
+    return z < 0.0 ? -v : v;
+}
+
+/* Channel from the decisions on the combined symbols. The estimate from the training symbols counts as two data symbols,
+ * which is how much noise it carries. */
+static void stbc_refine(const ofdm_rx_t *rx, size_t n_syms, const data_mode_t *md, stbc_ant_t *ant, uint8_t n_ants,
+                        const int16_t h_eff[56])
+{
+    const int highest = md->bpsc == 2u ? 1 : 3;
+    const double k2 = md->bpsc == 2u ? 2.0 : 10.0, k = sqrt(k2); /* mean power of the points in those units */
+    for (size_t i = 0; i < md->n_tones; i++) {
+        if (h_eff[i] <= 0) continue;
+        const double unit = k / (double)h_eff[i];
+        double power = 2.0 * k2, sum[OFDM_MRC_MAX_ANTS][4];
+        for (uint8_t a = 0; a < n_ants; a++) {
+            sum[a][0] = 2.0 * k * ant[a].h1_re[i];
+            sum[a][1] = 2.0 * k * ant[a].h1_im[i];
+            sum[a][2] = 2.0 * k * ant[a].h2_re[i];
+            sum[a][3] = 2.0 * k * ant[a].h2_im[i];
+        }
+        for (size_t m = 0; m + 2u <= n_syms; m += 2u) {
+            const int pr = nearest_level(rx->sym_re[m][i] * unit, highest);
+            const int pi = nearest_level(rx->sym_im[m][i] * unit, highest);
+            const int qr = nearest_level(rx->sym_re[m + 1u][i] * unit, highest);
+            const int qi = nearest_level(rx->sym_im[m + 1u][i] * unit, highest);
+            power += (double)(pr * pr + pi * pi + qr * qr + qi * qi);
+            for (uint8_t a = 0; a < n_ants; a++) {
+                const int32_t ar = rx->mrc_fft_re[a][m][i], ai = rx->mrc_fft_im[a][m][i];
+                const int32_t br = rx->mrc_fft_re[a][m + 1u][i], bi = rx->mrc_fft_im[a][m + 1u][i];
+                sum[a][0] += ar * pr + ai * pi + br * qr + bi * qi; /* r0 s0* + r1 s1* */
+                sum[a][1] += ai * pr - ar * pi + bi * qr - br * qi;
+                sum[a][2] += br * pr - bi * pi - ar * qr + ai * qi; /* r1 s0 - r0 s1 */
+                sum[a][3] += br * pi + bi * pr - ar * qi - ai * qr;
+            }
+        }
+        for (uint8_t a = 0; a < n_ants; a++) {
+            ant[a].h1_re[i] = q15_sat((int32_t)lrint(sum[a][0] * k / power));
+            ant[a].h1_im[i] = q15_sat((int32_t)lrint(sum[a][1] * k / power));
+            ant[a].h2_re[i] = q15_sat((int32_t)lrint(sum[a][2] * k / power));
+            ant[a].h2_im[i] = q15_sat((int32_t)lrint(sum[a][3] * k / power));
+        }
+    }
+}
+
+/* Data field of an STBC frame, from one antenna or several with common timing and phase. ltf: FFT window of the first of the
+ * two HT-LTFs. Returns 0, -1 when nothing came out, -2 when the capture ends before the frame. */
+static int demod_stbc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs, size_t n, const double *sigma2, size_t ltf,
+                      data_mode_t *md, ofdm_pkt_meta_t *meta, uint64_t t_start)
+{
+    const uint8_t n_ants = sigs->n_ants;
+    const size_t data = ltf + 2u * OFDM_SYM_N; /* FFT window of the first data symbol */
+    if (mode_sizes(md) != 0 || data + md->n_syms * OFDM_SYM_N > n + 2u * OFDM_CP_N - 2u) {
+        rx->stats.ns_fft_eq += ofdm_now_ns() - t_start;
+        return -2;
+    }
+
+    /* The first HT-LTF carries h1 + h2, the second h2 - h1. The legacy part went out with other delays between the chains:
+     * its channel is of no use here. */
+    stbc_ant_t ant[OFDM_MRC_MAX_ANTS];
+    float pilot_re[OFDM_MRC_MAX_ANTS][2][4], pilot_im[OFDM_MRC_MAX_ANTS][2][4]; /* channel over the noise power */
+    double low = sigma2[0], gain = 0.0;
+    memset(ant, 0, sizeof(ant));
+    for (uint8_t a = 1; a < n_ants; a++) if (sigma2[a] < low) low = sigma2[a];
+    for (uint8_t a = 0; a < n_ants; a++) {
+        stbc_ant_t *t = &ant[a];
+        int16_t xr[64], xi[64], yr[64], yi[64];
+        fft_symbol_scaled_buf(sigs->re[a] + ltf, sigs->im[a] + ltf, xr, xi);
+        fft_symbol_scaled_buf(sigs->re[a] + ltf + OFDM_SYM_N, sigs->im[a] + ltf + OFDM_SYM_N, yr, yi);
+        t->weight = low / sigma2[a];
+        for (size_t i = 0; i < md->n_tones; i++) {
+            const int b = md->tones[i], v = g_ofdm_htltf_freq[b];
+            t->h1_re[i] = (int16_t)(v * (xr[b] - yr[b]) / 2);
+            t->h1_im[i] = (int16_t)(v * (xi[b] - yi[b]) / 2);
+            t->h2_re[i] = (int16_t)(v * (xr[b] + yr[b]) / 2);
+            t->h2_im[i] = (int16_t)(v * (xi[b] + yi[b]) / 2);
+            gain += ((double)t->h1_re[i] * t->h1_re[i] + (double)t->h1_im[i] * t->h1_im[i] +
+                     (double)t->h2_re[i] * t->h2_re[i] + (double)t->h2_im[i] * t->h2_im[i]) / sigma2[a];
+        }
+        for (int i = 0; i < 4; i++) {
+            const int b = g_ofdm_pilot_idx[i];
+            const float w = 0.5f * (float)g_ofdm_htltf_freq[b] * (float)t->weight;
+            pilot_re[a][0][i] = w * (float)(xr[b] - yr[b]);
+            pilot_im[a][0][i] = w * (float)(xi[b] - yi[b]);
+            pilot_re[a][1][i] = w * (float)(xr[b] + yr[b]);
+            pilot_im[a][1][i] = w * (float)(xi[b] + yi[b]);
+        }
+    }
+    const double snr = gain / (double)md->n_tones;
+    rx->last_snr_db_x10 = (int32_t)lrint(100.0 * log10(snr + 1e-9));
+    meta->snr_db_x10 = rx->last_snr_db_x10;
+
+    /* The pilots are not in pairs: each chain sends its own signs, and the channels add. */
+    static const int8_t ones[4] = {1, 1, 1, 1};
+    window_track_t win = {0, 0.0f};
+    size_t syms = 0;
+    for (; syms < md->n_syms; syms++) {
+        const size_t m = syms, off = data + m * OFDM_SYM_N + (size_t)win.shift;
+        if (off + 64u > n) break;
+        float pr[4] = {0.0f}, pi[4] = {0.0f};
+        const float pol = (float)g_ofdm_pilot_pol[(3u + m) % 127u];
+        for (uint8_t a = 0; a < n_ants; a++) {
+            fft_symbol_scaled_buf(sigs->re[a] + off, sigs->im[a] + off, rx->fft_re, rx->fft_im);
+            for (size_t i = 0; i < 56u; i++) {
+                const int b = i < md->n_tones ? md->tones[i] : 0;
+                rx->mrc_fft_re[a][m][i] = i < md->n_tones ? rx->fft_re[b] : 0;
+                rx->mrc_fft_im[a][m][i] = i < md->n_tones ? rx->fft_im[b] : 0;
+            }
+            for (size_t i = 0; i < 4u; i++) {
+                const int b = g_ofdm_pilot_idx[i];
+                const float s1 = pol * (float)g_ofdm_stbc_psi[0][(m + i) & 3u], s2 = pol * (float)g_ofdm_stbc_psi[1][(m + i) & 3u];
+                const float hr = s1 * pilot_re[a][0][i] + s2 * pilot_re[a][1][i];
+                const float hi = s1 * pilot_im[a][0][i] + s2 * pilot_im[a][1][i];
+                const float yr = (float)rx->fft_re[b], yi = (float)rx->fft_im[b];
+                pr[i] += yr * hr + yi * hi;
+                pi[i] += yi * hr - yr * hi;
+            }
+        }
+        int64_t zr[4], zi[4];
+        for (int i = 0; i < 4; i++) {
+            zr[i] = (int64_t)pr[i];
+            zi[i] = (int64_t)pi[i];
+        }
+        float th0 = 0.0f, th1 = 0.0f, kb = 0.0f;
+        track_pilots_f(zr, zi, ones, &th0, &th1, &kb);
+        rx->pil_th0[m] = th0;
+        rx->pil_k[m] = kb;
+        rx->pil_th1[m] = window_follow(rx, &win, m, th1);
+    }
+    syms &= ~(size_t)1u;
+
+    const int qam = md->bpsc >= 4u;
+    float th1_a, th1_b, mid_m;
+    fit_slope(rx, syms, &th1_a, &th1_b, &mid_m);
+    smooth_phase(rx, syms, qam, th1_a, th1_b, mid_m);
+    const int skip_sfo = (fabsf(th1_a) < 0.0005f && fabsf(th1_b * (float)syms) < 0.0005f);
+    const int16_t *sin_lut = ofdm_tbl_sin_q15();
+    const int16_t *cos_lut = ofdm_tbl_cos_q15();
+    const float rad_to_lut = (float)OFDM_TRIG_LUT_N / (float)(2.0 * M_PI);
+    int16_t sfo_re[56], sfo_im[56];
+    int8_t k_arr[56] = {0};
+    float last_th1 = 1e9f;
+    for (size_t i = 0; i < md->n_tones; i++) k_arr[i] = (int8_t)(md->tones[i] <= 31 ? md->tones[i] : md->tones[i] - 64);
+    for (size_t m = 0; m < syms; m++) {
+        const float th1 = slope_at(rx, m, th1_a, th1_b, mid_m);
+        if (!skip_sfo && fabsf(th1 - last_th1) * 28.0f > 0.02f) {
+            compute_sfo_lut(sfo_re, sfo_im, k_arr, md->n_tones, th1, cos_lut, sin_lut);
+            last_th1 = th1;
+        }
+        const int32_t at = (int32_t)lrintf(-rx->pil_th0_sm[m] * rad_to_lut) & (int32_t)(OFDM_TRIG_LUT_N - 1u);
+        for (uint8_t a = 0; a < n_ants; a++) {
+            derotate_tones(rx->mrc_fft_re[a][m], rx->mrc_fft_im[a][m], cos_lut[at], sin_lut[at], sfo_re, sfo_im, skip_sfo);
+        }
+    }
+
+    int16_t h_eff[56];
+    int sh = stbc_weights(ant, n_ants, md->n_tones, h_eff);
+    stbc_combine(rx, syms, ant, n_ants, sh);
+    int16_t h_im[56] = {0};
+    if (qam && syms >= 8u) match_gain(rx, syms, md->n_tones, h_eff, h_im);
+    size_t llr_pos = eq_llr_deint_pass(rx, syms, md, h_eff, h_im, k_arr, 0.0f, 0.0f, 0.0f, 1, 0);
+    rx->stats.ns_fft_eq += ofdm_now_ns() - t_start;
+    uint8_t seed = 0;
+    int result = decode_payload(rx, llr_pos, md, &seed);
+    /* 19 dB: above it a bad frame is not the fault of the channel estimate, as in the other two paths */
+    if (result != PAYLOAD_GOOD && syms >= 8u && (n_ants == 1u || rx->last_snr_db_x10 < 190) && hdd_wanted(rx)) {
+        rx->stats.hdd_retries++;
+        const uint64_t t = ofdm_now_ns();
+        stbc_refine(rx, syms, md, ant, n_ants, h_eff);
+        sh = stbc_weights(ant, n_ants, md->n_tones, h_eff);
+        stbc_combine(rx, syms, ant, n_ants, sh);
+        llr_pos = eq_llr_deint_pass(rx, syms, md, h_eff, h_im, k_arr, 0.0f, 0.0f, 0.0f, 1, 0);
+        rx->stats.ns_fft_eq += ofdm_now_ns() - t;
+        result = decode_payload_again(rx, llr_pos, md, result, &seed);
+    }
+    return finish_frame(rx, md, result, seed, meta);
 }
 
 int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
@@ -1480,41 +1997,29 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
     rx->stats.lsig_ok++;
 
     /* 6. Detect HT-MF 10 MHz vs Legacy 802.11a 10 MHz */
-    int is_ht = 0;
-    uint8_t mcs_or_rate = lsig_rate;
-    uint16_t psdu_len = lsig_len;
+    data_mode_t md = legacy_mode(lsig_rate, lsig_len);
     size_t data_sym_start = lsig_sym_start + OFDM_SYM_N;
-    size_t n_data_tones = 48u;
-    const int8_t *data_idx = g_ofdm_data_idx_48;
-    const uint8_t *deint_qpsk = ofdm_tbl_deint_96();
-    size_t n_cbps = 96u;
     size_t pilot_base = 1u;
 
     if (rx->cfg.phy_mode != OFDM_PHY_11A10 &&
         lsig_sym_start + OFDM_SYM_N * 4u <= n_10m) {
-        uint8_t ht_mcs = 0;
-        uint16_t ht_len = 0;
         int hr = check_and_decode_htsig(rx,
                                         lsig_sym_start + OFDM_SYM_N + cp_off,
                                         lsig_sym_start + OFDM_SYM_N * 2u + cp_off,
-                                        rx->cfg.phy_mode == OFDM_PHY_HT10,
-                                        &ht_mcs, &ht_len);
+                                        rx->cfg.phy_mode == OFDM_PHY_HT10, &md);
         if (hr == 1) {
-            if (ht_mcs < 1u || ht_mcs > 4u) {
-                rx->stats.htsig_fail++;
-                rx->stats.ns_fft_eq += ofdm_now_ns() - t_start;
-                return -1;
-            }
-            is_ht = 1;
             rx->stats.htsig_ok++;
-            rx->last_htsig_mcs = ht_mcs;
-            mcs_or_rate = ht_mcs;
-            psdu_len = ht_len;
             size_t ht_ltf_off = lsig_sym_start + OFDM_SYM_N * 4u + cp_off;
             if (ht_ltf_off + 64u > n_10m) {
                 rx->stats.sync_fail++;
                 rx->stats.ns_fft_eq += ofdm_now_ns() - t_start;
                 return -1;
+            }
+            if (md.stbc) {
+                const ofdm_mrc_sig_t one = {.re = {rx->sig_re}, .im = {rx->sig_im}, .n = {n_10m}, .n_ants = 1u};
+                const int rc = demod_stbc(rx, &one, n_10m, &sigma2_est, ht_ltf_off, &md, meta, t_start);
+                if (rc == -2) rx->stats.sync_fail++;
+                return rc == 0 ? 0 : -1;
             }
             fft_symbol_scaled(rx, ht_ltf_off);
 
@@ -1554,11 +2059,6 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
                 }
             }
             data_sym_start = lsig_sym_start + OFDM_SYM_N * 5u;
-            n_data_tones = 52u;
-            data_idx = g_ofdm_data_idx_52;
-            deint_qpsk = (ht_mcs == 3u || ht_mcs == 4u) ? ofdm_tbl_deint_208()
-                                                        : ofdm_tbl_deint_104();
-            n_cbps = (ht_mcs == 3u || ht_mcs == 4u) ? 208u : 104u;
             pilot_base = 3u;
         } else if (hr < 0) {
             rx->stats.htsig_fail++;
@@ -1567,11 +2067,15 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
         }
     }
 
-    if (!is_ht && lsig_rate != OFDM_LSIG_RATE_QPSK_34) {
+    if (!md.is_ht && lsig_rate != OFDM_LSIG_RATE_QPSK_34) {
         rx->stats.sync_fail++;
         rx->stats.ns_fft_eq += ofdm_now_ns() - t_start;
         return -1;
     }
+
+    const size_t n_data_tones = md.n_tones;
+    const int8_t *data_idx = md.tones;
+    const int is_ht = md.is_ht, qam16 = md.bpsc == 4u;
 
     /* Post-equalization SNR estimate from the final channel and L-LTF noise residual. */
     double snr_acc_1 = 0.0;
@@ -1583,17 +2087,11 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
     double snr_lin_1 = snr_acc_1 / (double)n_data_tones;
     rx->last_snr_db_x10 = (int32_t)lrint(100.0 * log10(snr_lin_1 + 1e-9));
 
-    size_t n_dbps = is_ht ? (mcs_or_rate == 1u ? 52u : mcs_or_rate == 2u ? 78u :
-                             mcs_or_rate == 3u ? 104u : 156u) : 72u;
-    const int qam16 = is_ht && (mcs_or_rate == 3u || mcs_or_rate == 4u);
-    size_t total_info_bits = 16u + (size_t)psdu_len * 8u + 6u;
-    size_t n_syms = (total_info_bits + n_dbps - 1u) / n_dbps;
-    size_t n_coded = n_syms * n_cbps;
-    if (n_coded > OFDM_MAX_CODED_BITS || n_syms * n_dbps > OFDM_MAX_INFO_BITS ||
-        n_syms > OFDM_MAX_DATA_SYMS) {
+    if (mode_sizes(&md) != 0) {
         rx->stats.ns_fft_eq += ofdm_now_ns() - t_start;
         return -1;
     }
+    const size_t n_syms = md.n_syms;
     if (data_sym_start + n_syms * OFDM_SYM_N > n_10m + OFDM_CP_N) {
         rx->stats.sync_fail++;
         rx->stats.ns_fft_eq += ofdm_now_ns() - t_start;
@@ -1601,8 +2099,6 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
     }
 
     /* 7. Pass 1: FFT all data symbols, pack data tones, and extract unwrapped pilot CPE/SFO. */
-    static const float k_pi = (float)M_PI;
-    static const float k_2pi = (float)(2.0 * M_PI);
     size_t actual_syms = 0;
     window_track_t win = {0, 0.0f};
     for (size_t m = 0; m < n_syms; m++) {
@@ -1636,69 +2132,17 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
             pr[i] = yr * hr + yi * hi;
             pi[i] = yi * hr - yr * hi;
         }
-        float th0 = 0.0f, th1 = 0.0f;
-        track_pilots_f(pr, pi, ep, &th0, &th1);
-        if (m == 0) {
-            rx->pil_th0[0] = th0;
-        } else {
-            float d = th0 - rx->pil_th0[m - 1u];
-            while (d > k_pi) d -= k_2pi;
-            while (d < -k_pi) d += k_2pi;
-            rx->pil_th0[m] = rx->pil_th0[m - 1u] + d;
-        }
+        float th0 = 0.0f, th1 = 0.0f, kb = 0.0f;
+        track_pilots_f(pr, pi, ep, &th0, &th1, &kb);
+        rx->pil_th0[m] = th0;
+        rx->pil_k[m] = kb;
         rx->pil_th1[m] = window_follow(rx, &win, m, th1);
         actual_syms++;
     }
 
-    /* Pilot CPE smoothing. 16-QAM (MCS3/MCS4) uses a burst-wide linear least-squares trend:
-     * on long real-RF 16-QAM packets the 4-pilot phase estimate is noisy and a 5-symbol
-     * moving average leaves enough per-symbol jitter to lose FCS. QPSK/legacy keeps the
-     * proven 5-symbol centered MA (exact on linear drift and robust to pilot outliers). */
-    if (!qam16) {
-        if (actual_syms <= 2u) {
-            for (size_t m = 0; m < actual_syms; m++) rx->pil_th0_sm[m] = rx->pil_th0[m];
-        } else if (actual_syms < 5u) {
-            float ym = 0.0f, sl = 0.0f;
-            fit_linear_f(rx->pil_th0, actual_syms, &ym, &sl);
-            float xm = 0.5f * (float)(actual_syms - 1u);
-            for (size_t m = 0; m < actual_syms; m++) {
-                rx->pil_th0_sm[m] = ym + sl * ((float)m - xm);
-            }
-        } else {
-            float l_ym = 0.0f, l_sl = 0.0f;
-            fit_linear_f(rx->pil_th0, 5u, &l_ym, &l_sl);
-            rx->pil_th0_sm[0] = l_ym + l_sl * (-2.0f);
-            rx->pil_th0_sm[1] = l_ym + l_sl * (-1.0f);
-            for (size_t m = 2u; m + 2u < actual_syms; m++) {
-                rx->pil_th0_sm[m] = 0.2f * (rx->pil_th0[m - 2u] + rx->pil_th0[m - 1u] +
-                                            rx->pil_th0[m] + rx->pil_th0[m + 1u] +
-                                            rx->pil_th0[m + 2u]);
-            }
-            float r_ym = 0.0f, r_sl = 0.0f;
-            fit_linear_f(rx->pil_th0 + (actual_syms - 5u), 5u, &r_ym, &r_sl);
-            rx->pil_th0_sm[actual_syms - 2u] = r_ym + r_sl * 1.0f;
-            rx->pil_th0_sm[actual_syms - 1u] = r_ym + r_sl * 2.0f;
-        }
-    } else if (actual_syms <= 2u) {
-        for (size_t m = 0; m < actual_syms; m++) rx->pil_th0_sm[m] = rx->pil_th0[m];
-    } else {
-        float c_ym = 0.0f, c_sl = 0.0f;
-        fit_linear_f(rx->pil_th0, actual_syms, &c_ym, &c_sl);
-        float c_xm = 0.5f * (float)(actual_syms - 1u);
-        for (size_t m = 0; m < actual_syms; m++) {
-            rx->pil_th0_sm[m] = c_ym + c_sl * ((float)m - c_xm);
-        }
-    }
-
-    /* Burst-wide linear SFO trend th1(m) = th1_a + th1_b * (m - mid) */
-    float th1_a = 0.0f, th1_b = 0.0f;
-    float mid_m = 0.5f * (float)(actual_syms > 0 ? actual_syms - 1u : 0u);
-    if (actual_syms < 4u) {
-        for (size_t m = 0; m < actual_syms; m++) th1_a += rx->pil_th1[m];
-        if (actual_syms > 0) th1_a /= (float)actual_syms;
-    } else {
-        fit_linear_f(rx->pil_th1, actual_syms, &th1_a, &th1_b);
-    }
+    float th1_a, th1_b, mid_m;
+    fit_slope(rx, actual_syms, &th1_a, &th1_b, &mid_m);
+    smooth_phase(rx, actual_syms, qam16, th1_a, th1_b, mid_m);
 
     /* Pack initial H and subcarrier indices k_arr[0..55]. */
     int16_t h_cur_re[56] __attribute__((aligned(16)));
@@ -1772,119 +2216,33 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
                 }
             }
         } else {
-            /* Linear OFDM: preserve exact per-tone multipath notches using a single burst-wide
-             * SNR-debiased scalar gain ratio across all data tones and symbols. */
-            double sum_y2 = 0.0, sum_h2 = 0.0;
-            for (size_t i = 0; i < n_data_tones; i++) {
-                double hr = (double)h_cur_re[i], hi = (double)h_cur_im[i];
-                sum_h2 += hr * hr + hi * hi;
-                for (size_t m = 0; m < actual_syms; m++) {
-                    double yr = (double)rx->sym_re[m][i];
-                    double yi = (double)rx->sym_im[m][i];
-                    sum_y2 += yr * yr + yi * yi;
-                }
-            }
-            if (sum_h2 > 1.0 && sum_y2 > 1.0) {
-                double inv_snr = 0.0;
-                if (rx->last_snr_db_x10 > 0) {
-                    inv_snr = pow(10.0, -((double)rx->last_snr_db_x10 * 0.1) * 0.1);
-                    if (inv_snr > 0.5) inv_snr = 0.5;
-                }
-                double g_global = sqrt((sum_y2 / ((double)actual_syms * (1.0 + inv_snr))) / sum_h2);
-                if (g_global < 0.65) g_global = 0.65;
-                if (g_global > 1.50) g_global = 1.50;
-                if (fabs(g_global - 1.0) > 0.01) {
-                    float gf = (float)g_global;
-                    for (size_t i = 0; i < n_data_tones; i++) {
-                        h_cur_re[i] = q15_sat((int32_t)lrintf((float)h_cur_re[i] * gf));
-                        h_cur_im[i] = q15_sat((int32_t)lrintf((float)h_cur_im[i] * gf));
-                    }
-                }
-            }
+            match_gain(rx, actual_syms, n_data_tones, h_cur_re, h_cur_im);
         }
     }
 
     /* 8. Attempt 1 (fast path): aligned-LTF equalize + CPE/SFO derotate in-place + Viterbi. */
-    size_t llr_pos = eq_llr_deint_pass(rx, actual_syms, n_data_tones, n_cbps, deint_qpsk,
-                                       h_cur_re, h_cur_im, k_arr,
-                                       th1_a, th1_b, mid_m, skip_sfo, 1, qam16);
+    size_t llr_pos = eq_llr_deint_pass(rx, actual_syms, &md, h_cur_re, h_cur_im, k_arr,
+                                       th1_a, th1_b, mid_m, skip_sfo, 1);
     rx->stats.ns_fft_eq += ofdm_now_ns() - t_start;
 
-    uint64_t t_vit = ofdm_now_ns();
     uint8_t seed = 0;
-    int drc = -1;
-    int vrc = viterbi_and_descramble(rx, llr_pos, total_info_bits, is_ht,
-                                     mcs_or_rate, psdu_len, &drc, &seed);
-    rx->stats.ns_viterbi += ofdm_now_ns() - t_vit;
-
-    int fcs_ok = (vrc == 0 && drc == 0) ? ofdm_check_fcs32(rx->psdu, psdu_len) : 0;
+    int result = decode_payload(rx, llr_pos, &md, &seed);
 
     /* 9. Attempt 2 (retry-only H_dd): run ONLY when Attempt 1 failed FCS and frame is not a
      * high-SNR clean non-Falcon Wi-Fi frame. Reuses derotated sym_re/im.
      * defer_hdd: 0 = always (single-antenna / standalone), 1 = never (diversity secondary),
      * 2 = adaptive (diversity primary: run H_dd only on high-SNR bursts; weak links go MRC). */
-    const int high_snr_nonfalcon = 0;
-    int hdd_allowed = (rx->defer_hdd == 0) ||
-                      (rx->defer_hdd == 2 && rx->last_snr_db_x10 >= 190);
-    if (!fcs_ok && actual_syms >= 8u && !high_snr_nonfalcon && hdd_allowed) {
-        if (rx->retry_budget_disabled || rx->hdd_budget_disabled) {
-            /* CPU-load guard: skip the expensive H_dd 2nd-pass decode under queue pressure. */
-            rx->stats.hdd_skipped++;
-        } else {
-        int have_att1 = (vrc == 0 && drc == 0);
-        uint8_t seed1 = seed;
-        if (have_att1) {
-            memcpy(rx->psdu_bak, rx->psdu, psdu_len);
-        }
+    if (result != PAYLOAD_GOOD && actual_syms >= 8u && hdd_wanted(rx)) {
         rx->stats.hdd_retries++;
-
         uint64_t t_eq2 = ofdm_now_ns();
         compute_hdd_from_derotated(rx, actual_syms, n_data_tones, h_cur_re, h_cur_im, qam16);
-        llr_pos = eq_llr_deint_pass(rx, actual_syms, n_data_tones, n_cbps, deint_qpsk,
-                                    h_cur_re, h_cur_im, k_arr,
-                                    th1_a, th1_b, mid_m, skip_sfo, 0, qam16);
+        llr_pos = eq_llr_deint_pass(rx, actual_syms, &md, h_cur_re, h_cur_im, k_arr,
+                                    th1_a, th1_b, mid_m, skip_sfo, 0);
         rx->stats.ns_fft_eq += ofdm_now_ns() - t_eq2;
-
-        t_vit = ofdm_now_ns();
-        uint8_t seed2 = 0;
-        int drc2 = -1;
-        int vrc2 = viterbi_and_descramble(rx, llr_pos, total_info_bits, is_ht,
-                                          mcs_or_rate, psdu_len, &drc2, &seed2);
-        rx->stats.ns_viterbi += ofdm_now_ns() - t_vit;
-
-        if (vrc2 == 0 && drc2 == 0) {
-            int fcs2 = ofdm_check_fcs32(rx->psdu, psdu_len);
-            if (fcs2 || !have_att1) {
-                vrc = vrc2;
-                drc = drc2;
-                seed = seed2;
-            } else {
-                memcpy(rx->psdu, rx->psdu_bak, psdu_len);
-                seed = seed1;
-            }
-        } else if (have_att1) {
-            memcpy(rx->psdu, rx->psdu_bak, psdu_len);
-            seed = seed1;
-        } else {
-            vrc = vrc2;
-            drc = drc2;
-        }
-        }
+        result = decode_payload_again(rx, llr_pos, &md, result, &seed);
     }
-
-    if (drc != 0) {
-        rx->stats.service_bad++;
-        return -1;
-    }
-
-    meta->phy = is_ht ? OFDM_DET_HT10 : OFDM_DET_11A10;
-    meta->mcs_or_rate = mcs_or_rate;
-    meta->psdu_len = psdu_len;
-    meta->scrambler_seed = seed;
     meta->snr_db_x10 = rx->last_snr_db_x10;
-    if (is_ht) rx->stats.pkts_ht10++; else rx->stats.pkts_11a10++;
-    rx->stats.pkts_decoded++;
-    return 0;
+    return finish_frame(rx, &md, result, seed, meta);
 }
 
 /* ==========================================================================================
@@ -2182,14 +2540,14 @@ static int decode_lsig_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
         pr[i] = z_re[b];
         pi[i] = z_im[b];
     }
-    float th0 = 0.0f, th1 = 0.0f;
-    track_pilots_f(pr, pi, ep, &th0, &th1);
+    float th0 = 0.0f, th1 = 0.0f, kb = 0.0f;
+    track_pilots_f(pr, pi, ep, &th0, &th1, &kb);
 
     float zr[48], zabs = 0.0f;
     for (int i = 0; i < 48; i++) {
         int b = g_ofdm_data_idx_48[i];
         int k = b <= 31 ? b : b - 64;
-        float ang = -(th0 + th1 * (float)k);
+        float ang = -(th0 + th1 * ((float)k - kb));
         float ca = cosf(ang), sa = sinf(ang);
         float er = (float)z_re[b], ei = (float)z_im[b];
         zr[i] = er * ca - ei * sa;
@@ -2218,7 +2576,7 @@ static int check_and_decode_htsig_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
                                       const int16_t hs_im[OFDM_MRC_MAX_ANTS][64],
                                       const int32_t w_q[OFDM_MRC_MAX_ANTS],
                                       size_t sym1_off, size_t sym2_off, int force_ht,
-                                      uint8_t *out_mcs, uint16_t *out_len)
+                                      data_mode_t *md)
 {
     const uint8_t *d48 = ofdm_tbl_deint_48();
     int8_t llr96[96];
@@ -2236,14 +2594,14 @@ static int check_and_decode_htsig_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
             pr[i] = z_re[b];
             pi[i] = z_im[b];
         }
-        float th0 = 0.0f, th1 = 0.0f;
-        track_pilots_f(pr, pi, ep, &th0, &th1);
+        float th0 = 0.0f, th1 = 0.0f, kb = 0.0f;
+        track_pilots_f(pr, pi, ep, &th0, &th1, &kb);
 
         float zr[48], zi[48], zabs = 0.0f;
         for (int i = 0; i < 48; i++) {
             int b = g_ofdm_data_idx_48[i];
             int k = b <= 31 ? b : b - 64;
-            float ang = -(th0 + th1 * (float)k);
+            float ang = -(th0 + th1 * ((float)k - kb));
             float ca = cosf(ang), sa = sinf(ang);
             float er = (float)z_re[b], ei = (float)z_im[b];
             zr[i] = er * ca - ei * sa;
@@ -2262,28 +2620,19 @@ static int check_and_decode_htsig_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
     uint8_t bits[48];
     uint64_t dec[48];
     ofdm_viterbi_decode_r12(llr96, 48u, dec, bits, 1);
-    uint8_t crc_calc = ofdm_htsig_crc8(bits, 34u);
-    uint8_t crc_rx = 0;
-    for (int i = 0; i < 8; i++) crc_rx = (uint8_t)((crc_rx << 1) | (bits[34 + i] & 1u));
-    if (crc_calc != crc_rx) return -1;
-    if (htsig_refuse(rx, bits)) return -1;
-    uint8_t mcs = 0;
-    for (int i = 0; i < 7; i++) mcs |= (uint8_t)((bits[i] & 1u) << i);
-    uint16_t len = 0;
-    for (int i = 0; i < 16; i++) len |= (uint16_t)((bits[8 + i] & 1u) << i);
-    if (len < 14u || len > OFDM_MAX_PSDU_BYTES) return -1;
-    *out_mcs = mcs;
-    *out_len = len;
-    return 1;
+    return parse_htsig(rx, bits, md);
 }
 
 /* Common CPE/SFO derotation of the stored int32 MRC symbols -> 4-bit soft LLRs.
  * When store_derotated!=0 the derotated combined symbols are written back for H_dd decisions. */
-static size_t mrc_llr_pass(ofdm_rx_t *rx, size_t actual_syms, size_t n_data_tones,
-                           size_t n_cbps, const uint8_t *deint_qpsk, const int8_t k_arr[56],
+static size_t mrc_llr_pass(ofdm_rx_t *rx, size_t actual_syms,
+                           const data_mode_t *md, const int8_t k_arr[56],
                            float th1_a, float th1_b, float mid_m, int skip_sfo,
-                           double llr_gain, int store_derotated, int qam16)
+                           double llr_gain, int store_derotated)
 {
+    const size_t n_data_tones = md->n_tones, n_cbps = md->n_cbps;
+    const uint8_t *deint_qpsk = md->deint;
+    const int qam16 = md->bpsc == 4u;
     const int16_t *sin_lut = ofdm_tbl_sin_q15();
     const int16_t *cos_lut = ofdm_tbl_cos_q15();
     const float rad_to_lut = (float)OFDM_TRIG_LUT_N / (float)(2.0 * M_PI);
@@ -2698,42 +3047,25 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
     rx->stats.lsig_ok++;
 
     /* 6. HT-MF vs 802.11a detection over the MRC-combined symbols. */
-    int is_ht = 0;
-    uint8_t mcs_or_rate = lsig_rate;
-    uint16_t psdu_len = lsig_len;
+    data_mode_t md = legacy_mode(lsig_rate, lsig_len);
     size_t data_sym_start = lsig_sym_start + OFDM_SYM_N;
-    size_t n_data_tones = 48u;
-    const int8_t *data_idx = g_ofdm_data_idx_48;
-    const uint8_t *deint_qpsk = ofdm_tbl_deint_96();
-    size_t n_cbps = 96u;
     size_t pilot_base = 1u;
 
     if (rx->cfg.phy_mode != OFDM_PHY_11A10 &&
         lsig_sym_start + OFDM_SYM_N * 4u <= n_min) {
-        uint8_t ht_mcs = 0;
-        uint16_t ht_len = 0;
         int hr = check_and_decode_htsig_mrc(rx, sigs, hs_re, hs_im, w_q,
                                             lsig_sym_start + OFDM_SYM_N + cp_off,
                                             lsig_sym_start + OFDM_SYM_N * 2u + cp_off,
-                                            rx->cfg.phy_mode == OFDM_PHY_HT10,
-                                            &ht_mcs, &ht_len);
+                                            rx->cfg.phy_mode == OFDM_PHY_HT10, &md);
         if (hr == 1) {
-            if (ht_mcs < 1u || ht_mcs > 4u) {
-                rx->stats.htsig_fail++;
-                rx->stats.ns_fft_eq += ofdm_now_ns() - t_start;
-                return -1;
-            }
-            is_ht = 1;
             rx->stats.htsig_ok++;
-            rx->last_htsig_mcs = ht_mcs;
-            mcs_or_rate = ht_mcs;
-            psdu_len = ht_len;
             size_t ht_ltf_off = lsig_sym_start + OFDM_SYM_N * 4u + cp_off;
             if (ht_ltf_off + 64u > n_min) {
                 rx->stats.sync_fail++;
                 rx->stats.ns_fft_eq += ofdm_now_ns() - t_start;
                 return -1;
             }
+            if (md.stbc) return demod_stbc(rx, sigs, n_min, sigma2, ht_ltf_off, &md, meta, t_start);
             /* HT-LTF1 per antenna, phase-aligned to its own L-LTF channel and blended 2:1. */
             int16_t ht_r[64], ht_i[64];
             for (uint8_t a = 0; a < n_ants; a++) {
@@ -2782,11 +3114,6 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
                 return -1;
             }
             data_sym_start = lsig_sym_start + OFDM_SYM_N * 5u;
-            n_data_tones = 52u;
-            data_idx = g_ofdm_data_idx_52;
-            deint_qpsk = (ht_mcs == 3u || ht_mcs == 4u) ? ofdm_tbl_deint_208()
-                                                        : ofdm_tbl_deint_104();
-            n_cbps = (ht_mcs == 3u || ht_mcs == 4u) ? 208u : 104u;
             pilot_base = 3u;
         } else if (hr < 0) {
             rx->stats.htsig_fail++;
@@ -2795,23 +3122,20 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
         }
     }
 
-    if (!is_ht && lsig_rate != OFDM_LSIG_RATE_QPSK_34) {
+    if (!md.is_ht && lsig_rate != OFDM_LSIG_RATE_QPSK_34) {
         rx->stats.sync_fail++;
         rx->stats.ns_fft_eq += ofdm_now_ns() - t_start;
         return -1;
     }
 
-    size_t n_dbps = is_ht ? (mcs_or_rate == 1u ? 52u : mcs_or_rate == 2u ? 78u :
-                             mcs_or_rate == 3u ? 104u : 156u) : 72u;
-    const int qam16 = is_ht && (mcs_or_rate == 3u || mcs_or_rate == 4u);
-    size_t total_info_bits = 16u + (size_t)psdu_len * 8u + 6u;
-    size_t n_syms = (total_info_bits + n_dbps - 1u) / n_dbps;
-    size_t n_coded = n_syms * n_cbps;
-    if (n_coded > OFDM_MAX_CODED_BITS || n_syms * n_dbps > OFDM_MAX_INFO_BITS ||
-        n_syms > OFDM_MAX_DATA_SYMS) {
+    const size_t n_data_tones = md.n_tones;
+    const int8_t *data_idx = md.tones;
+    const int is_ht = md.is_ht, qam16 = md.bpsc == 4u;
+    if (mode_sizes(&md) != 0) {
         rx->stats.ns_fft_eq += ofdm_now_ns() - t_start;
         return -2;
     }
+    const size_t n_syms = md.n_syms;
     if (data_sym_start + n_syms * OFDM_SYM_N > n_min + OFDM_CP_N) {
         /* Burst is shorter than the decoded L-SIG/HT-SIG length (truncated capture):
          * MRC cannot repair missing samples, so report not-applicable (-2). */
@@ -2820,8 +3144,6 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
     }
 
     /* 7. Pass 1: MRC-combine every data symbol, store int32 Y*conj(H), track combined pilots. */
-    static const float k_pi = (float)M_PI;
-    static const float k_2pi = (float)(2.0 * M_PI);
     size_t actual_syms = 0;
     int32_t z_re[64], z_im[64];
     window_track_t win = {0, 0.0f};
@@ -2854,16 +3176,10 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
             pr[i] = z_re[b];
             pi[i] = z_im[b];
         }
-        float th0 = 0.0f, th1 = 0.0f;
-        track_pilots_f(pr, pi, ep, &th0, &th1);
-        if (m == 0) {
-            rx->pil_th0[0] = th0;
-        } else {
-            float d = th0 - rx->pil_th0[m - 1u];
-            while (d > k_pi) d -= k_2pi;
-            while (d < -k_pi) d += k_2pi;
-            rx->pil_th0[m] = rx->pil_th0[m - 1u] + d;
-        }
+        float th0 = 0.0f, th1 = 0.0f, kb = 0.0f;
+        track_pilots_f(pr, pi, ep, &th0, &th1, &kb);
+        rx->pil_th0[m] = th0;
+        rx->pil_k[m] = kb;
         rx->pil_th1[m] = window_follow(rx, &win, m, th1);
         actual_syms++;
     }
@@ -2874,50 +3190,9 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
         return -1;
     }
 
-    if (!qam16) {
-        if (actual_syms <= 2u) {
-            for (size_t m = 0; m < actual_syms; m++) rx->pil_th0_sm[m] = rx->pil_th0[m];
-        } else if (actual_syms < 5u) {
-            float ym = 0.0f, sl = 0.0f;
-            fit_linear_f(rx->pil_th0, actual_syms, &ym, &sl);
-            float xm = 0.5f * (float)(actual_syms - 1u);
-            for (size_t m = 0; m < actual_syms; m++) {
-                rx->pil_th0_sm[m] = ym + sl * ((float)m - xm);
-            }
-        } else {
-            float l_ym = 0.0f, l_sl = 0.0f;
-            fit_linear_f(rx->pil_th0, 5u, &l_ym, &l_sl);
-            rx->pil_th0_sm[0] = l_ym + l_sl * (-2.0f);
-            rx->pil_th0_sm[1] = l_ym + l_sl * (-1.0f);
-            for (size_t m = 2u; m + 2u < actual_syms; m++) {
-                rx->pil_th0_sm[m] = 0.2f * (rx->pil_th0[m - 2u] + rx->pil_th0[m - 1u] +
-                                            rx->pil_th0[m] + rx->pil_th0[m + 1u] +
-                                            rx->pil_th0[m + 2u]);
-            }
-            float r_ym = 0.0f, r_sl = 0.0f;
-            fit_linear_f(rx->pil_th0 + (actual_syms - 5u), 5u, &r_ym, &r_sl);
-            rx->pil_th0_sm[actual_syms - 2u] = r_ym + r_sl * 1.0f;
-            rx->pil_th0_sm[actual_syms - 1u] = r_ym + r_sl * 2.0f;
-        }
-    } else if (actual_syms <= 2u) {
-        for (size_t m = 0; m < actual_syms; m++) rx->pil_th0_sm[m] = rx->pil_th0[m];
-    } else {
-        float c_ym = 0.0f, c_sl = 0.0f;
-        fit_linear_f(rx->pil_th0, actual_syms, &c_ym, &c_sl);
-        float c_xm = 0.5f * (float)(actual_syms - 1u);
-        for (size_t m = 0; m < actual_syms; m++) {
-            rx->pil_th0_sm[m] = c_ym + c_sl * ((float)m - c_xm);
-        }
-    }
-
-    float th1_a = 0.0f, th1_b = 0.0f;
-    float mid_m = 0.5f * (float)(actual_syms > 0 ? actual_syms - 1u : 0u);
-    if (actual_syms < 4u) {
-        for (size_t m = 0; m < actual_syms; m++) th1_a += rx->pil_th1[m];
-        if (actual_syms > 0) th1_a /= (float)actual_syms;
-    } else {
-        fit_linear_f(rx->pil_th1, actual_syms, &th1_a, &th1_b);
-    }
+    float th1_a, th1_b, mid_m;
+    fit_slope(rx, actual_syms, &th1_a, &th1_b, &mid_m);
+    smooth_phase(rx, actual_syms, qam16, th1_a, th1_b, mid_m);
 
     int8_t k_arr[56];
     for (size_t i = 0; i < n_data_tones; i++) {
@@ -2997,80 +3272,30 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
             }
         }
     }
-    size_t llr_pos = mrc_llr_pass(rx, actual_syms, n_data_tones, n_cbps, deint_qpsk, k_arr,
-                                  th1_a, th1_b, mid_m, skip_sfo, llr_gain, 1, qam16);
+    size_t llr_pos = mrc_llr_pass(rx, actual_syms, &md, k_arr, th1_a, th1_b, mid_m, skip_sfo, llr_gain, 1);
     rx->stats.ns_fft_eq += ofdm_now_ns() - t_start;
 
-    uint64_t t_vit = ofdm_now_ns();
     uint8_t seed = 0;
-    int drc = -1;
-    int vrc = viterbi_and_descramble(rx, llr_pos, total_info_bits, is_ht,
-                                     mcs_or_rate, psdu_len, &drc, &seed);
-    rx->stats.ns_viterbi += ofdm_now_ns() - t_vit;
-
-    int fcs_ok = (vrc == 0 && drc == 0) ? ofdm_check_fcs32(rx->psdu, psdu_len) : 0;
+    int result = decode_payload(rx, llr_pos, &md, &seed);
 
     /* 9. Attempt 2 (retry-only): per-antenna decision-directed H_dd from combined decisions. */
-    const int mrc_high_snr_nonfalcon = 0;
-    if (!fcs_ok && allow_hdd && actual_syms >= 8u && !mrc_high_snr_nonfalcon) {
+    if (result != PAYLOAD_GOOD && allow_hdd && actual_syms >= 8u) {
         if (rx->retry_budget_disabled || rx->hdd_budget_disabled) {
             rx->stats.hdd_skipped++;
         } else {
-        int have_att1 = (vrc == 0 && drc == 0);
-        uint8_t seed1 = seed;
-        if (have_att1) memcpy(rx->psdu_bak, rx->psdu, psdu_len);
-        rx->stats.hdd_retries++;
-
-        uint64_t t_eq2 = ofdm_now_ns();
-        double llr_gain2 = 0.0;
-        int hrc = mrc_hdd_refine(rx, sigs, h_re_a, h_im_a, sigma2, n_ants,
-                                 hs_re, hs_im, w_q, &llr_gain2,
-                                 actual_syms, n_data_tones, data_idx, k_arr,
-                                 th1_a, th1_b, mid_m, skip_sfo, qam16);
-        if (hrc == 0) {
-            llr_pos = mrc_llr_pass(rx, actual_syms, n_data_tones, n_cbps, deint_qpsk, k_arr,
-                                   th1_a, th1_b, mid_m, skip_sfo, llr_gain2, 0, qam16);
-        }
-        rx->stats.ns_fft_eq += ofdm_now_ns() - t_eq2;
-
-        if (hrc == 0) {
-            t_vit = ofdm_now_ns();
-            uint8_t seed2 = 0;
-            int drc2 = -1;
-            int vrc2 = viterbi_and_descramble(rx, llr_pos, total_info_bits, is_ht,
-                                              mcs_or_rate, psdu_len, &drc2, &seed2);
-            rx->stats.ns_viterbi += ofdm_now_ns() - t_vit;
-            if (vrc2 == 0 && drc2 == 0) {
-                int fcs2 = ofdm_check_fcs32(rx->psdu, psdu_len);
-                if (fcs2 || !have_att1) {
-                    vrc = vrc2;
-                    drc = drc2;
-                    seed = seed2;
-                } else {
-                    memcpy(rx->psdu, rx->psdu_bak, psdu_len);
-                    seed = seed1;
-                }
-            } else if (have_att1) {
-                memcpy(rx->psdu, rx->psdu_bak, psdu_len);
-                seed = seed1;
-            } else {
-                vrc = vrc2;
-                drc = drc2;
+            rx->stats.hdd_retries++;
+            uint64_t t_eq2 = ofdm_now_ns();
+            double llr_gain2 = 0.0;
+            const int hrc = mrc_hdd_refine(rx, sigs, h_re_a, h_im_a, sigma2, n_ants,
+                                           hs_re, hs_im, w_q, &llr_gain2,
+                                           actual_syms, n_data_tones, data_idx, k_arr,
+                                           th1_a, th1_b, mid_m, skip_sfo, qam16);
+            if (hrc == 0) {
+                llr_pos = mrc_llr_pass(rx, actual_syms, &md, k_arr, th1_a, th1_b, mid_m, skip_sfo, llr_gain2, 0);
             }
-        }
+            rx->stats.ns_fft_eq += ofdm_now_ns() - t_eq2;
+            if (hrc == 0) result = decode_payload_again(rx, llr_pos, &md, result, &seed);
         }
     }
-
-    if (drc != 0) {
-        rx->stats.service_bad++;
-        return -1;
-    }
-
-    meta->phy = is_ht ? OFDM_DET_HT10 : OFDM_DET_11A10;
-    meta->mcs_or_rate = mcs_or_rate;
-    meta->psdu_len = psdu_len;
-    meta->scrambler_seed = seed;
-    if (is_ht) rx->stats.pkts_ht10++; else rx->stats.pkts_11a10++;
-    rx->stats.pkts_decoded++;
-    return 0;
+    return finish_frame(rx, &md, result, seed, meta);
 }

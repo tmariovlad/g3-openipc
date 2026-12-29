@@ -16,15 +16,17 @@ cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-san
 value() { { grep -oE "\b$2=[0-9]+" <<<"$1" || true; } | tail -n 1 | cut -d= -f2; }
 
 # name, packets, antennas, then the generator's arguments. All packets have to arrive with their payload.
+# NEED: a counter of the decoder that must not stay at zero.
 all_arrive() {
   local name="$1" n="$2" ants="$3" out; shift 3
   python3 "$ROOT/test/onboard_ht_modes.py" "$work/$name.iq" --packets "$n" --antennas "$ants" "$@"
   out="$("$work/bench" "$work/$name.iq" --phy auto --ant "$([ "$ants" = 4 ] && echo auto || echo best)" --threads 1 2>&1 || true)"
   rm -f "$work/$name.iq"
-  if [ "$(value "$out" fcs_ok)" = "$n" ] && [ "$(value "$out" payload_bad)" = 0 ]; then
-    echo "$name: $n of $n"
+  if [ "$(value "$out" fcs_ok)" = "$n" ] && [ "$(value "$out" payload_bad)" = 0 ] &&
+     { [ -z "${NEED:-}" ] || [ "$(value "$out" "$NEED")" -gt 0 ]; }; then
+    echo "$name: $n of $n${NEED:+, $NEED=$(value "$out" "$NEED")}"
   else
-    echo "ERROR: $name: $(value "$out" fcs_ok) of $n packets"
+    echo "ERROR: $name: $(value "$out" fcs_ok) of $n packets${NEED:+, $NEED=$(value "$out" "$NEED")}"
     grep -E "^PHY|^OIPC|ERROR|runtime error" <<<"$out" || true
     return 1
   fi
@@ -40,6 +42,19 @@ start() {
 for mcs in 1 2 4; do start all_arrive "long_mcs$mcs" 2 1 --mcs "$mcs" --bytes 4053; done
 start all_arrive long_mcs1_fast 2 1 --mcs 1 --bytes 4053 --ppm 40
 start all_arrive long_mcs1_slow 2 1 --mcs 1 --bytes 4053 --ppm -40
+
+# STBC: every chain reaches the antenna through a channel of its own.
+for mcs in 1 2 3 4; do
+  NEED=ht_stbc start all_arrive "stbc_mcs$mcs" 4 1 --stbc --mcs "$mcs" --echo 0.5
+  NEED=ht_stbc start all_arrive "stbc_4ant_mcs$mcs" 4 4 --stbc --mcs "$mcs" --echo 0.5
+done
+NEED=ht_stbc start all_arrive stbc_long 2 1 --stbc --mcs 1 --bytes 4053 --ppm 40
+# An odd number of symbols before the padding, and the other way round
+NEED=ht_stbc start all_arrive stbc_odd 3 1 --stbc --mcs 2 --bytes 100
+NEED=ht_stbc start all_arrive stbc_even 3 1 --stbc --mcs 2 --bytes 110
+# Too weak for one antenna
+NEED=mrc_ok start all_arrive stbc_rescued_mcs3 8 4 --stbc --mcs 3 --snr 10
+NEED=mrc_ok start all_arrive stbc_rescued_mcs4 8 4 --stbc --mcs 4 --snr 13
 
 while [ -n "$(jobs -rp)" ]; do wait -n || failed=1; done
 [ "$failed" = 0 ] || { echo "ERROR: packets were lost" >&2; exit 1; }

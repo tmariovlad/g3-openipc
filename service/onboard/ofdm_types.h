@@ -93,7 +93,7 @@ typedef struct {
     uint64_t lsig_fail;
     uint64_t htsig_ok;
     uint64_t htsig_fail;
-    uint64_t ht_stbc, ht_ldpc, ht_sgi; /* frames refused because they are sent in a way this receiver cannot decode */
+    uint64_t ht_stbc, ht_ldpc, ht_sgi; /* frames sent that way; those with LDPC or a short guard interval are refused */
     uint64_t pkts_ht10;
     uint64_t pkts_11a10;
     uint64_t pkts_decoded;

@@ -108,7 +108,7 @@ synth mcs3_corrupt.iq --phy ht10 --mcs 3 --snr 28 "${COMMON[@]}" --max-packets 8
   --bad-fcs-indexes "$(seq -s, 2 5 79)"
 synth cfo.iq --phy ht10 --mcs 2 --snr 24 --cfo-ppm -94.865 --multipath 0.05 --duty 0.68 --max-packets 30 --seed 44
 synth noisy.iq --phy ht10 --mcs 2 --snr 10 --cfo-ppm 8 --multipath 0.05 --duty 0.68 --max-packets 60 --seed 55
-for flag in ldpc stbc sgi; do
+for flag in ldpc sgi; do
   synth "flag_$flag.iq" --phy ht10 --mcs 2 --snr 26 --cfo-ppm 8 --multipath 0.08 --duty 0.70 \
     --max-packets 12 --seed 61 --ht-flags "$flag"
 done
@@ -151,7 +151,7 @@ PY
 
 # These two watch the time they take, so they run before the decoders load the machine.
 need unit_ht10.iq unit_mrc.iq pair_bad.iq mcs1.iq mcs2.iq mcs3.iq mcs4.iq ht10.iq 11a10.iq mcs3_corrupt.iq \
-  cfo.iq noisy.iq flag_ldpc.iq flag_stbc.iq flag_sgi.iq flag_few.iq
+  cfo.iq noisy.iq flag_ldpc.iq flag_sgi.iq flag_few.iq
 "$work/onboard_iq_cap_tests"
 OIPC_ONBOARD_SYNTH_HT10="$work/build/unit_ht10.iq" OIPC_ONBOARD_SYNTH_MRC="$work/build/unit_mrc.iq" \
   OIPC_ONBOARD_SYNTH_FCS_GOOD="$work/build/pair.iq" OIPC_ONBOARD_SYNTH_FCS_BAD="$work/build/pair_bad.iq" \
@@ -269,7 +269,7 @@ for ant in best auto; do
 done
 start case_cfo
 start case_noisy
-for flag in ldpc stbc sgi; do start case_flag "$flag"; done
+for flag in ldpc sgi; do start case_flag "$flag"; done
 start case_pair_bad
 start case_pair_trunc
 start case_mcs3_corrupt

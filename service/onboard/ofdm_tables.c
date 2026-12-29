@@ -62,6 +62,12 @@ const int8_t g_ofdm_ht_psi[4][4] = {
     {-1,  1,  1,  1},
 };
 
+/* The same for each of two space-time streams in the first symbol; every symbol starts one pilot further on */
+const int8_t g_ofdm_stbc_psi[2][4] = {
+    { 1,  1, -1, -1},
+    { 1, -1, -1,  1},
+};
+
 /* Dynamically initialized lookup tables */
 static int8_t  s_lltf_re[64], s_lltf_im[64];
 static int16_t s_lltf_re_s16[64] __attribute__((aligned(16)));

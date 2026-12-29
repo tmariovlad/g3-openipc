@@ -223,7 +223,7 @@ typedef struct {
     uint64_t last_wall_ns;
     int active_ant;
     int thermal_c;
-    uint64_t ht_stbc, ht_ldpc, ht_sgi;
+    uint64_t ht_ldpc, ht_sgi;
     int refused_said;
 
     /* Burst-active + unconditional raw-ADC AGC accumulator (feeder/squelch thread only). */
@@ -570,15 +570,14 @@ static void sp2_on_mpdu(const uint8_t *psdu, size_t len,
  * then with any flags, so it takes several such frames, and more of them than good ones. */
 static void sp2_report_refused(sp2_ctx_t *s, const ofdm_stage_stats_t *add)
 {
-    const uint64_t stbc = __atomic_add_fetch(&s->ht_stbc, add->ht_stbc, __ATOMIC_RELAXED);
     const uint64_t ldpc = __atomic_add_fetch(&s->ht_ldpc, add->ht_ldpc, __ATOMIC_RELAXED);
     const uint64_t sgi = __atomic_add_fetch(&s->ht_sgi, add->ht_sgi, __ATOMIC_RELAXED);
     uint64_t least = __atomic_load_n(&s->fcs_ok, __ATOMIC_RELAXED);
     if (least < 8u) least = 8u;
-    if (stbc < least && ldpc < least && sgi < least) return;
+    if (ldpc < least && sgi < least) return;
     if (__atomic_exchange_n(&s->refused_said, 1, __ATOMIC_RELAXED)) return;
-    fprintf(stderr, "oipc_onboard: the air unit transmits with%s%s%s, which this receiver cannot decode: turn it off there\n",
-            stbc >= least ? " STBC" : "", ldpc >= least ? " LDPC" : "", sgi >= least ? " a short guard interval" : "");
+    fprintf(stderr, "oipc_onboard: the air unit transmits with%s%s, which this receiver cannot decode: turn it off there\n",
+            ldpc >= least ? " LDPC" : "", sgi >= least ? " a short guard interval" : "");
 }
 
 static void *sp2_worker_thread(void *arg)
@@ -675,9 +674,8 @@ static void *sp2_worker_thread(void *arg)
             prev_fcs_ok = cur->fcs_ok;
             __atomic_store_n(&s->last_rx_ok_us, sp2_now_us(), __ATOMIC_RELEASE);
         }
-        if (cur->ht_stbc + cur->ht_ldpc + cur->ht_sgi > refused.ht_stbc + refused.ht_ldpc + refused.ht_sgi) {
-            const ofdm_stage_stats_t add = {.ht_stbc = cur->ht_stbc - refused.ht_stbc,
-                                            .ht_ldpc = cur->ht_ldpc - refused.ht_ldpc,
+        if (cur->ht_ldpc + cur->ht_sgi > refused.ht_ldpc + refused.ht_sgi) {
+            const ofdm_stage_stats_t add = {.ht_ldpc = cur->ht_ldpc - refused.ht_ldpc,
                                             .ht_sgi = cur->ht_sgi - refused.ht_sgi};
             refused = *cur;
             sp2_report_refused(s, &add);
