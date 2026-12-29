@@ -962,14 +962,19 @@ static void script_rx_fuzz_tail_probes(oipc_rx *rx, struct fuzz_rx_ctx *ctx, uin
 
     memset(pay, 0x71, sizeof pay);
     {
-        size_t dlen =
-            pack_data(pkt, ctx->session_key, ctx->next_block, (uint8_t)ctx->fec_n, pay, 16u, 0, 0);
-        rx_feed(rx, pkt, dlen);
-    }
-    {
-        size_t dlen = pack_data(pkt, ctx->session_key, ctx->next_block, (uint8_t)(ctx->fec_n + 2u),
-                                pay, 16u, 0, 0);
-        rx_feed(rx, pkt, dlen);
+        uint64_t probe_block = ctx->next_block + 9000u;
+
+        ctx->next_block = probe_block + 1u;
+        {
+            size_t dlen = pack_data(pkt, ctx->session_key, probe_block, (uint8_t)ctx->fec_n, pay,
+                                    16u, 0, 0);
+            rx_feed(rx, pkt, dlen);
+        }
+        {
+            size_t dlen = pack_data(pkt, ctx->session_key, probe_block, (uint8_t)(ctx->fec_n + 2u),
+                                    pay, 16u, 0, 0);
+            rx_feed(rx, pkt, dlen);
+        }
     }
     {
         size_t dlen = pack_data(pkt, ctx->session_key, rx_max_block_idx - 2u, 0, pay, 16u, 0, 0);
@@ -1197,8 +1202,10 @@ static void assert_fuzz_rtp_phase(const oipc_rtp_fuzz_hit *before)
 {
     const oipc_rtp_fuzz_hit *t = oipc_rtp_fuzz_hits();
 
-    assert(t->h264_fu > before->h264_fu || t->h264_stap > before->h264_stap);
-    assert(t->h265_fu > before->h265_fu || t->h265_ap > before->h265_ap);
+    assert(t->h264_fu > before->h264_fu);
+    assert(t->h264_stap > before->h264_stap);
+    assert(t->h265_fu > before->h265_fu);
+    assert(t->h265_ap > before->h265_ap);
     assert(t->reorder_hold > before->reorder_hold || t->reorder_drain > before->reorder_drain);
     assert(t->emit_au > before->emit_au);
     assert(t->input_ok > before->input_ok);
@@ -1279,7 +1286,9 @@ static void rtp_fuzz_structured_round(struct oipc_rtp *h264, struct oipc_rtp *h2
     size_t n;
     unsigned mode = rnd(10u);
 
-    if ((round & 0x1fu) == 0u) {
+    if ((round & 0x1fu) == 0u && round != 0u) {
+        oipc_rtp_flush(h264);
+        oipc_rtp_flush(h265);
         oipc_rtp_reset(h264);
         oipc_rtp_reset(h265);
         st->boot_h264 = 0;
@@ -1293,18 +1302,34 @@ static void rtp_fuzz_structured_round(struct oipc_rtp *h264, struct oipc_rtp *h2
     switch (mode) {
     case 0: {
         uint8_t pay0[] = {0x7c, 0x85, 0x65, 0xaa, 0xbb};
-        uint8_t pay1[] = {0x7c, 0x45, 0xcc, 0xdd};
+        uint8_t pay1[] = {0x7c, 0x05, 0xee, 0xff};
+        uint8_t pay2[] = {0x7c, 0x45, 0xcc, 0xdd};
         uint16_t seq0 = st->seq_h264;
         uint32_t ts = st->ts_h264;
+        int three_part = (rnd(5u) == 0u);
+        int drop_start = (!three_part && rnd(13u) == 0u);
 
         if (rnd(7u) == 0u) {
-            pay0[1] ^= (uint8_t)(1u + rnd(7u));
+            pay0[1] ^= (uint8_t)(1u + rnd(15u));
         }
-        n = rtp_pack(pkt, seq0 + 1u, ts, 0, pay0, sizeof pay0);
-        (void)oipc_rtp_input(h264, pkt, n);
-        n = rtp_pack(pkt, seq0 + 2u, ts, 1, pay1, sizeof pay1);
-        (void)oipc_rtp_input(h264, pkt, n);
-        st->seq_h264 = seq0 + 3u;
+        if (rnd(7u) == 0u) {
+            pay2[1] ^= (uint8_t)(1u + rnd(15u));
+        }
+        if (!drop_start) {
+            n = rtp_pack(pkt, seq0, ts, 0, pay0, sizeof pay0);
+            (void)oipc_rtp_input(h264, pkt, n);
+        }
+        if (three_part) {
+            n = rtp_pack(pkt, seq0 + 1u, ts, 0, pay1, sizeof pay1);
+            (void)oipc_rtp_input(h264, pkt, n);
+            n = rtp_pack(pkt, seq0 + 2u, ts, 1, pay2, sizeof pay2);
+            (void)oipc_rtp_input(h264, pkt, n);
+            st->seq_h264 = seq0 + 3u;
+        } else {
+            n = rtp_pack(pkt, seq0 + 1u, ts, 1, pay2, sizeof pay2);
+            (void)oipc_rtp_input(h264, pkt, n);
+            st->seq_h264 = seq0 + 2u;
+        }
         st->ts_h264 += 3000u;
         break;
     }
@@ -1327,8 +1352,13 @@ static void rtp_fuzz_structured_round(struct oipc_rtp *h264, struct oipc_rtp *h2
         pay[off++] = (uint8_t)sizeof idr;
         memcpy(pay + off, idr, sizeof idr);
         off += sizeof idr;
-        if (rnd(8u) == 0u && off > 4u) {
-            pay[3] ^= (uint8_t)(1u + rnd(15u));
+        if (rnd(8u) == 0u) {
+            pay[2] ^= (uint8_t)(1u + rnd(7u));
+            pay[3] ^= (uint8_t)(1u + rnd(31u));
+        }
+        if (rnd(9u) == 0u && off > 8u) {
+            pay[6] ^= (uint8_t)(1u + rnd(7u));
+            pay[7] ^= (uint8_t)(1u + rnd(31u));
         }
         n = rtp_pack(pkt, st->seq_h264++, st->ts_h264, 1, pay, off);
         (void)oipc_rtp_input(h264, pkt, n);
@@ -1341,6 +1371,7 @@ static void rtp_fuzz_structured_round(struct oipc_rtp *h264, struct oipc_rtp *h2
         size_t off = 0;
 
         pay[off++] = 0x60;
+        pay[off++] = 0x01;
         pay[off++] = 0;
         pay[off++] = (uint8_t)sizeof nal0;
         memcpy(pay + off, nal0, sizeof nal0);
@@ -1350,7 +1381,10 @@ static void rtp_fuzz_structured_round(struct oipc_rtp *h264, struct oipc_rtp *h2
         memcpy(pay + off, nal1, sizeof nal1);
         off += sizeof nal1;
         if (rnd(9u) == 0u) {
-            pay[2] = (uint8_t)(pay[2] + (uint8_t)rnd(8u));
+            pay[3] ^= (uint8_t)(1u + rnd(31u));
+        }
+        if (rnd(10u) == 0u) {
+            pay[8] ^= (uint8_t)(1u + rnd(31u));
         }
         n = rtp_pack(pkt, st->seq_h265++, st->ts_h265, 1, pay, off);
         (void)oipc_rtp_input(h265, pkt, n);
@@ -1359,15 +1393,34 @@ static void rtp_fuzz_structured_round(struct oipc_rtp *h264, struct oipc_rtp *h2
     }
     case 3: {
         uint8_t pay0[] = {0x62, 0x01, 0x93, 0xaa, 0xbb};
-        uint8_t pay1[] = {0x62, 0x01, 0x53, 0xcc};
+        uint8_t pay1[] = {0x62, 0x01, 0x13, 0xdd};
+        uint8_t pay2[] = {0x62, 0x01, 0x53, 0xcc};
         uint16_t seq0 = st->seq_h265;
         uint32_t ts = st->ts_h265;
+        int three_part = (rnd(5u) == 0u);
+        int drop_start = (!three_part && rnd(13u) == 0u);
 
-        n = rtp_pack(pkt, seq0 + 1u, ts, 0, pay0, sizeof pay0);
-        (void)oipc_rtp_input(h265, pkt, n);
-        n = rtp_pack(pkt, seq0 + 2u, ts, 1, pay1, sizeof pay1);
-        (void)oipc_rtp_input(h265, pkt, n);
-        st->seq_h265 = seq0 + 3u;
+        if (rnd(7u) == 0u) {
+            pay0[2] ^= (uint8_t)(0x40u | rnd(15u));
+        }
+        if (rnd(7u) == 0u) {
+            pay2[2] ^= (uint8_t)(0x40u | rnd(15u));
+        }
+        if (!drop_start) {
+            n = rtp_pack(pkt, seq0, ts, 0, pay0, sizeof pay0);
+            (void)oipc_rtp_input(h265, pkt, n);
+        }
+        if (three_part) {
+            n = rtp_pack(pkt, seq0 + 1u, ts, 0, pay1, sizeof pay1);
+            (void)oipc_rtp_input(h265, pkt, n);
+            n = rtp_pack(pkt, seq0 + 2u, ts, 1, pay2, sizeof pay2);
+            (void)oipc_rtp_input(h265, pkt, n);
+            st->seq_h265 = seq0 + 3u;
+        } else {
+            n = rtp_pack(pkt, seq0 + 1u, ts, 1, pay2, sizeof pay2);
+            (void)oipc_rtp_input(h265, pkt, n);
+            st->seq_h265 = seq0 + 2u;
+        }
         st->ts_h265 += 3000u;
         break;
     }
@@ -1942,11 +1995,11 @@ static void run_fuzz_seed(uint32_t seed, unsigned rounds, const char *keypath, u
         fuzz_rtp_round(h264, h265, &rtp_st, r);
     }
 
+    assert_fuzz_rx_phase(&rx_before);
+    assert_fuzz_rtp_phase(&rtp_before);
     script_rx_fuzz_tail_probes(rx_fuzz, &fuzz_ctx, fuzz_pkt, pk_rx, sk_tx, rx_ch_fuzz);
     oipc_rx_flush(rx_fuzz);
     oipc_rx_destroy(rx_fuzz);
-    assert_fuzz_rx_phase(&rx_before);
-    assert_fuzz_rtp_phase(&rtp_before);
 }
 
 int main(int argc, char **argv)
