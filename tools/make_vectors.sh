@@ -58,30 +58,11 @@ build_wfb_tools() {
 
 }
 
-install_wfb_tx_wrapper() {
-  cat >"$TOOL_DIR/run_wfb_tx.sh" <<WRAP
-#!/usr/bin/env bash
-set -euo pipefail
-have_d=0
-for arg in "\$@"; do
-  case "\$arg" in
-    -D|-D*) have_d=1; break ;;
-  esac
-done
-if [ "\$have_d" -eq 0 ]; then
-  echo "refusing to run wfb_tx without -D" >&2
-  exit 1
-fi
-exec "$TOOL_DIR/wfb_tx" "\$@"
-WRAP
-  chmod +x "$TOOL_DIR/run_wfb_tx.sh"
-}
-
 if [ ! -x "$TOOL_DIR/wfb_tx" ] || [ ! -x "$TOOL_DIR/wfb_keygen" ]; then
   build_wfb_tools
 fi
-install_wfb_tx_wrapper
-export WFB_TX_WRAP="$TOOL_DIR/run_wfb_tx.sh"
+export WFB_TX_GUARD="$REPO_ROOT/tools/run_wfb_tx_guard.sh"
+export TOOL_DIR
 
 CASES=(
   "k1_n1_s1:1:1:1:1001"
@@ -105,7 +86,7 @@ run_case() {
   (
     cd "$case_dir"
     chmod 700 .
-    "$TOOL_DIR/wfb_keygen" "openipc-vector-${name}"
+    "$TOOL_DIR/wfb_keygen"
     chmod 600 gs.key drone.key
   )
 
@@ -149,7 +130,8 @@ case_dir = Path(sys.argv[1])
 input_port = int(sys.argv[2])
 debug_port = int(sys.argv[3])
 meta = json.loads((case_dir / "meta.json").read_text())
-wfb_tx = os.environ["WFB_TX_WRAP"]
+wfb_tx_guard = os.environ["WFB_TX_GUARD"]
+wfb_tx = str(Path(os.environ["TOOL_DIR"]) / "wfb_tx")
 
 MAGIC = b"WFBV1\x00"
 
@@ -163,14 +145,27 @@ def payload_bytes(spec):
 
 
 def capture_worker(sock, parts, done):
-    while not done.wait(timeout=0.05):
-        sock.settimeout(0.05)
+    sock.settimeout(0.2)
+    while True:
         try:
             data, _ = sock.recvfrom(65535)
         except socket.timeout:
+            if done.is_set():
+                return
             continue
         parts.append(struct.pack(">I", len(data)))
         parts.append(data)
+
+
+def stop_tx(proc):
+    if proc.poll() is None:
+        proc.terminate()
+    try:
+        _, stderr_data = proc.communicate(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        _, stderr_data = proc.communicate(timeout=1.0)
+    return stderr_data.decode(errors="replace") if stderr_data else ""
 
 
 cap = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -181,6 +176,8 @@ cap_thread = threading.Thread(target=capture_worker, args=(cap, parts, done), da
 cap_thread.start()
 
 cmd = [
+    "bash",
+    wfb_tx_guard,
     wfb_tx,
     "-D",
     str(debug_port),
@@ -203,28 +200,22 @@ cmd = [
 tx = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 time.sleep(0.3)
 if tx.poll() is not None:
-    err = tx.stderr.read().decode(errors="replace") if tx.stderr else ""
+    err = stop_tx(tx)
     raise SystemExit(f"wfb_tx exited early: {err}")
 
 send = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 for spec in meta["payloads"]:
     send.sendto(payload_bytes(spec), ("127.0.0.1", input_port))
 
-time.sleep(1.5)
+time.sleep(0.4)
 done.set()
 cap_thread.join(timeout=2.0)
 if len(parts) <= 1:
-    err = tx.stderr.read().decode(errors="replace") if tx.stderr else ""
+    err = stop_tx(tx)
     raise SystemExit(f"no debug packets captured for {case_dir.name}: {err}")
 
 (case_dir / "packets.wfbv").write_bytes(b"".join(parts))
-
-tx.terminate()
-try:
-    tx.wait(timeout=2)
-except subprocess.TimeoutExpired:
-    tx.kill()
-    tx.wait(timeout=1)
+stop_tx(tx)
 PY
 
   index_cases+=("$name")

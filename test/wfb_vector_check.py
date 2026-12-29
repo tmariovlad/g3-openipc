@@ -15,6 +15,7 @@ import numpy as np
 WFB_PACKET_DATA = 0x1
 WFB_PACKET_SESSION = 0x2
 WFB_PACKET_FEC_ONLY = 0x1
+WFB_FEC_VDM_RS = 0x1
 
 WRXFWD_SIZE = 17
 WSESSION_HDR_SIZE = 1 + 24
@@ -28,6 +29,14 @@ AEAD_KEY = 32
 AEAD_ABYTES = 16
 
 MAGIC = b"WFBV1\x00"
+EXPECTED_CASES = [
+    {"name": "k1_n1_s1", "k": 1, "n": 1, "payload_len": 1, "seed_base": 1001},
+    {"name": "k1_n1_s64", "k": 1, "n": 1, "payload_len": 64, "seed_base": 1002},
+    {"name": "k8_n12_s1448", "k": 8, "n": 12, "payload_len": 1448, "seed_base": 2001},
+    {"name": "k4_n8_s3993", "k": 4, "n": 8, "payload_len": 3993, "seed_base": 3001},
+    {"name": "k2_n5_s512", "k": 2, "n": 5, "payload_len": 512, "seed_base": 4001},
+]
+EXPECTED_BY_NAME = {spec["name"]: spec for spec in EXPECTED_CASES}
 
 
 def _load_sodium():
@@ -99,7 +108,14 @@ def load_rx_keys(gs_key: Path) -> tuple[bytes, bytes]:
     return blob[:BOX_SK], blob[BOX_SK:]
 
 
-def open_session(lib, pkt: bytes, rx_sk: bytes, tx_pk: bytes) -> bytes:
+def expected_payload_specs(spec: dict[str, int | str]) -> list[dict[str, int]]:
+    base = int(spec["seed_base"])
+    length = int(spec["payload_len"])
+    k = int(spec["k"])
+    return [{"seed": base + i, "len": length} for i in range(k)]
+
+
+def open_session(lib, pkt: bytes, rx_sk: bytes, tx_pk: bytes) -> dict[str, int | bytes]:
     if len(pkt) < WRXFWD_SIZE + WSESSION_HDR_SIZE + BOX_MAC:
         raise ValueError("session datagram too short")
     body = pkt[WRXFWD_SIZE:]
@@ -119,10 +135,18 @@ def open_session(lib, pkt: bytes, rx_sk: bytes, tx_pk: bytes) -> bytes:
     )
     if rc != 0:
         raise ValueError("crypto_box_open_easy failed on session packet")
+
     raw = bytes(plain)
     if len(raw) < 8 + 4 + 3 + AEAD_KEY:
         raise ValueError("session plaintext too short")
-    return raw[8 + 4 + 3 : 8 + 4 + 3 + AEAD_KEY]
+    return {
+        "epoch": struct.unpack(">Q", raw[:8])[0],
+        "channel_id": struct.unpack(">I", raw[8:12])[0],
+        "fec_type": raw[12],
+        "k": raw[13],
+        "n": raw[14],
+        "session_key": raw[15 : 15 + AEAD_KEY],
+    }
 
 
 def decrypt_data(lib, pkt: bytes, session_key: bytes) -> bytes | None:
@@ -164,51 +188,112 @@ def cleartext_user_payload(decrypted: bytes) -> bytes | None:
     return decrypted[3 : 3 + psz]
 
 
-def verify_case(lib, case_dir: Path) -> None:
+def parse_fragment_nonce(pkt: bytes) -> tuple[int, int]:
+    body = pkt[WRXFWD_SIZE:]
+    if len(body) < WBLOCK_HDR_SIZE:
+        raise ValueError("data datagram too short for block header")
+    (nonce,) = struct.unpack(">Q", body[1:9])
+    return (nonce >> 8), (nonce & 0xFF)
+
+
+def verify_case(lib, case_dir: Path, spec: dict[str, int | str]) -> None:
     meta = json.loads((case_dir / "meta.json").read_text())
-    expected = [
-        payload_from_seed(int(p["seed"]), int(p["len"])) for p in meta["payloads"]
+    if int(meta["k"]) != int(spec["k"]) or int(meta["n"]) != int(spec["n"]):
+        raise AssertionError(
+            f"{case_dir.name}: meta k/n mismatch got {meta['k']}/{meta['n']} "
+            f"expected {spec['k']}/{spec['n']}"
+        )
+    if int(meta["epoch"]) != 0 or int(meta["link_id"]) != 0 or int(meta["radio_port"]) != 0:
+        raise AssertionError(
+            f"{case_dir.name}: expected epoch/link_id/radio_port = 0/0/0 in meta"
+        )
+
+    want_payload_specs = expected_payload_specs(spec)
+    if meta.get("payloads") != want_payload_specs:
+        raise AssertionError(
+            f"{case_dir.name}: payload spec mismatch in meta, got {meta.get('payloads')!r}"
+        )
+    expected_payloads = [
+        payload_from_seed(int(p["seed"]), int(p["len"])) for p in want_payload_specs
     ]
+    expected_channel_id = (int(meta["link_id"]) << 8) + int(meta["radio_port"])
+
     rx_sk, tx_pk = load_rx_keys(case_dir / "gs.key")
     packets = read_packets(case_dir / "packets.wfbv")
     if not packets:
         raise AssertionError(f"{case_dir.name}: no packets captured")
 
     session_key: bytes | None = None
+    saw_session = False
     data_packets: list[bytes] = []
 
     for pkt in packets:
+        if len(pkt) < WRXFWD_SIZE:
+            raise AssertionError(f"{case_dir.name}: short datagram ({len(pkt)} bytes)")
         body = pkt[WRXFWD_SIZE:]
         if not body:
             continue
         if body[0] == WFB_PACKET_SESSION:
-            try:
-                session_key = open_session(lib, pkt, rx_sk, tx_pk)
-            except ValueError:
-                continue
+            session = open_session(lib, pkt, rx_sk, tx_pk)
+            saw_session = True
+            if int(session["epoch"]) != int(meta["epoch"]):
+                raise AssertionError(
+                    f"{case_dir.name}: session epoch {session['epoch']} != {meta['epoch']}"
+                )
+            if int(session["channel_id"]) != expected_channel_id:
+                raise AssertionError(
+                    f"{case_dir.name}: session channel_id {session['channel_id']} "
+                    f"!= {expected_channel_id}"
+                )
+            if int(session["k"]) != int(spec["k"]) or int(session["n"]) != int(spec["n"]):
+                raise AssertionError(
+                    f"{case_dir.name}: session k/n {session['k']}/{session['n']} "
+                    f"!= {spec['k']}/{spec['n']}"
+                )
+            if int(session["fec_type"]) != WFB_FEC_VDM_RS:
+                raise AssertionError(
+                    f"{case_dir.name}: session fec_type {session['fec_type']} != {WFB_FEC_VDM_RS}"
+                )
+            session_key = session["session_key"]
         elif body[0] == WFB_PACKET_DATA:
             data_packets.append(pkt)
 
-    if session_key is None:
+    if not saw_session or session_key is None:
         raise AssertionError(f"{case_dir.name}: no decrypted session")
+    if not data_packets:
+        raise AssertionError(f"{case_dir.name}: no data packets captured")
 
-    seen: list[bytes] = []
+    seen_payloads: list[bytes] = []
+    fragments_by_block: dict[int, set[int]] = {}
     for pkt in data_packets:
         dec = decrypt_data(lib, pkt, session_key)
         if dec is None:
-            continue
+            raise AssertionError(f"{case_dir.name}: failed to decrypt a data packet")
+
+        block_idx, fragment_idx = parse_fragment_nonce(pkt)
+        if fragment_idx >= int(spec["n"]):
+            raise AssertionError(
+                f"{case_dir.name}: fragment index {fragment_idx} out of range for n={spec['n']}"
+            )
+        fragments_by_block.setdefault(block_idx, set()).add(fragment_idx)
+
         user = cleartext_user_payload(dec)
         if user is not None:
-            seen.append(user)
+            seen_payloads.append(user)
 
-    if not seen:
+    if not seen_payloads:
         raise AssertionError(f"{case_dir.name}: no decrypted data payloads")
 
-    for want in expected:
-        if want not in seen:
-            raise AssertionError(
-                f"{case_dir.name}: missing payload len={len(want)}"
-            )
+    full_fragment_set = set(range(int(spec["n"])))
+    if not any(fragments == full_fragment_set for fragments in fragments_by_block.values()):
+        have = sorted((blk, sorted(frags)) for blk, frags in fragments_by_block.items())
+        raise AssertionError(
+            f"{case_dir.name}: no block has all fragment indices 0..{int(spec['n']) - 1}; got {have}"
+        )
+
+    for want in expected_payloads:
+        if want not in seen_payloads:
+            raise AssertionError(f"{case_dir.name}: missing payload len={len(want)}")
 
 
 def main(argv: list[str]) -> int:
@@ -217,11 +302,18 @@ def main(argv: list[str]) -> int:
         return 2
     out = Path(argv[1])
     index = json.loads((out / "index.json").read_text())
+    got_cases = index.get("cases")
+    want_cases = [spec["name"] for spec in EXPECTED_CASES]
+    if got_cases != want_cases:
+        raise AssertionError(
+            f"index.json cases mismatch: got {got_cases!r} expected {want_cases!r}"
+        )
+
     lib = _load_sodium()
-    for name in index["cases"]:
+    for name in want_cases:
         print(f"verify {name}", flush=True)
-        verify_case(lib, out / name)
-    print(f"verified {len(index['cases'])} vector case(s)", flush=True)
+        verify_case(lib, out / name, EXPECTED_BY_NAME[name])
+    print(f"verified {len(want_cases)} vector case(s)", flush=True)
     return 0
 
 
