@@ -25,8 +25,8 @@ AGPL/GPL-3.0 code (`AGENTS.md`).
 `tg dev pack` compiles every bin as C (`-std=gnu11`); a `.cpp` entry fails the whole mod build,
 including the C binaries CI expects to compile.
 
-The C binaries build with NDK 26.1 and pack into one zip of 171 KB with tinkerglass `eb2565f9` and with `f47b7cd8`
-(2026-12-29, on a PC): 26,528 bytes for `oipc_session`, 169,352 for `oipc_onboard`, 37,600 for `oipc_rx`, 62,840 for
+The C binaries build with NDK 26.1 and pack into one zip of 172 KB with tinkerglass `eb2565f9` and with `f47b7cd8`
+(2026-12-29, on a PC): 26,912 bytes for `oipc_session`, 169,512 for `oipc_onboard`, 37,600 for `oipc_rx`, 62,840 for
 `oipc_view`. The packer checks `NEEDED` and `TEXTREL`. tinkerglass itself uses `getentropy`, which NDK 26.1 does not
 declare with these flags, so an unmodified checkout needs NDK 27 or newer.
 Sources for the future USB program live under `usb/` only (never link GPL-3.0 `service/oipc_wire.c`
@@ -55,8 +55,8 @@ test of the picture alone (`oipc_view` fed with RTP on loopback port 5600) is sa
 
 ```sh
 bash tools/check_build.sh --manifest
-# after ./tg dev pack:
-bash tools/check_build.sh out/mod-pack/openipc/files/mods/openipc/bin/*
+# after ./tg dev pack, with tinkerglass-mod.zip unpacked in a directory:
+bash tools/check_build.sh files/mods/openipc/bin/*
 ```
 
 ## Speed of the decoder on goggles
