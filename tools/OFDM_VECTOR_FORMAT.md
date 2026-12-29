@@ -10,24 +10,28 @@ python3 tools/make_ofdm_vectors.py [options] WFB_VECTOR_DIR OUT_DIR
 ```
 
 `WFB_VECTOR_DIR` is the output tree from `tools/make_vectors.sh` (see
-`tools/VECTOR_FORMAT.md`). Each selected `packets.wfbv` datagram yields one air
+`tools/VECTOR_FORMAT.md`). Each selected `packets.wfbv` datagram whose type is
+**data** (`WFB_PACKET_DATA`) or **session** (`WFB_PACKET_SESSION`) yields one air
 MPDU: **802.11 MAC header (wfb-ng layout)** + datagram payload (bytes after
 `wrxfwd_t`) + **IEEE 802.11 CRC-32 FCS**, modulated as **802.11n HT mixed format,
 10 MHz channelization, one spatial stream, BCC, long guard interval, no STBC**,
 MCS 1–4.
 
+`--mcs` applies to every frame unless overridden per case in `meta.json` (`"mcs"`).
+The forwarder `mcs_index` field from `wfb_tx -D` is **not** used (it is always 1).
+
 ## Output tree
 
 ```text
 OUT_DIR/
-  index.json              # {"cases": [...], "frames": [...]}
+  index.json              # {"cases": [...], "frames": [...], "skipped_packets": [...]?}
   <case_or_packet_id>/
-    meta.json             # source case, MCS, PSDU length, sample span, etc.
+    meta.json             # source case, packet type, MCS, PSDU length, sample span, etc.
     capture.fiq1          # FIQ1 container (see below)
 ```
 
-When built from a full `make_vectors.sh` tree, one FIQ1 file is written per data
-datagram (session packets are skipped for IQ generation but listed in metadata).
+`skipped_packets` lists datagrams that were not modulated (unknown type, truncated
+length). Session and data packets produce FIQ1 files.
 
 ## `capture.fiq1` (FIQ1)
 
@@ -50,9 +54,9 @@ are `[I0, Q0, I0, Q0, …]`. For `FIQ1_FMT_IQ8X4`, each complex tick is 8 bytes
 `[I0,Q0,I1,Q1,I2,Q2,I3,Q3]`; the generator repeats antenna 0 on all four chains.
 
 Baseband is synthesized at **10.00 MS/s** (half-clocked HT 10 MHz), then
-upsampled to 15.36 MS/s with a 192/125 polyphase windowed-sinc (inverse of the
-receiver’s 125/192 decimator). Optional AWGN (`--snr-db`) and carrier offset
-(`--cfo-hz`) are applied after upsampling.
+upsampled to 15.36 MS/s with a 192/125 polyphase windowed-sinc (cutoff 5.40 MHz,
+matched to the onboard 125/192 decimator). Optional AWGN (`--snr-db`) and carrier
+offset (`--cfo-hz`) are applied after upsampling. Default `--amp-scale` is `100`.
 
 ## 802.11 MAC header (wfb-ng)
 
@@ -68,9 +72,18 @@ FCS: CRC-32 (Ethernet polynomial, init/xor `0xFFFFFFFF`), appended little-endian
 
 ## PHY (HT-MF @ 10 MHz)
 
-Independent of the Falcon decoder: L-STF, L-LTF, L-SIG, HT-SIG (2 symbols),
-HT-STF, HT-LTF, data OFDM symbols. MCS 1/3 use BCC R=1/2; MCS 2/4 use R=3/4
-puncturing. Scrambler seed is per-frame (`--scrambler-seed` or derived from index).
+Subcarrier maps and pilot indices are derived from IEEE 802.11 \(k\) indices, not
+from `service/onboard/ofdm_tables.c`. Preamble: L-STF (160 samples), L-LTF (160:
+32-sample GI + two 64-sample symbols), L-SIG (6 Mb/s rate `0x0B`, LENGTH
+`3·N_SYM + 9`), HT-SIG (2 symbols), HT-STF, HT-LTF, data OFDM symbols. MCS 1/3
+use BCC R=1/2; MCS 2/4 use R=3/4 puncturing.
 
-Self-tests in `test/ofdm_vector_check.py` round-trip scrambler, BCC, puncturing,
-and interleavers against this generator’s reference bit decoder.
+## Tests
+
+`python3 tools/make_ofdm_vectors.py --self-test` checks scrambler/CRC/interleaver
+round-trips, HT-SIG CRC-8 anchor, bit-level PHY round-trip, and full **10 MS/s
+waveform demod** via `reference_demod_ht10_psdu`.
+
+`test/ofdm_vector_check.py` runs the same oracle checks plus a minimal
+`make_vectors.sh`-style tree (data + session packets, MCS from `meta.json`) and
+asserts FIQ1 layout and int8 sample levels.

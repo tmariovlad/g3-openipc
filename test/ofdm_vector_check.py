@@ -7,6 +7,7 @@ import importlib.util
 import json
 import struct
 import sys
+import math
 from pathlib import Path
 
 import numpy as np
@@ -18,6 +19,7 @@ FIQ1_MAGIC = 0x31514946
 FIQ1_HDR_FMT = "<IHHIIBBBBiQQQQ8s"
 WRXFWD_SIZE = 17
 WFB_PACKET_DATA = 0x1
+WFB_PACKET_SESSION = 0x2
 WFBV_MAGIC = b"WFBV1\x00"
 
 
@@ -29,19 +31,26 @@ def _load_tool():
     return mod
 
 
-def _check_interleaver_inv(perm: np.ndarray) -> None:
+def _check_interleaver_inv(m, perm: np.ndarray) -> None:
     if len(set(int(x) for x in perm)) != len(perm):
         raise AssertionError("interleaver destination indices not unique")
+    src = [(k ^ (k >> 1)) & 1 for k in range(len(perm))]
+    enc = m.interleave_bits(src, perm)
+    dec = m.deinterleave_bits(enc, perm)
+    if dec != src:
+        raise AssertionError("interleaver round-trip failed")
 
 
 def test_phy_tables(m) -> None:
-    _check_interleaver_inv(m.INT_48)
-    _check_interleaver_inv(m.INT_96)
-    _check_interleaver_inv(m.INT_104)
-    _check_interleaver_inv(m.INT_208)
+    _check_interleaver_inv(m, m.INT_48)
+    _check_interleaver_inv(m, m.INT_96)
+    _check_interleaver_inv(m, m.INT_104)
+    _check_interleaver_inv(m, m.INT_208)
     assert m.INT_208[0] == 0 and m.INT_208[1] == 17 and m.INT_208[13] == 1
+    assert list(m.PILOT_IDX) == list(m._pilot_bins())
     enc = m.bcc_encode_r12([1, 0, 1, 1, 0, 0, 1])
     assert len(enc) == 14
+    assert m.crc32_ieee80211(b"123456789") == 0xCBF43926
 
 
 def test_wfb_mac(m) -> None:
@@ -55,6 +64,42 @@ def test_wfb_mac(m) -> None:
     body = hdr + b"payload"
     psdu = body + struct.pack("<I", m.crc32_ieee80211(body))
     assert m.crc32_ieee80211(psdu[:-4]) == struct.unpack("<I", psdu[-4:])[0]
+
+
+def test_waveform_oracle(m) -> None:
+    air = bytes([0x02, 0x55] * 20)
+    psdu = m.build_psdu(air, m.channel_id(0xA1, 0x0B), seq_num=4)
+    for mcs in (1, 2, 3, 4):
+        sig = m.modulate_ht10_psdu(psdu, mcs, scrambler_seed=0x5D)
+        assert len(sig) == m.LSTF_LEN + m.LLTF_LEN + (5 + math.ceil((16 + len(psdu) * 8 + 6) / m.HT_NDBPS[mcs])) * m.OFDM_SYM_SAMPLES
+        rms = float(np.sqrt(np.mean(sig.real**2 + sig.imag**2)))
+        assert rms > 0.05, f"MCS{mcs} RMS too small"
+        if m.reference_demod_ht10_psdu(sig, mcs, 0x5D) != psdu:
+            raise AssertionError(f"MCS{mcs} oracle demod failed")
+
+    rate, _ = m._decode_lsig_fields(
+        m._equalize_symbol(
+            sig[m.LSTF_LEN + m.LLTF_LEN : m.LSTF_LEN + m.LLTF_LEN + m.OFDM_SYM_SAMPLES],
+            m._channel_from_lltf(sig),
+        )
+    )
+    assert rate == m.LSIG_RATE_6MBPS
+    iq, _, _, _ = m.synthesize_capture(
+        psdu,
+        2,
+        scrambler_seed=0x5D,
+        snr_db=None,
+        cfo_hz=0.0,
+        amp_scale=100.0,
+        fmt=m.FIQ1_FMT_IQ8,
+        lead_gap=0,
+        trail_gap=0,
+        rng=np.random.default_rng(0),
+    )
+    raw = np.frombuffer(iq, dtype=np.uint8).astype(np.int8)
+    iq_rms = float(np.sqrt(np.mean(raw.astype(np.float64) ** 2)))
+    assert iq_rms > 5.0, "int8 IQ RMS too small after upsample (signal level)"
+    assert float(np.max(np.abs(raw))) > 20.0
 
 
 def write_minimal_wfb_case(case_dir: Path) -> None:
@@ -84,7 +129,10 @@ def write_minimal_wfb_case(case_dir: Path) -> None:
     pkt = wrxfwd + bytes([WFB_PACKET_DATA]) + air_body
     magic = WFBV_MAGIC
     rec = struct.pack(">I", len(pkt)) + pkt
-    (case_dir / "packets.wfbv").write_bytes(magic + rec)
+    session_air = bytes([WFB_PACKET_SESSION]) + bytes(range(40, 72))
+    sess_pkt = wrxfwd + session_air
+    rec2 = struct.pack(">I", len(sess_pkt)) + sess_pkt
+    (case_dir / "packets.wfbv").write_bytes(magic + rec + rec2)
     (case_dir / "meta.json").write_text(
         json.dumps(
             {
@@ -93,6 +141,7 @@ def write_minimal_wfb_case(case_dir: Path) -> None:
                 "epoch": 0,
                 "link_id": 0,
                 "radio_port": 0,
+                "mcs": 3,
                 "wlan_label": "test",
             },
             indent=2,
@@ -113,14 +162,14 @@ def test_fiq1_capture(m, tmp: Path) -> None:
         wfb_root,
         out,
         argparse_namespace(
-            mcs=2,
+            mcs=4,
             link_id=0,
             radio_port=0,
             freq_mhz=5745,
             fmt=m.FIQ1_FMT_IQ8,
             snr_db=None,
             cfo_hz=0.0,
-            amp_scale=42.0,
+            amp_scale=100.0,
             scrambler_seed=0x5D,
             seed=1,
             lead_gap=320,
@@ -128,7 +177,13 @@ def test_fiq1_capture(m, tmp: Path) -> None:
         ),
     )
     index = json.loads((out / "index.json").read_text())
-    assert index["frames"], "expected at least one FIQ1 frame"
+    assert len(index["frames"]) == 2, "expected data + session FIQ1 frames"
+    fm_by_type = {}
+    for fid in index["frames"]:
+        meta = json.loads((out / fid / "meta.json").read_text())
+        fm_by_type[meta["wfb_packet_type"]] = meta
+    assert fm_by_type[WFB_PACKET_DATA]["mcs"] == 3
+    assert fm_by_type[WFB_PACKET_SESSION]["mcs"] == 3
     frame_dir = out / index["frames"][0]
     raw = (frame_dir / "capture.fiq1").read_bytes()
     hdr = struct.unpack(FIQ1_HDR_FMT, raw[:64])
@@ -139,6 +194,8 @@ def test_fiq1_capture(m, tmp: Path) -> None:
     total = hdr[10]
     body = raw[64:]
     assert len(body) == total * 2
+    iq = np.frombuffer(body, dtype=np.uint8).astype(np.int8)
+    assert float(np.max(np.abs(iq))) > 20.0
     fmeta = json.loads((frame_dir / "meta.json").read_text())
     air = bytes([WFB_PACKET_DATA]) + bytes(range(2, 82))
     psdu = m.build_psdu(air, m.channel_id(0, 0), 0)
@@ -155,6 +212,7 @@ def main(argv: list[str]) -> int:
     m = _load_tool()
     test_phy_tables(m)
     test_wfb_mac(m)
+    test_waveform_oracle(m)
     import tempfile
 
     with tempfile.TemporaryDirectory() as td:
