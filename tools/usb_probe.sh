@@ -3,12 +3,14 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
 # Verified (host lane tests with fake sysfs only): read-only sampling and tree
-# stability; --host rewrites otg_state to hold host against another writer and
-# writes no other sysfs node; restore writes peripheral command 1 on exit/TERM
-# (failed restore is logged while host-active stays set); missing/ambiguous
-# typec_usb roots are refused before detach; detach prints a background PID and
-# the child survives HUP; an independent watchdog caps host duration, and on a
-# hung iw call it restores peripheral within duration+grace.
+# stability; --host rewrites otg_state to hold host on a ~1 s cadence against
+# another writer and writes no other sysfs node; restore writes peripheral
+# command 1 on exit/TERM (failed restore is logged while host-active stays set);
+# missing/ambiguous typec_usb roots are refused before detach; detach prints a
+# background PID and the child survives HUP; sampling ends on a wall-clock
+# deadline from /proc/uptime so a slow finishing tool is not cut off by the
+# watchdog; an independent watchdog caps host duration and restores peripheral
+# even if the main process was SIGKILLed or the kill -TERM to it failed.
 #
 # Assumed (from sibling-model static analysis in project notes, NOT live on G3 1600):
 #   - External Type-C stack exposes .../typec_usb_{0}/typec_usb/{otg_state,...}.
@@ -26,8 +28,9 @@ LOG=/data/local/tmp/oipc_usb_probe.log
 DURATION=120
 HOST_MODE=0
 INTERVAL="${OIPC_PROBE_INTERVAL:-5}"
+HOLD_INTERVAL="${OIPC_PROBE_HOLD_INTERVAL:-1}"
 IW_LIST_DONE=0
-REMAINING=0
+PROBE_END=
 WATCHDOG_PID=
 WATCHDOG_GRACE="${OIPC_PROBE_WATCHDOG_GRACE:-2}"
 MAIN_PID=$$
@@ -69,6 +72,17 @@ esac
 case "$INTERVAL" in
 '' | *[!0-9]*) INTERVAL=5 ;;
 esac
+if [ "$INTERVAL" -eq 0 ]; then
+	echo "invalid OIPC_PROBE_INTERVAL: 0" >&2
+	exit 2
+fi
+case "$HOLD_INTERVAL" in
+'' | *[!0-9]*) HOLD_INTERVAL=1 ;;
+esac
+if [ "$HOLD_INTERVAL" -eq 0 ]; then
+	echo "invalid OIPC_PROBE_HOLD_INTERVAL: 0" >&2
+	exit 2
+fi
 case "$WATCHDOG_GRACE" in
 '' | *[!0-9]*) WATCHDOG_GRACE=2 ;;
 esac
@@ -88,6 +102,15 @@ read_sf() {
 		tr -d '\n' <"$1" 2>/dev/null || echo "-"
 	else
 		echo "-"
+	fi
+}
+
+uptime_sec() {
+	if [ -r /proc/uptime ]; then
+		read -r up _ </proc/uptime
+		echo "${up%%.*}"
+	else
+		date +%s
 	fi
 }
 
@@ -160,9 +183,9 @@ watchdog_start() {
 		trap 'wd_cleanup' INT TERM HUP
 		sleep "$wd_limit" &
 		wd_timer_pid=$!
-		wait "$wd_timer_pid" || exit 0
+		wait "$wd_timer_pid" || true
 		wd_timer_pid=
-		kill -TERM "$MAIN_PID" 2>/dev/null || exit 0
+		kill -TERM "$MAIN_PID" 2>/dev/null || true
 		kill -KILL "$MAIN_PID" 2>/dev/null || true
 		if [ "$HOST_MODE" -eq 1 ] && [ -n "$TYPEC_USB" ]; then
 			if echo 1 >"$TYPEC_USB/otg_state" 2>/dev/null; then
@@ -276,10 +299,48 @@ log_wifi_iw() {
 
 hold_host() {
 	if [ "$HOST_MODE" -eq 1 ] && [ -n "$TYPEC_USB" ]; then
+		before=$(read_sf "$TYPEC_USB/otg_state")
 		if ! echo 2 >"$TYPEC_USB/otg_state" 2>/dev/null; then
 			log_msg "error: hold host rewrite to otg_state (2) failed"
+			return
+		fi
+		if [ "$before" != "2" ]; then
+			log_msg "host hold: otg_state was $before, rewrote 2"
 		fi
 	fi
+}
+
+probe_loop() {
+	now=$(uptime_sec)
+	PROBE_END=$((now + DURATION))
+	last_log_at=$now
+
+	log_typec
+	log_usb_devices
+	log_wifi_iw
+	hold_host
+	last_hold_at=$now
+
+	while [ "$(uptime_sec)" -lt "$PROBE_END" ]; do
+		now=$(uptime_sec)
+		if [ $((now - last_hold_at)) -ge "$HOLD_INTERVAL" ]; then
+			hold_host
+			last_hold_at=$now
+		fi
+		if [ $((now - last_log_at)) -ge "$INTERVAL" ]; then
+			log_typec
+			log_usb_devices
+			log_wifi_iw
+			last_log_at=$now
+		fi
+		sl=$HOLD_INTERVAL
+		rem=$((PROBE_END - now))
+		if [ "$sl" -gt "$rem" ]; then
+			sl=$rem
+		fi
+		[ "$sl" -gt 0 ] || break
+		sleep "$sl" || break
+	done
 }
 
 ensure_log_writable() {
@@ -328,22 +389,8 @@ if [ "$HOST_MODE" -eq 1 ]; then
 	log_msg "otg_state host write: 2"
 fi
 
-REMAINING=$DURATION
 watchdog_start
-
-while [ "$REMAINING" -gt 0 ]; do
-	log_typec
-	log_usb_devices
-	log_wifi_iw
-	hold_host
-	sl=$INTERVAL
-	if [ "$sl" -gt "$REMAINING" ]; then
-		sl=$REMAINING
-	fi
-	sleep "$sl" || break
-	REMAINING=$((REMAINING - sl))
-done
-
+probe_loop
 watchdog_stop
 log_msg "oipc_usb_probe done"
 restore_otg

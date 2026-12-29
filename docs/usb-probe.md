@@ -78,7 +78,9 @@ power-cycle before ADB returns.
 | `OIPC_USB_DEVICES` | `/sys/bus/usb/devices` |
 | `OIPC_TYPEC_USB` | auto: sole `typec_usb_* /typec_usb` dir |
 | `OIPC_PROBE_FOREGROUND` | set to any non-empty value to stay in foreground (tests) |
-| `OIPC_PROBE_INTERVAL` | seconds between samples (default 5) |
+| `OIPC_PROBE_INTERVAL` | seconds between log samples (default 5; must not be 0) |
+| `OIPC_PROBE_HOLD_INTERVAL` | seconds between host rewrites in `--host` mode (default 1) |
+| `OIPC_PROBE_WATCHDOG_GRACE` | extra seconds before the watchdog forces restore (default 2) |
 
 If more than one `typec_usb` role directory exists, set `OIPC_TYPEC_USB` to the
 external port’s `.../typec_usb` directory.

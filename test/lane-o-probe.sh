@@ -14,6 +14,10 @@
 #     sh tools/usb_probe.sh --host --duration 5 --log "$work/host.log"
 #   PATH="$work/fake-bin:$PATH" OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_INTERVAL=1 OIPC_SYS_CLASS="$work/sys/class" OIPC_USB_DEVICES="$work/sys/bus/usb/devices" \
 #     sh tools/usb_probe.sh --host --duration 2 --log "$work/hung_iw.log"
+#   PATH="$work/fake-bin:$PATH" OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_INTERVAL=5 OIPC_SYS_CLASS="$work/sys/class" OIPC_USB_DEVICES="$work/sys/bus/usb/devices" \
+#     sh tools/usb_probe.sh --duration 2 --log "$work/slow_iw.log"
+#   OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_INTERVAL=0 ... sh tools/usb_probe.sh --duration 1 --log "$work/zero_int.log"
+#   OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_INTERVAL=1 OIPC_PROBE_WATCHDOG_GRACE=1 ... sh tools/usb_probe.sh --host --duration 2 --log "$work/sigkill.log" (then kill -9)
 #   sh tools/usb_probe.sh --duration 5 --log "$work/detach.log"   (detach / HUP)
 #   sh tools/usb_probe.sh --duration 1 --log "$work/miss.log"     (detach refusal, missing typec)
 set -euo pipefail
@@ -205,7 +209,11 @@ setup_sysfs one
 mkdir -p "$work/fake-bin"
 cat >"$work/fake-bin/iw" <<'EOF'
 #!/bin/sh
-sleep 999
+while :; do
+	ppid=$(awk '{print $4}' /proc/self/stat 2>/dev/null)
+	[ "$ppid" = "1" ] && exit 0
+	sleep 0.2
+done
 EOF
 chmod +x "$work/fake-bin/iw"
 PATH="$work/fake-bin:$PATH" $PROBE --host --duration 2 --log "$work/hung_iw.log" &
@@ -253,6 +261,56 @@ case "$hung_status" in
 	;;
 esac
 grep -q 'watchdog: forced restore otg_state peripheral (write 1)' "$work/hung_iw.log"
+
+setup_sysfs one
+mkdir -p "$work/fake-bin"
+cat >"$work/fake-bin/iw" <<'EOF'
+#!/bin/sh
+case "$1" in
+list) sleep 2; printf 'Wiphy phy0\n' ;;
+dev) printf 'Interface wlan0\n' ;;
+*) exit 1 ;;
+esac
+EOF
+chmod +x "$work/fake-bin/iw"
+export OIPC_PROBE_INTERVAL=5
+PATH="$work/fake-bin:$PATH" $PROBE --duration 2 --log "$work/slow_iw.log"
+grep -q 'oipc_usb_probe done' "$work/slow_iw.log"
+
+export OIPC_PROBE_INTERVAL=1
+if OIPC_PROBE_INTERVAL=0 $PROBE --duration 1 --log "$work/zero_int.log" 2>"$work/zero_int.err"; then
+	echo "expected failure for zero sampling interval" >&2
+	exit 1
+fi
+grep -q 'invalid OIPC_PROBE_INTERVAL: 0' "$work/zero_int.err"
+
+setup_sysfs one
+export OIPC_PROBE_WATCHDOG_GRACE=1
+$PROBE --host --duration 2 --log "$work/sigkill.log" &
+sk_pid=$!
+for _ in $(seq 1 50); do
+	[ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state")" = "2" ] && break
+	sleep 0.1
+done
+[ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state")" = "2" ] || {
+	echo "expected otg_state host (2) before SIGKILL watchdog test" >&2
+	exit 1
+}
+kill -9 "$sk_pid" 2>/dev/null || true
+sk_restored=0
+for _ in $(seq 1 60); do
+	if [ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state" 2>/dev/null || echo -)" = "1" ]; then
+		sk_restored=1
+		break
+	fi
+	sleep 0.1
+done
+[ "$sk_restored" -eq 1 ] || {
+	echo "watchdog did not restore otg_state after SIGKILL of main probe" >&2
+	exit 1
+}
+grep -q 'watchdog: forced restore otg_state peripheral (write 1)' "$work/sigkill.log"
+unset OIPC_PROBE_WATCHDOG_GRACE
 
 unset OIPC_TYPEC_USB
 setup_sysfs two
