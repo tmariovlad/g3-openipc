@@ -4,25 +4,41 @@ A [tinkerglass](https://github.com/tinkerglass-org/tinkerglass) mod to receive
 [OpenIPC](https://openipc.org) video ([wfb-ng](https://github.com/svpcom/wfb-ng))
 on DJI Goggles 3 (`zv902`, firmware `01.00.1600`).
 
-**Status: skeleton. It receives nothing yet and nothing has been run on goggles.**
+**Status: in progress. Parts are tested on a PC only; nothing has been built for
+or run on goggles, and the mod does not yet show video.**
 
-## Plan
+## Two receive paths
+
+A radio source is a program that sends wfb-ng forwarder datagrams (the
+`wrxfwd_t` header followed by the wfb packet) over loopback UDP. A mod setting
+chooses the source. Decoding and video output are shared.
 
 ```text
-RTL8812EU on USB-C -> openipc_usb (C++, devourer, receive only) -> UDP localhost
-                   -> openipc_rx  (C: decrypt, FEC, reorder, RTP) -> hardware decoder -> screen
+A: RTL8812EU on USB-C -> openipc_usb (C++, devourer) ---+
+                                                        +-> openipc_rx (decrypt, FEC) -> RTP -> decoder -> screen
+B: onboard radio      -> capture and OFDM decode -------+
 ```
+
+### A: USB adapter (first)
 
 - No kernel module and no change to the goggles' own radio.
 - [devourer](https://github.com/OpenIPC/devourer) is GPL-2.0, so it runs as a
-  separate program and is never linked with the AGPL or GPL-3.0 code. The two
-  talk over a socket using wfb-ng's forwarder header.
-- Receive only: the mod has no transmit path. Chip start-up calibration may
-  still emit RF, so keep antennas fitted.
-- The receive key is uploaded by the user. No key is stored in this repository.
+  separate program and is never linked with AGPL or GPL-3.0 code.
+- **Unproven:** that the goggles' USB port runs as a host with this adapter in a
+  tinkerglass session, and powers it. `tools/usb_probe.sh` checks that on the
+  goggles; see [docs/usb-probe.md](docs/usb-probe.md).
 
-Open and unproven: that the goggles' USB port runs as a host with this adapter
-in a tinkerglass session, and powers it.
+### B: onboard radio (in parallel)
+
+- Reuses the capture and OFDM decoder of
+  [Tinkerglass-Mod-Falcon](https://github.com/djedenn/Tinkerglass-Mod-Falcon)
+  (AGPL-3.0-or-later), copied into `service/onboard/`. Not ported or built yet.
+- Falcon's receiver handles 10 MHz channels. **Unverified:** that a stock
+  OpenIPC air unit can transmit them.
+
+Both paths are receive only: the mod has no transmit path. Radio start-up
+calibration may still emit RF, so keep antennas fitted. The receive key is
+uploaded by the user; no key is stored in this repository.
 
 ## Tests
 

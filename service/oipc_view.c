@@ -1,0 +1,332 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/*
+ * Loopback UDP RTP player: oipc_rx -> oipc_video -> video_out.
+ */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include "oipc_view.h"
+#include "oipc_video.h"
+#include "video_out.h"
+
+#include <errno.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+
+#define OIPC_VIEW_WIDTH  1920
+#define OIPC_VIEW_HEIGHT 1080
+
+#define OIPC_VIEW_POLL_MS 250
+#define OIPC_VIEW_RX_BUF   4096u
+
+static volatile sig_atomic_t g_stop;
+#ifdef OIPC_VIEW_TEST
+static volatile sig_atomic_t g_test_poll_error;
+static volatile sig_atomic_t g_test_recv_error;
+#endif
+
+void oipc_view_stop(void)
+{
+    g_stop = 1;
+}
+
+#ifdef OIPC_VIEW_TEST
+void oipc_view_test_force_poll_error(void)
+{
+    g_test_poll_error = 1;
+}
+
+void oipc_view_test_force_recv_error(void)
+{
+    g_test_recv_error = 1;
+}
+#endif
+
+static void on_signal(int sig)
+{
+    (void)sig;
+    g_stop = 1;
+}
+
+static uint64_t mono_us(void)
+{
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0u;
+    }
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+
+static int hide_gui_cfg(void)
+{
+    const char *v = getenv("OIPC_VIEW_HIDE_GUI");
+
+    if (v != NULL && strcmp(v, "0") == 0) {
+        return 0;
+    }
+    return 1;
+}
+
+static int silence_ms_cfg(void)
+{
+    const char *v = getenv("OIPC_VIEW_SILENCE_MS");
+    char *end = NULL;
+    long x;
+
+    if (v == NULL || *v == '\0') {
+        return OIPC_VIEW_SILENCE_MS_DEFAULT;
+    }
+    x = strtol(v, &end, 10);
+    if (end == v || *end != '\0' || x < 100 || x > 60000) {
+        return OIPC_VIEW_SILENCE_MS_DEFAULT;
+    }
+    return (int)x;
+}
+
+static int open_listen_socket(int port)
+{
+    int fd;
+    struct sockaddr_in addr;
+
+    fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_UDP);
+    if (fd < 0) {
+        return -1;
+    }
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof addr) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static enum oipc_rtp_codec parse_codec(const char *s)
+{
+    if (s == NULL) {
+        return OIPC_RTP_H265;
+    }
+    if (strcmp(s, "h265") == 0 || strcmp(s, "hevc") == 0) {
+        return OIPC_RTP_H265;
+    }
+    if (strcmp(s, "h264") == 0 || strcmp(s, "avc") == 0) {
+        return OIPC_RTP_H264;
+    }
+    return (enum oipc_rtp_codec)-1;
+}
+
+static void view_shutdown(struct oipc_video *pipe)
+{
+    struct fpvos_video_out *dec;
+
+    if (!pipe) {
+        return;
+    }
+    oipc_video_rtp_flush(pipe);
+    dec = oipc_video_decoder(pipe);
+    if (dec) {
+        fpvos_video_show_ui(dec, 1);
+    }
+    oipc_video_destroy(pipe);
+}
+
+static void usage(const char *prog)
+{
+    fprintf(stderr, "Usage: %s -p <port> -c h265|h264\n", prog);
+}
+
+static int view_poll(struct pollfd *fds, nfds_t nfds, int timeout_ms)
+{
+#ifdef OIPC_VIEW_TEST
+    if (g_test_poll_error) {
+        g_test_poll_error = 0;
+        errno = EIO;
+        return -1;
+    }
+#endif
+    return poll(fds, nfds, timeout_ms);
+}
+
+static ssize_t view_recv(int fd, void *buf, size_t len, int flags)
+{
+#ifdef OIPC_VIEW_TEST
+    if (g_test_recv_error) {
+        g_test_recv_error = 0;
+        errno = EIO;
+        return -1;
+    }
+#endif
+    return recv(fd, buf, len, flags);
+}
+
+static int run_loop(int port, enum oipc_rtp_codec codec)
+{
+    const int silence_ms = silence_ms_cfg();
+    const uint64_t silence_us = (uint64_t)silence_ms * 1000u;
+    struct oipc_video *pipe = NULL;
+    int fd;
+    uint64_t last_rx_us = 0;
+    int had_rx = 0;
+    int exit_code = 0;
+
+    fd = open_listen_socket(port);
+    if (fd < 0) {
+        fprintf(stderr, "oipc_view: bind 127.0.0.1:%d failed: %s\n", port, strerror(errno));
+        return 1;
+    }
+
+    pipe = oipc_video_create(codec, OIPC_VIEW_WIDTH, OIPC_VIEW_HEIGHT, hide_gui_cfg(), 0);
+    if (!pipe) {
+        fprintf(stderr, "oipc_view: video pipeline unavailable\n");
+        close(fd);
+        return 1;
+    }
+
+    while (!g_stop) {
+        struct pollfd pfd = {.fd = fd, .events = POLLIN};
+        int timeout_ms = OIPC_VIEW_POLL_MS;
+        uint64_t now;
+
+        now = mono_us();
+        if (had_rx && last_rx_us > 0u && now > last_rx_us && now - last_rx_us >= silence_us) {
+            oipc_video_rtp_reset(pipe);
+            had_rx = 0;
+            last_rx_us = 0;
+        }
+
+        if (had_rx && last_rx_us > 0u) {
+            uint64_t left = last_rx_us + silence_us - now;
+            if (left < (uint64_t)timeout_ms * 1000u) {
+                timeout_ms = (int)(left / 1000u);
+                if (timeout_ms < 1) {
+                    timeout_ms = 1;
+                }
+            }
+        }
+
+        {
+            int rc = view_poll(&pfd, 1, g_stop ? 0 : timeout_ms);
+            if (rc < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                fprintf(stderr, "oipc_view: poll: %s\n", strerror(errno));
+                exit_code = 1;
+                break;
+            }
+        }
+
+        if (g_stop) {
+            break;
+        }
+
+        if ((pfd.revents & POLLIN) == 0) {
+            continue;
+        }
+
+        while (!g_stop) {
+            uint8_t buf[OIPC_VIEW_RX_BUF];
+            ssize_t n;
+
+            n = view_recv(fd, buf, sizeof buf, MSG_DONTWAIT | MSG_TRUNC);
+            if (n < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
+                }
+                if (errno == EINTR) {
+                    continue;
+                }
+                fprintf(stderr, "oipc_view: recv: %s\n", strerror(errno));
+                exit_code = 1;
+                g_stop = 1;
+                break;
+            }
+            if (n == 0) {
+                break;
+            }
+            if (n > (ssize_t)sizeof buf) {
+                continue;
+            }
+            (void)oipc_video_rtp_input(pipe, buf, (size_t)n);
+            last_rx_us = mono_us();
+            had_rx = 1;
+        }
+    }
+
+    close(fd);
+    view_shutdown(pipe);
+    return exit_code;
+}
+
+int oipc_view_main_entry(int argc, char **argv)
+{
+    int port = 0;
+    enum oipc_rtp_codec codec = OIPC_RTP_H265;
+    int opt;
+
+    g_stop = 0;
+#ifdef OIPC_VIEW_TEST
+    g_test_poll_error = 0;
+    g_test_recv_error = 0;
+#endif
+    optind = 0;
+
+    while ((opt = getopt(argc, argv, "p:c:h")) != -1) {
+        switch (opt) {
+        case 'p': {
+            char *end = NULL;
+            long x = strtol(optarg, &end, 10);
+
+            if (end == optarg || *end != '\0' || x <= 0 || x > 65535) {
+                usage(argv[0]);
+                return 2;
+            }
+            port = (int)x;
+            break;
+        }
+        case 'c': {
+            enum oipc_rtp_codec c = parse_codec(optarg);
+            if ((int)c < 0) {
+                usage(argv[0]);
+                return 2;
+            }
+            codec = c;
+            break;
+        }
+        default:
+            usage(argv[0]);
+            return opt == 'h' ? 0 : 2;
+        }
+    }
+
+    if (port <= 0 || port > 65535) {
+        usage(argv[0]);
+        return 2;
+    }
+
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+
+    return run_loop(port, codec);
+}
+
+#ifndef OIPC_VIEW_TEST
+int main(int argc, char **argv)
+{
+    return oipc_view_main_entry(argc, argv);
+}
+#endif
