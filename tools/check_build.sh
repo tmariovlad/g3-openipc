@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# Report mod ELF size and DT_NEEDED; enforce tinkerglass 3 MiB code budget.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+LIMIT=$((3 * 1024 * 1024))
+ALLOWED_RE='^(libc\.so|libdl\.so|libm\.so|liblog\.so)$'
+
+usage() {
+  echo "usage: $0 --manifest" >&2
+  echo "       $0 [--host] ELF..." >&2
+  exit 2
+}
+
+check_needed() {
+  local elf=$1 host=${2:-0}
+  local bad=0
+  while IFS= read -r lib; do
+    [ -n "$lib" ] || continue
+    printf '%s: NEEDED %s\n' "$elf" "$lib"
+    if [ "$host" = 1 ]; then
+      case "$lib" in
+        libc.so.6|libm.so.6|libdl.so.2|ld-linux-*|ld-musl-*) ;;
+        *)
+          if ! [[ $lib =~ $ALLOWED_RE ]]; then
+            echo "$elf: disallowed NEEDED $lib" >&2
+            bad=1
+          fi
+          ;;
+      esac
+    elif ! [[ $lib =~ $ALLOWED_RE ]]; then
+      echo "$elf: disallowed NEEDED $lib (allowed: libc.so libdl.so libm.so liblog.so)" >&2
+      bad=1
+    fi
+  done < <(readelf -d "$elf" 2>/dev/null | sed -n 's/.*Shared library: \[\([^]]*\)\].*/\1/p')
+  if readelf -d "$elf" 2>/dev/null | grep -q TEXTREL; then
+    echo "$elf: has TEXTREL" >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+manifest_mode() {
+  exec python3 - "$ROOT/mod.json" "$ROOT/docs/device-build.md" <<'PY'
+import json, os, re, sys
+
+mod_path, doc_path = sys.argv[1], sys.argv[2]
+mod = json.load(open(mod_path))
+fetch = mod.get("build", {}).get("fetch", {})
+for name in ("devourer", "libusb"):
+    ent = fetch.get(name)
+    assert ent and re.fullmatch(r"[0-9a-f]{40}", ent.get("commit", "")), (
+        f"build.fetch.{name}.commit must be a 40-char git commit"
+    )
+    assert ent.get("url", "").startswith("https://"), f"build.fetch.{name}.url must be https"
+
+bins = mod["build"]["bins"]
+required = ("openipc_info", "oipc_session", "oipc_rx", "oipc_view", "oipc_usb")
+for b in required:
+    assert b in bins, f"missing build.bins.{b}"
+assert "oipc_onboard" not in bins, "oipc_onboard must not be declared until service/oipc_onboard.c is on main"
+
+usb = bins["oipc_usb"]
+assert usb.get("language") == "cxx", "oipc_usb must be a C++ program"
+assert usb.get("stdlib") == "c++_static", "oipc_usb must use static libc++"
+
+for unit in bins.values():
+    for src in unit["src"]:
+        if "*" in src:
+            continue
+        p = os.path.join(os.path.dirname(mod_path), src)
+        assert os.path.isfile(p), "mod.json names a missing file: " + src
+
+assert os.path.isfile(doc_path), "docs/device-build.md must document NDK limits"
+
+wf = os.path.join(os.path.dirname(mod_path), ".github/workflows/ci.yml")
+if os.path.isfile(wf):
+    text = open(wf).read()
+    assert "release:" not in text or "No release job" in text, "do not add a publishing release job"
+    assert "workflow_dispatch" in text or "pull_request" in text
+
+print("check_build: manifest ok")
+print(f"  binaries: {', '.join(required)}")
+print(f"  devourer: {fetch['devourer']['commit']}")
+print(f"  libusb:   {fetch['libusb']['commit']} ({fetch['libusb'].get('tag', '')})")
+print(f"  budget:   {3 * 1024 * 1024} bytes code (tinkerglass build.ts BUDGET_BYTES)")
+PY
+}
+
+if [ "${1:-}" = "--manifest" ]; then
+  manifest_mode
+  exit 0
+fi
+
+host_mode=0
+if [ "${1:-}" = "--host" ]; then
+  host_mode=1
+  shift
+fi
+
+if [ $# -lt 1 ]; then
+  usage
+fi
+
+total=0
+for elf in "$@"; do
+  if [ ! -f "$elf" ]; then
+    echo "missing: $elf" >&2
+    exit 1
+  fi
+  sz=$(stat -c%s "$elf")
+  total=$((total + sz))
+  printf '%s: %s bytes\n' "$elf" "$sz"
+  check_needed "$elf" "$host_mode"
+done
+
+printf 'total: %s bytes (limit %s)\n' "$total" "$LIMIT"
+if [ "$total" -gt "$LIMIT" ]; then
+  echo "total size exceeds ${LIMIT}-byte release budget" >&2
+  exit 1
+fi
