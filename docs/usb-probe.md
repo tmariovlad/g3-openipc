@@ -9,7 +9,7 @@ and toybox tools. Optional `iw` when present.
 
 ## What it records
 
-For the configured duration (default **120 s**), append-only log lines with:
+For the configured duration (default **120 s**), line-oriented log output with:
 
 - Type-C role sysfs under `typec_usb`: `otg_state`, `otg_state_str`, `attach_state`,
   `vbus_state`
@@ -19,6 +19,7 @@ For the configured duration (default **120 s**), append-only log lines with:
   `operstate` / `type` from `/sys/class/net`
 
 Default log path: `/data/local/tmp/oipc_usb_probe.log` (override with `--log`).
+Each run truncates that file before writing fresh samples.
 
 `iw` output can include MAC addresses and Wi-Fi SSIDs. Redact those lines before
 sharing a log from a public network.
@@ -44,8 +45,10 @@ sh tools/usb_probe.sh --host
 ```
 
 `--host` writes **only** `otg_state` on the external Type-C stack: host value `2`,
-and restores peripheral with write `1` on normal exit, signals, or time limit. See the
-script header for verified vs assumed OTG behaviour.
+and restores peripheral with write `1` on normal exit, signals, or time limit. A
+watchdog process enforces the limit independently; if the main probe hangs, the
+watchdog terminates it and still performs the restore write. See the script header
+for verified vs assumed OTG behaviour.
 
 Options:
 

@@ -2,11 +2,13 @@
 # USB-C OTG host probe for OpenIPC adapter bring-up on DJI Goggles 3 userland.
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
-# Verified (host lane tests with fake sysfs only): read-only sampling; --host
-# writes otg_state only; restore writes peripheral command 1 on exit and TERM
-# (failed restore is logged, flag kept); missing/ambiguous typec_usb roots are
-# refused before detach; detach prints a background PID and the child survives
-# HUP; duration capped by an independent sleep watchdog, not wall-clock date.
+# Verified (host lane tests with fake sysfs only): read-only sampling and tree
+# stability; --host rewrites otg_state to hold host against another writer and
+# writes no other sysfs node; restore writes peripheral command 1 on exit/TERM
+# (failed restore is logged while host-active stays set); missing/ambiguous
+# typec_usb roots are refused before detach; detach prints a background PID and
+# the child survives HUP; an independent watchdog caps host duration, and on a
+# hung iw call it restores peripheral within duration+grace.
 #
 # Assumed (from sibling-model static analysis in project notes, NOT live on G3 1600):
 #   - External Type-C stack exposes .../typec_usb_{0}/typec_usb/{otg_state,...}.
@@ -27,7 +29,8 @@ INTERVAL="${OIPC_PROBE_INTERVAL:-5}"
 IW_LIST_DONE=0
 REMAINING=0
 WATCHDOG_PID=
-DURATION_EXPIRED=0
+WATCHDOG_GRACE="${OIPC_PROBE_WATCHDOG_GRACE:-2}"
+MAIN_PID=$$
 
 OIPC_SYS_CLASS="${OIPC_SYS_CLASS:-/sys/class}"
 OIPC_USB_DEVICES="${OIPC_USB_DEVICES:-/sys/bus/usb/devices}"
@@ -65,6 +68,9 @@ case "$DURATION" in
 esac
 case "$INTERVAL" in
 '' | *[!0-9]*) INTERVAL=5 ;;
+esac
+case "$WATCHDOG_GRACE" in
+'' | *[!0-9]*) WATCHDOG_GRACE=2 ;;
 esac
 
 timestamp() {
@@ -130,19 +136,43 @@ HOST_ACTIVE=0
 
 watchdog_stop() {
 	if [ -n "$WATCHDOG_PID" ]; then
-		kill "$WATCHDOG_PID" 2>/dev/null || true
+		kill -TERM "$WATCHDOG_PID" 2>/dev/null || true
 		wait "$WATCHDOG_PID" 2>/dev/null || true
 		WATCHDOG_PID=
 	fi
 }
 
-on_duration_limit() {
-	DURATION_EXPIRED=1
-}
-
 watchdog_start() {
 	watchdog_stop
-	( sleep "$DURATION" && kill -USR1 "$$" 2>/dev/null ) &
+	if [ "$DURATION" -eq 0 ]; then
+		return
+	fi
+	(
+		wd_limit=$((DURATION + WATCHDOG_GRACE))
+		wd_timer_pid=
+		wd_cleanup() {
+			if [ -n "$wd_timer_pid" ]; then
+				kill "$wd_timer_pid" 2>/dev/null || true
+				wait "$wd_timer_pid" 2>/dev/null || true
+			fi
+			exit 0
+		}
+		trap 'wd_cleanup' INT TERM HUP
+		sleep "$wd_limit" &
+		wd_timer_pid=$!
+		wait "$wd_timer_pid" || exit 0
+		wd_timer_pid=
+		kill -TERM "$MAIN_PID" 2>/dev/null || exit 0
+		kill -KILL "$MAIN_PID" 2>/dev/null || true
+		if [ "$HOST_MODE" -eq 1 ] && [ -n "$TYPEC_USB" ]; then
+			if echo 1 >"$TYPEC_USB/otg_state" 2>/dev/null; then
+				log_msg "watchdog: forced restore otg_state peripheral (write 1)"
+			else
+				log_msg "watchdog: forced restore otg_state peripheral (write 1) failed"
+			fi
+		fi
+		exit 0
+	) &
 	WATCHDOG_PID=$!
 }
 
@@ -276,7 +306,6 @@ fi
 
 TYPEC_USB=$(resolve_typec_usb) || exit 1
 trap 'watchdog_stop; restore_otg' EXIT
-trap 'on_duration_limit' USR1
 trap 'on_term' INT TERM
 
 : >"$LOG" || {
@@ -302,7 +331,7 @@ fi
 REMAINING=$DURATION
 watchdog_start
 
-while [ "$REMAINING" -gt 0 ] && [ "$DURATION_EXPIRED" -eq 0 ]; do
+while [ "$REMAINING" -gt 0 ]; do
 	log_typec
 	log_usb_devices
 	log_wifi_iw
@@ -312,7 +341,6 @@ while [ "$REMAINING" -gt 0 ] && [ "$DURATION_EXPIRED" -eq 0 ]; do
 		sl=$REMAINING
 	fi
 	sleep "$sl" || break
-	[ "$DURATION_EXPIRED" -eq 1 ] && break
 	REMAINING=$((REMAINING - sl))
 done
 

@@ -7,11 +7,15 @@
 #
 # Exact commands exercised (no compiler):
 #   sh -n tools/usb_probe.sh
-#   OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_INTERVAL=1 OIPC_SYS_CLASS=... OIPC_USB_DEVICES=... \
-#     sh tools/usb_probe.sh --duration 1 --log ...
-#   OIPC_PROBE_FOREGROUND=1 ... sh tools/usb_probe.sh --host --duration 1 --log ...
-#   sh tools/usb_probe.sh --duration 3 --log ...   (detach / HUP)
-#   sh tools/usb_probe.sh --duration 1 --log ...   (detach refusal, missing typec)
+#   python3 - "$before" "$after" "$allowed" <<'PY' ... PY
+#   OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_INTERVAL=1 OIPC_SYS_CLASS="$work/sys/class" OIPC_USB_DEVICES="$work/sys/bus/usb/devices" \
+#     sh tools/usb_probe.sh --duration 1 --log "$work/ro.log"
+#   OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_INTERVAL=1 OIPC_SYS_CLASS="$work/sys/class" OIPC_USB_DEVICES="$work/sys/bus/usb/devices" \
+#     sh tools/usb_probe.sh --host --duration 5 --log "$work/host.log"
+#   PATH="$work/fake-bin:$PATH" OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_INTERVAL=1 OIPC_SYS_CLASS="$work/sys/class" OIPC_USB_DEVICES="$work/sys/bus/usb/devices" \
+#     sh tools/usb_probe.sh --host --duration 2 --log "$work/hung_iw.log"
+#   sh tools/usb_probe.sh --duration 5 --log "$work/detach.log"   (detach / HUP)
+#   sh tools/usb_probe.sh --duration 1 --log "$work/miss.log"     (detach refusal, missing typec)
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -25,6 +29,45 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 sh -n tools/usb_probe.sh
+
+assert_tree_changes() {
+	local before="$1"
+	local after="$2"
+	local allowed="${3:-}"
+	python3 - "$before" "$after" "$allowed" <<'PY'
+import hashlib
+import os
+import stat
+import sys
+
+before, after, allowed = sys.argv[1:]
+allowed_set = set(filter(None, allowed.split(",")))
+
+def snapshot(root):
+    out = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        filenames.sort()
+        rel_dir = os.path.relpath(dirpath, root)
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            rel = os.path.normpath(os.path.join(rel_dir, name))
+            if rel == ".":
+                rel = name
+            st = os.lstat(path)
+            with open(path, "rb") as f:
+                out[rel] = (stat.S_IMODE(st.st_mode), hashlib.sha256(f.read()).hexdigest())
+    return out
+
+before_map = snapshot(before)
+after_map = snapshot(after)
+changed = sorted(rel for rel in (set(before_map) | set(after_map)) if before_map.get(rel) != after_map.get(rel))
+unexpected = [rel for rel in changed if rel not in allowed_set]
+if unexpected:
+    print("unexpected sysfs changes: " + ", ".join(unexpected), file=sys.stderr)
+    sys.exit(1)
+PY
+}
 
 setup_sysfs() {
 	local n="${1:-one}"
@@ -57,6 +100,7 @@ export OIPC_USB_DEVICES="$work/sys/bus/usb/devices"
 
 setup_sysfs one
 log_ro="$work/ro.log"
+cp -a "$work/sys" "$work/sys_before_ro"
 $PROBE --duration 1 --log "$log_ro"
 grep -q 'target rtl8812eu' "$log_ro"
 grep -q 'otg_state=3' "$log_ro"
@@ -64,21 +108,36 @@ if ! grep -qE 'iw list begin|net wlan0' "$log_ro"; then
 	echo "expected Wi-Fi section in log" >&2
 	exit 1
 fi
+assert_tree_changes "$work/sys_before_ro" "$work/sys"
 [ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state")" = "3" ]
 
 setup_sysfs one
 log_host="$work/host.log"
+cp -a "$work/sys" "$work/sys_before_host"
 $PROBE --host --duration 5 --log "$log_host" &
 host_pid=$!
-sleep 1
+for _ in $(seq 1 50); do
+	[ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state")" = "2" ] && break
+	sleep 0.1
+done
 [ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state")" = "2" ] || {
 	echo "expected otg_state host (2) while probe runs" >&2
+	exit 1
+}
+echo 1 >"$work/sys/class/typec_usb_0/typec_usb/otg_state"
+for _ in $(seq 1 50); do
+	[ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state")" = "2" ] && break
+	sleep 0.1
+done
+[ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state")" = "2" ] || {
+	echo "expected hold loop to restore host value (2) after external overwrite" >&2
 	exit 1
 }
 wait "$host_pid"
 grep -q 'otg_state before host: 3' "$log_host"
 grep -q 'restore otg_state peripheral' "$log_host"
 [ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state")" = "1" ]
+assert_tree_changes "$work/sys_before_host" "$work/sys" "class/typec_usb_0/typec_usb/otg_state"
 
 setup_sysfs one
 $PROBE --host --duration 30 --log "$work/term.log" &
@@ -108,6 +167,92 @@ grep -q 'signal: restoring otg_state' "$work/term.log"
 	exit 1
 }
 [ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state")" = "1" ]
+
+setup_sysfs one
+$PROBE --host --duration 30 --log "$work/restore_fail.log" &
+rf_pid=$!
+for _ in $(seq 1 50); do
+	[ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state")" = "2" ] && break
+	sleep 0.1
+done
+[ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state")" = "2" ] || {
+	echo "expected otg_state host (2) before forced restore failure" >&2
+	exit 1
+}
+rm "$work/sys/class/typec_usb_0/typec_usb/otg_state"
+mkdir "$work/sys/class/typec_usb_0/typec_usb/otg_state"
+kill -TERM "$rf_pid"
+if wait "$rf_pid"; then
+	rf_status=0
+else
+	rf_status=$?
+fi
+[ "$rf_status" -eq 143 ] || {
+	echo "expected exit 143 after TERM in restore-failure case, got $rf_status" >&2
+	exit 1
+}
+rf_errors="$(grep -c 'error: restore otg_state peripheral (write 1) failed' "$work/restore_fail.log" || true)"
+[ "$rf_errors" -ge 2 ] || {
+	echo "expected repeated restore failure logs to prove host-active flag is kept" >&2
+	exit 1
+}
+[ -d "$work/sys/class/typec_usb_0/typec_usb/otg_state" ] || {
+	echo "expected forced restore failure setup to persist" >&2
+	exit 1
+}
+
+setup_sysfs one
+mkdir -p "$work/fake-bin"
+cat >"$work/fake-bin/iw" <<'EOF'
+#!/bin/sh
+sleep 999
+EOF
+chmod +x "$work/fake-bin/iw"
+PATH="$work/fake-bin:$PATH" $PROBE --host --duration 2 --log "$work/hung_iw.log" &
+hung_pid=$!
+for _ in $(seq 1 50); do
+	[ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state")" = "2" ] && break
+	sleep 0.1
+done
+[ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state")" = "2" ] || {
+	echo "expected otg_state host (2) before hung iw watchdog test" >&2
+	exit 1
+}
+restored=0
+for _ in $(seq 1 80); do
+	if [ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state" 2>/dev/null || echo -)" = "1" ]; then
+		restored=1
+		break
+	fi
+	sleep 0.1
+done
+[ "$restored" -eq 1 ] || {
+	echo "watchdog did not force otg_state restore within duration+grace" >&2
+	exit 1
+}
+for _ in $(seq 1 40); do
+	if ! kill -0 "$hung_pid" 2>/dev/null; then
+		break
+	fi
+	sleep 0.1
+done
+if kill -0 "$hung_pid" 2>/dev/null; then
+	echo "hung iw probe still running after watchdog window" >&2
+	exit 1
+fi
+if wait "$hung_pid"; then
+	hung_status=0
+else
+	hung_status=$?
+fi
+case "$hung_status" in
+0 | 137 | 143) ;;
+*)
+	echo "unexpected exit status in hung iw watchdog test: $hung_status" >&2
+	exit 1
+	;;
+esac
+grep -q 'watchdog: forced restore otg_state peripheral (write 1)' "$work/hung_iw.log"
 
 unset OIPC_TYPEC_USB
 setup_sysfs two
