@@ -57,7 +57,7 @@ def main() -> int:
         fh.write(b"ORTP")
         fh.write(struct.pack(">II", 1, 6))
 
-        # Case 0: numpy reorder — three fragments of one P-frame, permuted.
+        # Case 0: numpy reorder — IDR then a two-packet P picture, permuted.
         pkts_ordered = [
             rtp_packet(0, 100, True, idr),
             rtp_packet(1, 200, False, p1),

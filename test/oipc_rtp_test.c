@@ -899,19 +899,31 @@ static void test_h264_join_mid_idr_slice(void)
     expect(sink.got && sink.keyframe, "mid idr reset key");
 
     sink_reset_capture(&sink);
-    n = make_rtp(rtp, 13, 12, 1, idr_s0, sizeof idr_s0);
-    expect(oipc_rtp_input(r, rtp, n) == 0, "mid idr anchor");
-    expect(sink.got, "mid idr anchor out");
+    n = make_rtp(rtp, 1000, 20, 1, idr_s1, sizeof idr_s1);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "mid idr gap skip");
+    expect(!sink.got, "mid idr gap no au");
+    n = make_rtp(rtp, 1001, 21, 0, idr_s0, sizeof idr_s0);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "mid idr anchor s0");
+    n = make_rtp(rtp, 1002, 21, 1, idr_s1, sizeof idr_s1);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "mid idr anchor s1");
+    expect(sink.got && sink.keyframe, "mid idr anchor key");
+    expect(memcmp(sink.data, exp_au, exp_len) == 0, "mid idr anchor bytes");
 
     sink_reset_capture(&sink);
-    n = make_rtp(rtp, 100, 21, 1, idr_s1, sizeof idr_s1);
+    static const uint8_t p_confirm[] = {0x41, 0x9a, 0x11};
+    n = make_rtp(rtp, 100, 30, 1, idr_s1, sizeof idr_s1);
     expect(oipc_rtp_input(r, rtp, n) == 0, "mid idr restart probe");
     expect(!sink.got, "mid idr restart probe drop");
-    n = make_rtp(rtp, 101, 22, 0, idr_s0, sizeof idr_s0);
+    n = make_rtp(rtp, 101, 31, 1, p_confirm, sizeof p_confirm);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "mid idr restart confirm p");
+    expect(sink.au_count == 0, "mid idr restart no bad au");
+    n = make_rtp(rtp, 102, 32, 0, idr_s0, sizeof idr_s0);
     expect(oipc_rtp_input(r, rtp, n) == 0, "mid idr restart s0");
-    n = make_rtp(rtp, 102, 22, 1, idr_s1, sizeof idr_s1);
+    n = make_rtp(rtp, 103, 32, 1, idr_s1, sizeof idr_s1);
     expect(oipc_rtp_input(r, rtp, n) == 0, "mid idr restart s1");
     expect(sink.got && sink.keyframe, "mid idr restart key");
+    expect(sink.au_count == 1, "mid idr restart one au");
+    expect(memcmp(sink.data, exp_au, exp_len) == 0, "mid idr restart bytes");
 
     oipc_rtp_destroy(r);
     sink_free(&sink);
@@ -922,6 +934,17 @@ static void test_h265_join_mid_idr_slice(void)
     static const uint8_t idr_s0[] = {0x26, 0x01, 0x80, 0x10};
     static const uint8_t idr_s1[] = {0x26, 0x01, 0x10, 0x20};
     uint8_t rtp[64];
+    uint8_t exp_au[32];
+    size_t exp_len = 0;
+    memcpy(exp_au + exp_len, annexb, 4);
+    exp_len += 4;
+    memcpy(exp_au + exp_len, idr_s0, sizeof idr_s0);
+    exp_len += sizeof idr_s0;
+    memcpy(exp_au + exp_len, annexb, 4);
+    exp_len += 4;
+    memcpy(exp_au + exp_len, idr_s1, sizeof idr_s1);
+    exp_len += sizeof idr_s1;
+
     au_sink sink = {0};
     struct oipc_rtp *r = oipc_rtp_create(&(struct oipc_rtp_cfg){
         .codec = OIPC_RTP_H265,
@@ -940,6 +963,7 @@ static void test_h265_join_mid_idr_slice(void)
     n = make_rtp(rtp, 2, 2, 1, idr_s1, sizeof idr_s1);
     expect(oipc_rtp_input(r, rtp, n) == 0, "265 mid idr s1");
     expect(sink.got && sink.keyframe, "265 mid idr full");
+    expect(memcmp(sink.data, exp_au, exp_len) == 0, "265 mid idr full bytes");
 
     sink_reset_capture(&sink);
     oipc_rtp_reset(r);
@@ -951,15 +975,31 @@ static void test_h265_join_mid_idr_slice(void)
     expect(sink.got && sink.keyframe, "265 mid reset key");
 
     sink_reset_capture(&sink);
-    n = make_rtp(rtp, 2000, 20, 1, idr_s0, sizeof idr_s0);
-    expect(oipc_rtp_input(r, rtp, n) == 0, "265 mid restart anchor");
+    n = make_rtp(rtp, 1000, 20, 1, idr_s1, sizeof idr_s1);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "265 mid gap skip");
+    expect(!sink.got, "265 mid gap no au");
+    n = make_rtp(rtp, 1001, 21, 0, idr_s0, sizeof idr_s0);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "265 mid anchor s0");
+    n = make_rtp(rtp, 1002, 21, 1, idr_s1, sizeof idr_s1);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "265 mid anchor s1");
+    expect(sink.got && sink.keyframe, "265 mid anchor key");
+    expect(memcmp(sink.data, exp_au, exp_len) == 0, "265 mid anchor bytes");
+
     sink_reset_capture(&sink);
-    n = make_rtp(rtp, 100, 21, 1, idr_s1, sizeof idr_s1);
+    static const uint8_t p265[] = {0x02, 0x01, 0x30};
+    n = make_rtp(rtp, 100, 30, 1, idr_s1, sizeof idr_s1);
     expect(oipc_rtp_input(r, rtp, n) == 0, "265 mid restart probe");
-    expect(!sink.got, "265 mid restart drop");
-    n = make_rtp(rtp, 101, 22, 1, idr_s0, sizeof idr_s0);
-    expect(oipc_rtp_input(r, rtp, n) == 0, "265 mid restart key pkt");
+    expect(!sink.got, "265 mid restart probe drop");
+    n = make_rtp(rtp, 101, 31, 1, p265, sizeof p265);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "265 mid restart confirm p");
+    expect(sink.au_count == 0, "265 mid restart no bad au");
+    n = make_rtp(rtp, 102, 32, 0, idr_s0, sizeof idr_s0);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "265 mid restart s0");
+    n = make_rtp(rtp, 103, 32, 1, idr_s1, sizeof idr_s1);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "265 mid restart s1");
     expect(sink.got && sink.keyframe, "265 mid restart key");
+    expect(sink.au_count == 1, "265 mid restart one au");
+    expect(memcmp(sink.data, exp_au, exp_len) == 0, "265 mid restart bytes");
 
     oipc_rtp_destroy(r);
     sink_free(&sink);
