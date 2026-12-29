@@ -21,12 +21,12 @@
 #   OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_INTERVAL=0 ... sh tools/usb_probe.sh --duration 1 --log "$work/zero_int.log"
 #   OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_INTERVAL=1 OIPC_PROBE_WATCHDOG_GRACE=1 ... sh tools/usb_probe.sh --host --duration 2 --log "$work/sigkill.log" (then kill -9)
 #   OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_TEST_HANG=1 OIPC_PROBE_INTERVAL=1 OIPC_PROBE_WATCHDOG_GRACE=1 ... sh tools/usb_probe.sh --host --duration 2 --log "$work/watchdog_live.log"
-#   OIPC_PROBE_TEST_READ_SLEEP=5 OIPC_PROBE_HOLD_INTERVAL=1 OIPC_PROBE_WATCHDOG_GRACE=1 ... sh tools/usb_probe.sh --host --duration 1 --log "$work/hold_stall.log"
+#   OIPC_PROBE_TEST_HANG=1 OIPC_PROBE_TEST_HOLD_SLEEP=8 OIPC_PROBE_TEST_HOLD_MARK="$work/hold_stall.mark" OIPC_PROBE_HOLD_INTERVAL=1 OIPC_PROBE_WATCHDOG_GRACE=1 ... sh tools/usb_probe.sh --host --duration 4 --log "$work/hold_stall.log"
 #   sh tools/usb_probe.sh --duration 5 --log "$work/detach.log"   (detach / HUP)
 #   sh tools/usb_probe.sh --duration 1 --log "$work/miss.log"     (detach refusal, missing typec)
 set -euo pipefail
 
-unset OIPC_PROBE_TEST_HANG OIPC_PROBE_TEST_PROC_START_PID OIPC_PROBE_OTG_READ OIPC_PROBE_TEST_READ_SLEEP
+unset OIPC_PROBE_TEST_HANG OIPC_PROBE_TEST_PROC_START_PID OIPC_PROBE_OTG_READ OIPC_PROBE_TEST_HOLD_SLEEP OIPC_PROBE_TEST_HOLD_MARK
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
@@ -435,15 +435,46 @@ grep -q 'watchdog: forced restore otg_state peripheral (write 1)' "$work/sigkill
 unset OIPC_PROBE_WATCHDOG_GRACE
 
 setup_sysfs one
-export OIPC_PROBE_TEST_READ_SLEEP=5
+export OIPC_PROBE_TEST_HANG=1
+export OIPC_PROBE_TEST_HOLD_SLEEP=8
+export OIPC_PROBE_TEST_HOLD_MARK="$work/hold_stall.mark"
 export OIPC_PROBE_WATCHDOG_GRACE=1
 export OIPC_PROBE_HOLD_INTERVAL=1
-$PROBE --host --duration 1 --log "$work/hold_stall.log" &
+$PROBE --host --duration 4 --log "$work/hold_stall.log" &
 hold_stall_pid=$!
+for _ in $(seq 1 50); do
+	[ -f "$work/hold_stall.log.holderpid" ] && break
+	sleep 0.1
+done
+[ -f "$work/hold_stall.log.holderpid" ] || {
+	echo "expected holder pid file in stalled-holder watchdog test" >&2
+	exit 1
+}
+holder_pid="$(cat "$work/hold_stall.log.holderpid" 2>/dev/null || true)"
+case "$holder_pid" in
+'' | *[!0-9]*)
+	echo "expected numeric holder pid in stalled-holder watchdog test" >&2
+	exit 1
+	;;
+esac
+kill -0 "$holder_pid" 2>/dev/null || {
+	echo "expected holder process to be running in stalled-holder watchdog test" >&2
+	exit 1
+}
+for _ in $(seq 1 80); do
+	[ -f "$work/hold_stall.mark" ] && break
+	sleep 0.1
+done
+[ -f "$work/hold_stall.mark" ] || {
+	echo "expected holder to enter stall hook before watchdog fired" >&2
+	exit 1
+}
 hold_stall_restored=0
+hold_stall_restored_while_stalled=0
 for _ in $(seq 1 80); do
 	if [ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state" 2>/dev/null || echo -)" = "1" ]; then
 		hold_stall_restored=1
+		[ -f "$work/hold_stall.mark" ] && hold_stall_restored_while_stalled=1
 		break
 	fi
 	sleep 0.1
@@ -452,21 +483,22 @@ done
 	echo "watchdog did not restore otg_state before stalled holder hold completed" >&2
 	exit 1
 }
+[ "$hold_stall_restored_while_stalled" -eq 1 ] || {
+	echo "watchdog restored otg_state without evidence of holder stall in progress" >&2
+	exit 1
+}
 sleep 6
 [ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state")" = "1" ] || {
 	echo "stalled holder rewrote otg_state to host after watchdog restore" >&2
 	exit 1
 }
-if ! wait "$hold_stall_pid"; then
-	hold_stall_status=$?
-else
-	hold_stall_status=0
-fi
-[ "$hold_stall_status" -eq 0 ] || {
-	echo "expected stalled-holder probe normal exit 0, got $hold_stall_status" >&2
+hold_stall_status=0
+wait "$hold_stall_pid" || hold_stall_status=$?
+[ "$hold_stall_status" -eq 137 ] || {
+	echo "expected watchdog to SIGKILL stalled-holder probe main process (exit 137), got $hold_stall_status" >&2
 	exit 1
 }
-unset OIPC_PROBE_TEST_READ_SLEEP OIPC_PROBE_WATCHDOG_GRACE
+unset OIPC_PROBE_TEST_HANG OIPC_PROBE_TEST_HOLD_SLEEP OIPC_PROBE_TEST_HOLD_MARK OIPC_PROBE_WATCHDOG_GRACE
 
 if $PROBE --host --duration 0 --log "$work/host_zero.log" 2>"$work/host_zero.err"; then
 	echo "expected failure for --host with --duration 0" >&2

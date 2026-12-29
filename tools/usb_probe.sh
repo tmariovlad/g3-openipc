@@ -478,6 +478,17 @@ holder_start() {
 				return 1
 			fi
 			_before=$(read_otg_state)
+			# Test-only hook: stall holder between read and write without
+			# delaying the main process read path.
+			if [ -n "${OIPC_PROBE_TEST_HOLD_SLEEP:-}" ]; then
+				if [ -n "${OIPC_PROBE_TEST_HOLD_MARK:-}" ]; then
+					: >"$OIPC_PROBE_TEST_HOLD_MARK"
+				fi
+				sleep "$OIPC_PROBE_TEST_HOLD_SLEEP" 2>/dev/null || sleep "$OIPC_PROBE_TEST_HOLD_SLEEP" || true
+				if [ -n "${OIPC_PROBE_TEST_HOLD_MARK:-}" ]; then
+					rm -f "$OIPC_PROBE_TEST_HOLD_MARK"
+				fi
+			fi
 			_hold_drift_msg=
 			if [ -n "$_hold_last" ] && [ "$_before" != "$_hold_last" ]; then
 				_hold_drift_msg="host hold: otg_state read $_before drifted from post-write $_hold_last, rewrote 2"
