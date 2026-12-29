@@ -9,7 +9,7 @@
   "name": "OpenIPC",
   "version": "0.1.0",
   "summary": "Receive OpenIPC (wfb-ng) video on DJI Goggles 3 with a USB Wi-Fi adapter.",
-  "description": "Work in progress. Parts are tested on a PC only; nothing has been built for or run on goggles yet. Two receive paths (USB RTL8812EU or onboard radio) feed one wfb-ng decryptor and RTP player.",
+  "description": "Work in progress. Host tests compile the C stack only; nothing has been built for or run on goggles yet. USB oipc_usb (C++, devourer) is not in build.bins because stock tinkerglass cannot produce it yet. The onboard radio path (oipc_onboard) is not ported or built yet. When both exist, they will feed one wfb-ng decryptor (oipc_rx) and RTP player (oipc_view).",
   "authors": [
     {
       "name": "wdunn001",
@@ -74,22 +74,6 @@
         ],
         "include": ["include"],
         "libs": ["dl", "m"]
-      },
-      "oipc_usb": {
-        "language": "cxx",
-        "stdlib": "c++_static",
-        "src": [
-          "usb/oipc_usb.cpp",
-          "usb/oipc_usb_devourer.cpp",
-          "usb/oipc_usb_runner.c",
-          "usb/oipc_usb_opts.c",
-          "usb/oipc_usb_wire.c",
-          "usb/oipc_usb_fwd.c",
-          "usb/oipc_usb_meta.c",
-          "usb/oipc_usb_pkt.c",
-          "service/oipc_wire.c"
-        ],
-        "include": ["include", "usb"]
       }
     }
   }

@@ -15,7 +15,11 @@ usage() {
 
 check_needed() {
   local elf=$1 host=${2:-0}
-  local bad=0
+  local bad=0 out
+  if ! out="$(readelf -d "$elf" 2>&1)"; then
+    echo "$elf: readelf failed: $out" >&2
+    return 1
+  fi
   while IFS= read -r lib; do
     [ -n "$lib" ] || continue
     printf '%s: NEEDED %s\n' "$elf" "$lib"
@@ -33,8 +37,8 @@ check_needed() {
       echo "$elf: disallowed NEEDED $lib (allowed: libc.so libdl.so libm.so liblog.so)" >&2
       bad=1
     fi
-  done < <(readelf -d "$elf" 2>/dev/null | sed -n 's/.*Shared library: \[\([^]]*\)\].*/\1/p')
-  if readelf -d "$elf" 2>/dev/null | grep -q TEXTREL; then
+  done < <(printf '%s\n' "$out" | sed -n 's/.*Shared library: \[\([^]]*\)\].*/\1/p')
+  if printf '%s\n' "$out" | grep -q TEXTREL; then
     echo "$elf: has TEXTREL" >&2
     bad=1
   fi
@@ -56,14 +60,24 @@ for name in ("devourer", "libusb"):
     assert ent.get("url", "").startswith("https://"), f"build.fetch.{name}.url must be https"
 
 bins = mod["build"]["bins"]
-required = ("openipc_info", "oipc_session", "oipc_rx", "oipc_view", "oipc_usb")
+required = ("openipc_info", "oipc_session", "oipc_rx", "oipc_view")
 for b in required:
     assert b in bins, f"missing build.bins.{b}"
+
+assert "oipc_usb" not in bins, (
+    "oipc_usb must not be in build.bins: stock tinkerglass eb2565f9 compiles C only "
+    "(see docs/device-build.md); declaring it breaks ./tg dev pack in CI"
+)
 assert "oipc_onboard" not in bins, "oipc_onboard must not be declared until service/oipc_onboard.c is on main"
 
-usb = bins["oipc_usb"]
-assert usb.get("language") == "cxx", "oipc_usb must be a C++ program"
-assert usb.get("stdlib") == "c++_static", "oipc_usb must use static libc++"
+if "oipc_usb" in bins:
+    for src in bins["oipc_usb"]["src"]:
+        if "*" in src:
+            continue
+        assert src.startswith("usb/"), f"oipc_usb source must be under usb/: {src}"
+
+desc = mod.get("description", "")
+assert "onboard" in desc.lower(), "description must mention onboard path status"
 
 for unit in bins.values():
     for src in unit["src"]:
@@ -73,11 +87,13 @@ for unit in bins.values():
         assert os.path.isfile(p), "mod.json names a missing file: " + src
 
 assert os.path.isfile(doc_path), "docs/device-build.md must document NDK limits"
+doc = open(doc_path).read()
+assert "oipc_usb" in doc and "cannot" in doc.lower(), "device-build.md must state oipc_usb limits"
 
 wf = os.path.join(os.path.dirname(mod_path), ".github/workflows/ci.yml")
 if os.path.isfile(wf):
     text = open(wf).read()
-    assert "release:" not in text or "No release job" in text, "do not add a publishing release job"
+    assert not re.search(r"^\s+release:\s*$", text, re.M), "do not add a publishing release job"
     assert "workflow_dispatch" in text or "pull_request" in text
 
 print("check_build: manifest ok")

@@ -18,8 +18,14 @@ fetched at the pinned commit in `mod.json`, embedding Realtek firmware), and nee
 plus a **static libusb** built from the pinned libusb commit. That stays a separate program from
 AGPL/GPL-3.0 code (`AGENTS.md`).
 
+**Do not list `oipc_usb` in `build.bins` until the builder grows C++/fetch support.** With eb2565f9,
+`tg dev pack` compiles every bin as C (`-std=gnu11`); a `.cpp` entry fails the whole mod build,
+including the C binaries CI expects to compile.
+
 The C binaries (`oipc_session`, `oipc_rx`, `oipc_view`, `openipc_info`) match what the builder
 already supports; they still need an NDK build to verify size, `NEEDED`, and on-device behaviour.
+Sources for the future USB program live under `usb/` only (never link GPL-3.0 `service/oipc_wire.c`
+into devourer).
 
 ## `build.fetch` (not implemented in the builder)
 
