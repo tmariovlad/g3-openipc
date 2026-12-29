@@ -56,6 +56,8 @@ struct oipc_rtp {
     uint8_t ps_slot[3][OIPC_RTP_PS_MAX / 3u + 1u];
 
     int wait_keyframe;
+    /* After join, reset or sender resync: require first VCL slice before key emit. */
+    int strict_key_slice;
     int ts_span_gap;
     int fu_active;
     uint8_t fu_hdr[2];
@@ -215,6 +217,60 @@ static int h265_is_ps(int type) { return type == 32 || type == 33 || type == 34;
 static int h264_is_key_nal(int type) { return type == 5; }
 
 static int h265_is_key_nal(int type) { return type >= 16 && type <= 23; }
+
+static int h264_is_vcl(int type) { return type >= 1 && type <= 5; }
+
+static int h265_is_vcl(int type) { return type <= 31; }
+
+static int nal_first_vcl_slice_ok(enum oipc_rtp_codec codec, const uint8_t *nal, size_t len)
+{
+    if (codec == OIPC_RTP_H264) {
+        int t = h264_nal_type(nal, len);
+        if (!h264_is_vcl(t)) {
+            return 0;
+        }
+        if (len < 2u) {
+            return 0;
+        }
+        return (nal[1] & 0x80u) != 0u;
+    }
+    int t = h265_nal_type(nal, len);
+    if (!h265_is_vcl(t)) {
+        return 0;
+    }
+    if (len < 3u) {
+        return 0;
+    }
+    return (nal[2] & 0x80u) != 0u;
+}
+
+static int au_first_vcl_slice_ok(const struct oipc_rtp *r)
+{
+    const uint8_t *au = r->au;
+    size_t len = r->au_len;
+    size_t i = 0;
+    while (i + OIPC_ANNEXB_LEN < len) {
+        if (memcmp(au + i, oipc_annexb, OIPC_ANNEXB_LEN) != 0) {
+            i++;
+            continue;
+        }
+        i += OIPC_ANNEXB_LEN;
+        if (i >= len) {
+            break;
+        }
+        int is_vcl;
+        if (r->codec == OIPC_RTP_H264) {
+            is_vcl = h264_is_vcl(h264_nal_type(au + i, len - i));
+        } else {
+            is_vcl = h265_is_vcl(h265_nal_type(au + i, len - i));
+        }
+        if (is_vcl) {
+            return nal_first_vcl_slice_ok(r->codec, au + i, len - i);
+        }
+        i += r->codec == OIPC_RTP_H264 ? 1u : 2u;
+    }
+    return 0;
+}
 
 static int au_has_h264_ps(const uint8_t *au, size_t len)
 {
@@ -561,6 +617,10 @@ static void emit_au(struct oipc_rtp *r, int keyframe, int damaged)
     if (r->wait_keyframe && !keyframe) {
         return;
     }
+    if (keyframe && r->strict_key_slice && !au_first_vcl_slice_ok(r)) {
+        r->wait_keyframe = 1;
+        return;
+    }
 
     const uint8_t *out = r->au;
     size_t out_len = r->au_len;
@@ -599,6 +659,9 @@ static void emit_au(struct oipc_rtp *r, int keyframe, int damaged)
     }
 
     r->wait_keyframe = 0;
+    if (keyframe) {
+        r->strict_key_slice = 0;
+    }
     if (r->on_access_unit) {
         r->on_access_unit(r->on_ctx, out, out_len, keyframe);
     }
@@ -796,6 +859,7 @@ static void restart_resync_at(struct oipc_rtp *r, const uint8_t *pkt, size_t len
     r->pending_gap = 0;
     r->next_seq = rtp_seq(pkt);
     r->wait_keyframe = 1;
+    r->strict_key_slice = 1;
     process_rtp(r, pkt, len);
     r->next_seq = seq_after(r->next_seq);
     reorder_drain(r);
@@ -879,6 +943,7 @@ struct oipc_rtp *oipc_rtp_create(const struct oipc_rtp_cfg *cfg)
         return NULL;
     }
     r->wait_keyframe = 1;
+    r->strict_key_slice = 1;
     return r;
 }
 
@@ -901,6 +966,7 @@ void oipc_rtp_reset(struct oipc_rtp *rtp)
     rtp->reorder_count = 0;
     rtp->have_seq = 0;
     rtp->wait_keyframe = 1;
+    rtp->strict_key_slice = 1;
     rtp->fu_active = 0;
     rtp->pending_gap = 0;
     rtp->ts_span_gap = 0;

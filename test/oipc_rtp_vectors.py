@@ -93,8 +93,9 @@ def main() -> int:
         )
 
         # Case 2: H.264 FU-A over 4 KiB.
-        h264_body = bytes((i & 0xFF) for i in range(5000))
-        h264_nal = bytes([0x65]) + h264_body
+        h264_body = bytearray((i & 0xFF) for i in range(5000))
+        h264_body[0] = 0x80
+        h264_nal = bytes([0x65]) + bytes(h264_body)
         write_case(
             fh,
             0,
@@ -108,8 +109,9 @@ def main() -> int:
         )
 
         # Case 3: H.265 FU over 4 KiB.
-        h265_body = bytes(((i * 3) & 0xFF) for i in range(5000))
-        h265_nal = bytes([0x26, 0x01]) + h265_body
+        h265_body = bytearray(((i * 3) & 0xFF) for i in range(5000))
+        h265_body[0] = 0x80
+        h265_nal = bytes([0x26, 0x01]) + bytes(h265_body)
         write_case(
             fh,
             1,
@@ -143,7 +145,7 @@ def main() -> int:
 
         # Case 5: lose one packet, keep a keyframe inside the reorder window,
         # then send >64 more packets so old full-window skipping would discard it.
-        idr_mid = bytes([0x65, 0x77, 0x88])
+        idr_mid = bytes([0x65, 0xf7, 0x88])
         tail = bytes([0x41, 0x20, 94])
         pkts = [rtp_packet(0, 1, True, idr)]  # seq 1 intentionally missing
         for seq in range(2, 95):

@@ -213,7 +213,7 @@ static void test_h264_stap_a(void)
 
 static void test_h264_fu_a(void)
 {
-    static const uint8_t idr[] = {0x65, 0x10, 0x20, 0x30, 0x40, 0x50};
+    static const uint8_t idr[] = {0x65, 0x90, 0x20, 0x30, 0x40, 0x50};
     uint8_t fu1[32];
     uint8_t fu2[32];
     fu1[0] = 0x7c;
@@ -246,7 +246,7 @@ static void test_h264_fu_a(void)
 
 static void test_h264_loss_waits_for_key(void)
 {
-    static const uint8_t idr[] = {0x65, 0x01, 0x02};
+    static const uint8_t idr[] = {0x65, 0x81, 0x02};
     static const uint8_t p1[] = {0x41, 0x9a, 0x10};
     static const uint8_t p2[] = {0x41, 0x9a, 0x20};
     static const uint8_t p3[] = {0x41, 0x9a, 0x30};
@@ -321,7 +321,7 @@ static void test_h264_reorder(void)
 
 static void test_malformed(void)
 {
-    static const uint8_t idr[] = {0x65, 0x01, 0x02};
+    static const uint8_t idr[] = {0x65, 0x81, 0x02};
     uint8_t rtp[64];
     au_sink sink = {0};
     struct oipc_rtp *r = oipc_rtp_create(&(struct oipc_rtp_cfg){
@@ -472,6 +472,7 @@ static void test_h264_large_fu(void)
     for (size_t i = 0; i < body_len; i++) {
         body[i] = (uint8_t)(i & 0xffu);
     }
+    body[0] = 0x80;
     nal[0] = 0x65;
     memcpy(nal + 1, body, body_len);
     memcpy(exp, annexb, 4);
@@ -531,6 +532,7 @@ static void test_h265_large_fu(void)
     for (size_t i = 0; i < body_len; i++) {
         body[i] = (uint8_t)((i * 3u) & 0xffu);
     }
+    body[0] = 0x80;
     nal[0] = 0x26;
     nal[1] = 0x01;
     memcpy(nal + 2, body, body_len);
@@ -601,7 +603,7 @@ static void test_flush_completes_frame(void)
 
 static void test_padding_ignored(void)
 {
-    static const uint8_t idr[] = {0x65, 0x11, 0x22};
+    static const uint8_t idr[] = {0x65, 0x91, 0x22};
     uint8_t rtp[128];
     au_sink sink = {0};
     struct oipc_rtp *r = oipc_rtp_create(&(struct oipc_rtp_cfg){
@@ -652,7 +654,7 @@ static void test_reorder_across_timestamps(void)
 
 static void test_sender_restart(void)
 {
-    static const uint8_t idr[] = {0x65, 0x33, 0x44};
+    static const uint8_t idr[] = {0x65, 0xb3, 0x44};
     static const uint8_t p[] = {0x41, 0x55, 0x66};
     uint8_t rtp[64];
     au_sink sink = {0};
@@ -680,7 +682,7 @@ static void test_sender_restart(void)
 
 static void test_stale_packet_ignored(void)
 {
-    static const uint8_t idr[] = {0x65, 0x33, 0x44};
+    static const uint8_t idr[] = {0x65, 0xb3, 0x44};
     static const uint8_t p1[] = {0x41, 0x10, 0x01};
     static const uint8_t p2[] = {0x41, 0x10, 0x02};
     static const uint8_t stale_key[] = {0x65, 0xfe, 0xed};
@@ -719,7 +721,7 @@ static void test_ps_bytes_with_startcode_pattern(void)
     /* SPS body contains bytes that look like an Annex-B start code prefix. */
     static const uint8_t sps[] = {0x67, 0x42, 0x00, 0x00, 0x00, 0x00, 0x01, 0x55};
     static const uint8_t pps[] = {0x68, 0xce, 0x38, 0x80};
-    static const uint8_t idr[] = {0x65, 0x01, 0x02};
+    static const uint8_t idr[] = {0x65, 0x81, 0x02};
     uint8_t rtp[96];
     au_sink sink = {0};
     struct oipc_rtp *r = oipc_rtp_create(&(struct oipc_rtp_cfg){
@@ -744,7 +746,7 @@ static void test_ps_bytes_with_startcode_pattern(void)
 
 static void test_flush_with_reorder_buffer(void)
 {
-    static const uint8_t idr[] = {0x65, 0x01, 0x02};
+    static const uint8_t idr[] = {0x65, 0x81, 0x02};
     static const uint8_t p1[] = {0x41, 0xaa, 0x01};
     static const uint8_t p3[] = {0x41, 0xaa, 0x03};
     uint8_t rtp[64];
@@ -777,7 +779,7 @@ static void test_flush_with_reorder_buffer(void)
 
 static void test_restart_with_open_frame(void)
 {
-    static const uint8_t idr[] = {0x65, 0x44, 0x55};
+    static const uint8_t idr[] = {0x65, 0xc4, 0x55};
     static const uint8_t p[] = {0x41, 0x66, 0x77};
     uint8_t rtp[64];
     au_sink sink = {0};
@@ -808,7 +810,7 @@ static void test_restart_with_open_frame(void)
 
 static void test_ts_gap_marks_next_picture(void)
 {
-    static const uint8_t idr[] = {0x26, 0x01, 0x11, 0x22};
+    static const uint8_t idr[] = {0x26, 0x01, 0x80, 0x22};
     static const uint8_t a_end[] = {0x02, 0x01, 0xaa};
     static const uint8_t b_body[] = {0x26, 0x01, 0x33, 0x44};
     uint8_t rtp[64];
@@ -841,6 +843,128 @@ static void test_ts_gap_marks_next_picture(void)
     sink_free(&sink);
 }
 
+static void test_h264_join_mid_idr_slice(void)
+{
+    static const uint8_t idr_s0[] = {0x65, 0x88, 0x01, 0x02};
+    static const uint8_t idr_s1[] = {0x65, 0x08, 0x03, 0x04};
+    uint8_t rtp[64];
+    uint8_t exp_au[32];
+    size_t exp_len = 0;
+    memcpy(exp_au + exp_len, annexb, 4);
+    exp_len += 4;
+    memcpy(exp_au + exp_len, idr_s0, sizeof idr_s0);
+    exp_len += sizeof idr_s0;
+    memcpy(exp_au + exp_len, annexb, 4);
+    exp_len += 4;
+    memcpy(exp_au + exp_len, idr_s1, sizeof idr_s1);
+    exp_len += sizeof idr_s1;
+
+    au_sink sink = {0};
+    struct oipc_rtp *r = oipc_rtp_create(&(struct oipc_rtp_cfg){
+        .codec = OIPC_RTP_H264,
+        .on_access_unit = on_au,
+        .on_ctx = &sink,
+    });
+    size_t n;
+
+    n = make_rtp(rtp, 0, 1, 1, idr_s1, sizeof idr_s1);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "mid idr join");
+    expect(!sink.got, "mid idr join drop");
+    expect(sink.au_count == 0, "mid idr join count");
+
+    n = make_rtp(rtp, 1, 2, 0, idr_s0, sizeof idr_s0);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "mid idr s0");
+    n = make_rtp(rtp, 2, 2, 1, idr_s1, sizeof idr_s1);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "mid idr s1");
+    expect(sink.got && sink.keyframe, "mid idr full key");
+    expect(sink.len == exp_len, "mid idr full len");
+    expect(memcmp(sink.data, exp_au, exp_len) == 0, "mid idr full bytes");
+
+    sink_reset_capture(&sink);
+    static const uint8_t p[] = {0x41, 0x9a, 0x11};
+    n = make_rtp(rtp, 3, 3, 1, p, sizeof p);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "mid idr p after");
+    expect(sink.got && !sink.keyframe, "mid idr p passes");
+
+    sink_reset_capture(&sink);
+    oipc_rtp_reset(r);
+    n = make_rtp(rtp, 10, 10, 1, idr_s1, sizeof idr_s1);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "mid idr after reset");
+    expect(!sink.got, "mid idr reset drop");
+
+    n = make_rtp(rtp, 11, 11, 0, idr_s0, sizeof idr_s0);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "mid idr reset s0");
+    n = make_rtp(rtp, 12, 11, 1, idr_s1, sizeof idr_s1);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "mid idr reset s1");
+    expect(sink.got && sink.keyframe, "mid idr reset key");
+
+    sink_reset_capture(&sink);
+    n = make_rtp(rtp, 13, 12, 1, idr_s0, sizeof idr_s0);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "mid idr anchor");
+    expect(sink.got, "mid idr anchor out");
+
+    sink_reset_capture(&sink);
+    n = make_rtp(rtp, 100, 21, 1, idr_s1, sizeof idr_s1);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "mid idr restart probe");
+    expect(!sink.got, "mid idr restart probe drop");
+    n = make_rtp(rtp, 101, 22, 0, idr_s0, sizeof idr_s0);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "mid idr restart s0");
+    n = make_rtp(rtp, 102, 22, 1, idr_s1, sizeof idr_s1);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "mid idr restart s1");
+    expect(sink.got && sink.keyframe, "mid idr restart key");
+
+    oipc_rtp_destroy(r);
+    sink_free(&sink);
+}
+
+static void test_h265_join_mid_idr_slice(void)
+{
+    static const uint8_t idr_s0[] = {0x26, 0x01, 0x80, 0x10};
+    static const uint8_t idr_s1[] = {0x26, 0x01, 0x10, 0x20};
+    uint8_t rtp[64];
+    au_sink sink = {0};
+    struct oipc_rtp *r = oipc_rtp_create(&(struct oipc_rtp_cfg){
+        .codec = OIPC_RTP_H265,
+        .on_access_unit = on_au,
+        .on_ctx = &sink,
+        .reorder_depth = 8,
+    });
+    size_t n;
+
+    n = make_rtp(rtp, 0, 1, 1, idr_s1, sizeof idr_s1);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "265 mid idr join");
+    expect(!sink.got, "265 mid idr join drop");
+
+    n = make_rtp(rtp, 1, 2, 0, idr_s0, sizeof idr_s0);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "265 mid idr s0");
+    n = make_rtp(rtp, 2, 2, 1, idr_s1, sizeof idr_s1);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "265 mid idr s1");
+    expect(sink.got && sink.keyframe, "265 mid idr full");
+
+    sink_reset_capture(&sink);
+    oipc_rtp_reset(r);
+    n = make_rtp(rtp, 5, 10, 1, idr_s1, sizeof idr_s1);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "265 mid reset join");
+    expect(!sink.got, "265 mid reset drop");
+    n = make_rtp(rtp, 6, 11, 1, idr_s0, sizeof idr_s0);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "265 mid reset s0");
+    expect(sink.got && sink.keyframe, "265 mid reset key");
+
+    sink_reset_capture(&sink);
+    n = make_rtp(rtp, 2000, 20, 1, idr_s0, sizeof idr_s0);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "265 mid restart anchor");
+    sink_reset_capture(&sink);
+    n = make_rtp(rtp, 100, 21, 1, idr_s1, sizeof idr_s1);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "265 mid restart probe");
+    expect(!sink.got, "265 mid restart drop");
+    n = make_rtp(rtp, 101, 22, 1, idr_s0, sizeof idr_s0);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "265 mid restart key pkt");
+    expect(sink.got && sink.keyframe, "265 mid restart key");
+
+    oipc_rtp_destroy(r);
+    sink_free(&sink);
+}
+
 static void test_large_single_packet(void)
 {
     const size_t nal_len = 3000u;
@@ -853,7 +977,8 @@ static void test_large_single_packet(void)
         return;
     }
     nal[0] = 0x65;
-    for (size_t i = 1; i < nal_len; i++) {
+    nal[1] = 0x80;
+    for (size_t i = 2; i < nal_len; i++) {
         nal[i] = (uint8_t)(i & 0xffu);
     }
     au_sink sink = {0};
@@ -1072,6 +1197,8 @@ int main(int argc, char **argv)
     test_flush_with_reorder_buffer();
     test_restart_with_open_frame();
     test_ts_gap_marks_next_picture();
+    test_h264_join_mid_idr_slice();
+    test_h265_join_mid_idr_slice();
     test_large_single_packet();
 
     if (argc == 3 && strcmp(argv[1], "--vectors") == 0) {
