@@ -10,7 +10,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 WRAP=()
-for call in ioctl poll iqcap_radio_open_hooked iqcap_radio_park_and_tune iqcap_radio_load_unmodified \
+for call in ioctl poll iqcap_radio_open_hooked iqcap_radio_load_unmodified \
   iqcap_gfsk_quiet iqcap_radio_put_back iqcap_radio_is_back oipc_soc_read oipc_heat_step; do
   WRAP+=("-Wl,--wrap=$call")
 done
@@ -50,14 +50,20 @@ four.tofile(name + ".four")
 four.reshape(-1, 4, 2)[:, 2].tofile(name + ".one")
 PY
 }
+# As many at a time as half of the cores this may use.
+many=$((($(nproc) + 1) / 2))
 jobs=()
-for mcs in 1 2 3 4; do synth "mcs$mcs" --mcs "$mcs" --snr 28 & jobs+=($!); done
-synth centred --mcs 2 --snr 24 --cfo-ppm 0 & jobs+=($!)
-synth up --mcs 2 --snr 24 --cfo-ppm 43.5 & jobs+=($!)
-synth down --mcs 2 --snr 24 --cfo-ppm -43.5 & jobs+=($!)
-synth up_far --mcs 2 --snr 24 --cfo-ppm 63.5 & jobs+=($!)
-synth down_far --mcs 2 --snr 24 --cfo-ppm -63.5 & jobs+=($!)
-synth low --mcs 4 --snr 30 --amp-scale 9 & jobs+=($!)
+started() {
+  jobs+=("$!")
+  if ((${#jobs[@]} >= many)); then wait "${jobs[0]}"; jobs=("${jobs[@]:1}"); fi
+}
+for mcs in 1 2 3 4; do synth "mcs$mcs" --mcs "$mcs" --snr 28 & started; done
+synth centred --mcs 2 --snr 24 --cfo-ppm 0 & started
+synth up --mcs 2 --snr 24 --cfo-ppm 43.5 & started
+synth down --mcs 2 --snr 24 --cfo-ppm -43.5 & started
+synth up_far --mcs 2 --snr 24 --cfo-ppm 63.5 & started
+synth down_far --mcs 2 --snr 24 --cfo-ppm -63.5 & started
+synth low --mcs 4 --snr 30 --amp-scale 9 & started
 for job in "${jobs[@]}"; do wait "$job"; done
 
 timeout 170 python3 -u test/oipc_onboard_radio_test.py "$work/on/mods/openipc/bin/oipc_onboard" "$work/iq" \

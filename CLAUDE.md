@@ -77,8 +77,8 @@ mode behind `tools/run_wfb_tx_guard.sh`, and `tools/make_ofdm_vectors.py` turns 
   its `description` ("has never run on them", to be changed after the first run on goggles), require `oipc_onboard` with
   every source of `service/onboard/` in `build.bins`, and require that `oipc_usb` is absent. One `.cpp` entry there breaks
   the whole device build, because the tinkerglass builder compiles only C.
-- **Only `lane-o-onb-radio.sh` runs `__ANDROID__` code** (`transport_sparrow2_sdr.c`, the ping of `iq_cap_radio.c`), against
-  the USB calls of `test/onboard/fake_radio.c`; loading, tuning and restoring the radio are faked there. Cross-compile
+- **Only `lane-o-onb-radio.sh` runs `__ANDROID__` code** (`transport_sparrow2_sdr.c`, parking and tuning in `iq_cap_radio.c`),
+  against the USB calls of `test/onboard/fake_radio.c`; loading and restoring the radio are faked there. Cross-compile
   with an NDK after every change. Decisions that can be tested belong in `radio_guard.c` or `iq_cap_safety.c`.
 - **The 10 MHz requests are frozen** in `test/oipc_onboard_radio_test.py`: the Analog mod's program has to understand them.
 - **`oipc_onboard` rejects channels below 94.** It accepts only 5470-5969 MHz; the setting allows 36 and up, for USB.
@@ -102,8 +102,9 @@ mode behind `tools/run_wfb_tx_guard.sh`, and `tools/make_ofdm_vectors.py` turns 
   10 MHz, MCS 2, no STBC, LDPC or adaptive link, and back.
 - [docs/onboard-dsp.md](docs/onboard-dsp.md): cost of moving the onboard receiver to the radio's CEVA DSP; the FFT
   kernel in `dsp/` runs only in the simulator.
-- [service/onboard/README.md](service/onboard/README.md): changes from Falcon, which frames are dropped, and the 20 MHz stream: request,
-  sample format and level, frequency offset (500 kHz shift, NCO), choice of antenna and gain for the first recording.
+- [service/onboard/README.md](service/onboard/README.md): changes from Falcon and which frames are dropped.
+  Its section "20 MHz" has the stream: request, sample format and level, frequency offset (500 kHz shift, NCO), and the
+  choice of antenna and gain for a first recording.
 - [tools/VECTOR_FORMAT.md](tools/VECTOR_FORMAT.md) and [tools/OFDM_VECTOR_FORMAT.md](tools/OFDM_VECTOR_FORMAT.md):
   file formats of the wfb-ng packet vectors and the OFDM sample vectors.
 - [third_party/ceva-sdk/README.md](third_party/ceva-sdk/README.md): origin of the CEVA-XC assembler and simulator.

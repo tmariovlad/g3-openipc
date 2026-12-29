@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HOOK_MAGIC = 0x494A444F
+CMD_WRITE = 8
 CMD_STREAM = 15
 
 # Frozen: what the 10 MHz receiver asks of the Analog mod's radio program, whole requests as they go over USB.
@@ -30,6 +31,8 @@ F_NCO_500K = 0x20000000
 # One antenna, 30.72 MS/s, 8 + 8 bits, wide filters, the O4 search held.
 FLAGS_20 = 0x10200529
 SAMPLES_20 = 15864
+GAIN_20 = 20
+OWN_HOOK_BYTES = 6107
 
 
 def stream_request(frames: int, antennas: int, samples: int, flags: int) -> str:
@@ -51,7 +54,7 @@ class Run:
         self.analog_hook.write_bytes(bytes(4096))
         self.own_hook = self.mods / "openipc/assets/openipc_radio_hook.bin"
         self.own_hook.parent.mkdir(parents=True)
-        self.own_hook.write_bytes(bytes(4096))
+        self.own_hook.write_bytes(bytes(i * 7 % 251 for i in range(OWN_HOOK_BYTES)))
         self.analog = self.root / "analog"
         self.analog.mkdir()
         run = self.root / "run"
@@ -118,25 +121,37 @@ def check_requests(outs: list[str], first: str, more: str, last: str) -> None:
     assert body and all(o == more for o in body), f"requests {sorted(set(body))}"
 
 
+def write_message(*words: int) -> str:
+    return struct.pack(f"<{6 + len(words)}I", HOOK_MAGIC, CMD_WRITE, len(words) // 2, 0, 0, 0, *words).hex()
+
+
+def gain_message(db: int, *last: int) -> str:
+    """19 words: five pairs of gain words, eight DC words, the search state while a stream runs."""
+    gain = db & 0xFF
+    words: list[int] = []
+    for addr in (0x71277468, 0x712775A4, 0x712776E0, 0x7127781C, 0x71277958):
+        words += [addr, 0x1900 | gain << 16 | gain << 24, addr + 4, 0x06121E00 | gain]
+    for i in range(8):
+        words += [0x7120EBD4 + 28 * i, 0x100]
+    return write_message(*words, *(last or (0x71248F40, 1)))
+
+
+def tuned(db: int) -> list[str]:
+    """What moves the radio's search to 5633 MHz, sets the gain and tunes to 5745 MHz."""
+    park = 2284 + 5633 - 5470
+    return ["bulk " + write_message(0x71286AB0, 0x40000 | park, 0x71286AB8, park << 16 | 1,
+                                    0x71286AC4, 0x40000 | park, 0x71286AC8, 0x50000 | park),
+            "bulk " + gain_message(db, 0x7302A690, 0xE027E146),
+            "bulk " + struct.pack("<6I", HOOK_MAGIC, 9, 2284 + 5745 - 5470, 0, 0, 0).hex()]
+
+
 def test_10_requests(binary: Path, tmp: str) -> None:
     run = Run(binary, tmp, 10).start()
     run.wait_outs(12)
     assert run.end(stop=True) == 0, run.err
     check_requests(run.outs(), FIRST_10, MORE_10, LAST_10)
-    assert steps(run) == [f"load {run.analog_hook}", "open", "tune 5745 MHz -5 dB", "put back 0"], steps(run)
+    assert steps(run) == [f"load {run.analog_hook}", "open", *tuned(-5), "put back 0"], steps(run)
     assert run.stat("usb_lost") == 0 and run.stat("bw") == 4
-
-
-def gain_message(db: int) -> str:
-    """CMD_WRITE of 19 words: five pairs of gain words, eight DC words, the search state."""
-    gain = db & 0xFF
-    words: list[int] = []
-    for i, addr in enumerate((0x71277468, 0x712775A4, 0x712776E0, 0x7127781C, 0x71277958)):
-        words += [addr, 0x1900 | gain << 16 | gain << 24, addr + 4, 0x06121E00 | gain]
-    for i in range(8):
-        words += [0x7120EBD4 + 28 * i, 0x100]
-    words += [0x71248F40, 1]
-    return struct.pack("<44I", HOOK_MAGIC, 8, 19, 0, 0, 0, *words).hex()
 
 
 def check_gain(run: Run, more: str) -> None:
@@ -201,7 +216,7 @@ def test_20_requests(binary: Path, tmp: str) -> None:
     run.start().wait_outs(8)
     assert run.end(stop=True) == 0, run.err
     check_requests(run.outs(), *requests_20())
-    assert steps(run) == loaded_20(run) + ["tune 5745 MHz -5 dB", "put back 0"], steps(run)
+    assert steps(run) == loaded_20(run) + tuned(GAIN_20) + ["put back 0"], steps(run)
     assert run.stat("usb_lost") == 0 and run.stat("ant") == 2 and run.stat("agc") == 0, run.err
 
 
@@ -212,7 +227,7 @@ def test_20_choices(binary: Path, tmp: str) -> None:
     run.start().wait_outs(4)
     assert run.end(stop=True) == 0, run.err
     check_requests(run.outs(), *requests_20(antenna=1, nco=True))
-    assert "tune 5745 MHz 12 dB" in steps(run), steps(run)
+    assert steps(run) == loaded_20(run) + tuned(12) + ["put back 0"], steps(run)
     assert "antenna 1, 500 kHz shift on, gain 12 dB fixed" in run.err, run.err
 
 
@@ -221,6 +236,15 @@ def test_20_wrong_program(binary: Path, tmp: str) -> None:
         run = Run(binary, tmp, 20, ping=answer)
         assert run.start().end() == 1, run.err
         assert f"answers 0x{answer:08x}" in run.err, run.err
+        assert run.log() == loaded_20(run) + ["put back 0"], run.log()
+
+
+def test_20_wrong_byte(binary: Path, tmp: str) -> None:
+    """The loader checks a few words. A byte that arrived wrong anywhere else is found before the radio is tuned."""
+    for at in (1, 3333, OWN_HOOK_BYTES - 1):
+        run = Run(binary, tmp, 20, flip=at)
+        assert run.start().end() == 1, run.err
+        assert f"differs from openipc_radio_hook.bin at byte {at} " in run.err, run.err
         assert run.log() == loaded_20(run) + ["put back 0"], run.log()
 
 
@@ -257,8 +281,20 @@ def test_20_wrong_format(binary: Path, tmp: str) -> None:
     assert steps(run)[-1] == "put back 0", steps(run)
 
 
+def test_20_refused(binary: Path, tmp: str) -> None:
+    """The program sends no stream of another kind, and none if it cannot shift by 500 kHz: asking again is no use."""
+    for nco in ("0", "1"):
+        run = Run(binary, tmp, 20, fault="refused")
+        run.env["OIPC_ONBOARD_NCO"] = nco
+        assert run.start().end() == 1, run.err
+        said = "refuses the stream" + (", perhaps because of the 500 kHz shift (OIPC_ONBOARD_NCO)" if nco == "1" else "")
+        assert said + " --" in run.err, run.err
+        assert run.outs() == [requests_20(nco=nco == "1")[0]], run.outs()
+        assert steps(run)[-1] == "put back 0", steps(run)
+
+
 def test_20_faults(binary: Path, tmp: str) -> None:
-    for fault in ("refused", "length", "magic", "count", "short", "stall"):
+    for fault in ("length", "magic", "count", "short", "stall"):
         expect_stream_failure(Run(binary, tmp, 20, fault=fault), requests_20()[0])
     expect_stream_failure(Run(binary, tmp, 20, shifts="9"), requests_20()[0])
 
@@ -273,13 +309,23 @@ def test_20_lost(binary: Path, tmp: str) -> None:
 def test_20_gain(binary: Path, tmp: str) -> None:
     """With the gain control on, the level is the one before packing: a frame that names full scale and whose small
     shift hides it still turns the gain down. Off, the gain stays."""
-    run = Run(binary, tmp, 20, peak=127, shifts="3", level=32767, us=100)
-    run.env["FALCON_SDR_AGC"] = "1"
+    run = Run(binary, tmp, 20, peak=127, shifts="2", level=2047, us=100)
+    run.env.update(FALCON_SDR_AGC="1", FALCON_GAIN_DB="-5")
     check_gain(run.start(), requests_20()[1])
     run = Run(binary, tmp, 20, peak=127, us=100).start()
     run.wait_outs(40)
     assert run.end(stop=True) == 0, run.err
     check_requests(run.outs(), *requests_20())
+
+
+def test_20_clips(binary: Path, tmp: str) -> None:
+    """The gain does not move by itself: the log says when it is too high, and how to set another."""
+    for peak in (127, 80):
+        run = Run(binary, tmp, 20, peak=peak).start()
+        time.sleep(1.5)
+        assert run.end(stop=True) == 0, run.err
+        said = run.err.count("the signal clips at a gain of 20 dB, set FALCON_GAIN_DB lower")
+        assert said == (1 if peak == 127 else 0), run.err
 
 
 def capture(name: str) -> Path:
@@ -298,6 +344,7 @@ def decoded(run: Run) -> int:
 
 
 PACKETS = 40
+HALF_THE_CORES = (len(os.sched_getaffinity(0)) + 1) // 2
 
 
 def test_10_decodes(binary: Path, tmp: str) -> None:
@@ -309,15 +356,15 @@ def test_20_decodes(binary: Path, tmp: str) -> None:
     """HT20 at 30.72 MS/s has the samples of half-clocked HT10 at 15.36 MS/s, with every frequency twice as high."""
     names = ("mcs1", "mcs2", "mcs3", "mcs4", "centred", "up", "down", "up_far", "down_far")
     runs = [Run(binary, tmp, 20, iq=capture(name + ".one"), us=1500) for name in names]
-    with ThreadPoolExecutor(3) as pool:
+    with ThreadPoolExecutor(min(3, HALF_THE_CORES)) as pool:
         for name, run, good in zip(names, runs, pool.map(decoded, runs)):
             assert good == PACKETS, f"{name}: {run.err}"
             assert run.stat("ant") == 2, "packets are told to come from another antenna"
 
 
 def test_20_shift_changes(binary: Path, tmp: str) -> None:
-    """The radio picks a packing shift per frame; within a packet the level must not jump."""
-    run = Run(binary, tmp, 20, iq=capture("low.one"), us=1500, shifts="8 6")
+    """A program may pick a packing shift per frame; within a packet the level must not jump."""
+    run = Run(binary, tmp, 20, iq=capture("low.one"), us=1500, shifts="4 2 5")
     assert decoded(run) == PACKETS, run.err
 
 
@@ -346,7 +393,7 @@ def main() -> int:
     only = sys.argv[4:]
     tests = {n: f for n, f in globals().items() if n.startswith("test_") and (not only or n in only)}
     bad = 0
-    with tempfile.TemporaryDirectory(dir=binary.parent) as tmp, ThreadPoolExecutor(6) as pool:
+    with tempfile.TemporaryDirectory(dir=binary.parent) as tmp, ThreadPoolExecutor(min(6, HALF_THE_CORES)) as pool:
         jobs = {name: pool.submit(f, binary, tmp) for name, f in tests.items()}
         for name, job in jobs.items():
             try:

@@ -126,8 +126,12 @@ int    iqcap_radio_is_back(void *ctx);
 int    iqcap_radio_load_unmodified(const char *hook_path, const volatile sig_atomic_t *stop,
                                    char *errbuf, size_t errlen);
 int    iqcap_radio_open_hooked(int *ep_in, int *ep_out, const volatile sig_atomic_t *stop);
-/* What the program in the radio answers to a PING: its protocol number. 0, or -1 without an answer. */
-int    iqcap_radio_ping(int fd, int ep_in, int ep_out, uint32_t *proto);
+/* What the program in the radio answers to a PING: its protocol number, and `cap` words about its state at most.
+ * The number of words, or -1 without an answer. */
+int    iqcap_radio_ping(int fd, int ep_in, int ep_out, uint32_t *proto, uint32_t *words, unsigned cap);
+/* Reads the running program back and compares all of it with the file. The loader reads back a few words only, over a
+ * console that takes one at a time. 0, or -1 with the reason in errbuf. */
+int    iqcap_radio_check_image(int fd, int ep_in, int ep_out, const char *path, char *errbuf, size_t errlen);
 int    iqcap_radio_park_and_tune(int fd, int ep_in, int ep_out, uint32_t freq_mhz, int gain_db,
                                  const volatile sig_atomic_t *stop, char *errbuf, size_t errlen);
 size_t iqcap_radio_build_gapless_gain_msg(void *dst, size_t cap, int db);

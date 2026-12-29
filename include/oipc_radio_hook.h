@@ -13,6 +13,7 @@
 /* The one stream it sends: [int8 I, int8 Q] a sample, one antenna, a 16-byte header before each frame's samples */
 #define OIPC_HOOK_FMT            12u
 #define OIPC_HOOK_RATE           30720000u
+#define OIPC_HOOK_SHIFT          4u          /* full scale is 2047: the top 8 of 12 bits */
 #define OIPC_HOOK_FRAME_BYTES    31744u      /* the largest frame, and the one a request for 0 samples gets */
 #define OIPC_HOOK_FRAME_SAMPLES  15864u
 #define OIPC_HOOK_STATS_BYTES    96u         /* the trailer after the last frame */

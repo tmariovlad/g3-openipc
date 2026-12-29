@@ -876,9 +876,55 @@ int iqcap_radio_open_hooked(int *ep_in, int *ep_out, const volatile sig_atomic_t
     return fd;
 }
 
-int iqcap_radio_ping(int fd, int ep_in, int ep_out, uint32_t *proto)
+/* A request whose answer brings data, `cap` bytes at most. The data's length, or -1. */
+static int hook_data(int fd, int ep_in, int ep_out, const req_t *q, uint32_t *st, void *dst, unsigned cap)
 {
-    return hook_cmd(fd, ep_in, ep_out, CMD_PING, 0, proto);
+    rsp_t r;
+    uint8_t b[1024];
+    if (usb_bulk(fd, ep_out, q, sizeof(*q), 1000) != (int)sizeof(*q) ||
+        usb_bulk(fd, ep_in, b, sizeof(b), 3000) != (int)sizeof(r)) return -1;
+    memcpy(&r, b, sizeof(r));
+    if (r.magic != HOOK_MAGIC || r.cmd != q->cmd || r.len > cap || r.len >= sizeof(b)) return -1;
+    if (r.len > 0 && usb_bulk(fd, ep_in, b, sizeof(b), 3000) != (int)r.len) return -1;
+    memcpy(dst, b, r.len);
+    if (st) *st = r.status;
+    return (int)r.len;
+}
+
+int iqcap_radio_ping(int fd, int ep_in, int ep_out, uint32_t *proto, uint32_t *words, unsigned cap)
+{
+    const req_t q = { HOOK_MAGIC, CMD_PING, { 0, 0, 0, 0 } };
+    const int n = hook_data(fd, ep_in, ep_out, &q, proto, words, cap * 4u);
+    return n < 0 ? -1 : n / 4;
+}
+
+int iqcap_radio_check_image(int fd, int ep_in, int ep_out, const char *path, char *errbuf, size_t errlen)
+{
+    /* Less than a USB packet: the end of each part is the end of its transfer. */
+    enum { PART = 1000 };
+    size_t n = 0, at = 0;
+    uint8_t *want = slurp(path, IQCAP_HOOK_MAX_BYTES, &n);
+    int ok = want != NULL;
+    if (!ok) snprintf(errbuf, errlen, "cannot read " IQCAP_OWN_HOOK_NAME " again -- restoring O4");
+    while (ok && at < n) {
+        uint8_t got[PART];
+        const unsigned len = n - at < PART ? (unsigned)(n - at) : PART;
+        const req_t q = { HOOK_MAGIC, CMD_READ, { IQCAP_HOOK_AT + (uint32_t)at, len, 0, 0 } };
+        if (hook_data(fd, ep_in, ep_out, &q, NULL, got, len) != (int)len) {
+            snprintf(errbuf, errlen, "the program in the radio cannot be read back -- restoring O4");
+            ok = 0;
+            break;
+        }
+        for (unsigned i = 0; ok && i < len; i++) {
+            if (got[i] == want[at + i]) continue;
+            snprintf(errbuf, errlen, "the program in the radio differs from " IQCAP_OWN_HOOK_NAME " at byte %zu "
+                     "-- restoring O4", at + i);
+            ok = 0;
+        }
+        at += len;
+    }
+    free(want);
+    return ok ? 0 : -1;
 }
 
 int iqcap_radio_park_and_tune(int fd, int ep_in, int ep_out, uint32_t freq_mhz, int gain_db,
@@ -1062,9 +1108,14 @@ int  iqcap_radio_open_hooked(int *ep_in, int *ep_out, const volatile sig_atomic_
     (void)ep_in; (void)ep_out; (void)stop;
     return -1;
 }
-int  iqcap_radio_ping(int fd, int ep_in, int ep_out, uint32_t *proto)
+int  iqcap_radio_ping(int fd, int ep_in, int ep_out, uint32_t *proto, uint32_t *words, unsigned cap)
 {
-    (void)fd; (void)ep_in; (void)ep_out; (void)proto;
+    (void)fd; (void)ep_in; (void)ep_out; (void)proto; (void)words; (void)cap;
+    return -1;
+}
+int  iqcap_radio_check_image(int fd, int ep_in, int ep_out, const char *path, char *errbuf, size_t errlen)
+{
+    (void)fd; (void)ep_in; (void)ep_out; (void)path; (void)errbuf; (void)errlen;
     return -1;
 }
 int  iqcap_radio_park_and_tune(int fd, int ep_in, int ep_out, uint32_t freq_mhz, int gain_db,

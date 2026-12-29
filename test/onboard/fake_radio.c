@@ -2,8 +2,9 @@
  * fake_radio.c -- the Sparrow2 radio behind the USB calls of the goggles build of oipc_onboard.
  *
  * Linked with GNU ld --wrap into a host build of that program (-D__ANDROID__). The stream client, the guardian, the
- * locks and the preflight checks are the real ones; loading, tuning, putting back and the temperature are not. Every
- * step is written to OIPC_FAKE_RADIO_LOG, one per line, with the bytes of each request.
+ * locks, the preflight checks, parking and tuning are the real ones; loading, putting back and the temperature are not.
+ * Every step but the reads of the radio's memory is written to OIPC_FAKE_RADIO_LOG, one per line, with the bytes of each
+ * request. The memory holds what DJI's firmware has there once it searches for an aircraft.
  *
  *   OIPC_FAKE_RADIO_IQ     samples in the stream's own layout (8 bytes a sample for four antennas, 2 for one); a quiet
  *                          signal without it and after its end
@@ -12,14 +13,17 @@
  *   OIPC_FAKE_RADIO_US     microseconds a frame takes (default 200)
  *   OIPC_FAKE_RADIO_PEAK   peak of the quiet signal (default 80: the gain control leaves it alone)
  *   OIPC_FAKE_RADIO_PING   what PING answers
- *   OIPC_FAKE_RADIO_SHIFTS one-antenna streams: the frames' packing shifts in turn, e.g. "8 6" (default 8). The samples
- *                          are those of the file at 8; a smaller shift sends more of the low bits and saturates earlier
+ *   OIPC_FAKE_RADIO_FLIP   the byte of the loaded program that arrived wrong (default: none)
+ *   OIPC_FAKE_RADIO_SHIFTS one-antenna streams: the frames' packing shifts in turn, e.g. "4 2" (default 4). The samples
+ *                          of the file are the top 8 of the radio's 12 bits, which is a shift of 4; a smaller one sends
+ *                          more of the low bits and saturates earlier, a larger one loses bits
  *   OIPC_FAKE_RADIO_LEVEL  one-antenna streams: the peak that a frame's header names (default: the samples' own)
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include "iq_cap_safety.h"
+#include "oipc_radio_hook.h"
 #include "radio_guard.h"
 
 #include <errno.h>
@@ -38,7 +42,9 @@
 #define FRAME_MAGIC 0x31505149u
 #define STATS_MAGIC 0x53505149u
 #define CMD_PING    1u
+#define CMD_READ    4u
 #define CMD_WRITE   8u
+#define CMD_TUNE    9u
 #define CMD_STREAM  15u
 #define FMT_IQ8X4   4u
 #define FMT_IQ88    12u
@@ -111,13 +117,27 @@ static uint32_t asked_fmt(const req_t *q) { return (q->a[3] & F_IQ88) == F_IQ88 
 /* The program of the 20 MHz stream counts more than the Analog mod's. */
 static unsigned stats_bytes(uint32_t fmt) { return fmt == FMT_IQ88 ? 96u : 56u; }
 
+/* This mod's program has one kind of stream, from one antenna, and answers any other request with zeros. */
+static int refused(const job_t *j)
+{
+    const uint32_t may = OIPC_HOOK_F_CACHED | OIPC_HOOK_F_HOLD | OIPC_HOOK_F_NCO_500K | OIPC_HOOK_F_WIDE_RF |
+                         OIPC_HOOK_F_KEEP | OIPC_HOOK_F_CONTINUE;
+    const uint32_t ant = j->q.a[1];
+    if (fault(j, "refused")) return 1;
+    if ((uint32_t)env_num("OIPC_FAKE_RADIO_PING", 0) != OIPC_HOOK_PROTO) return 0;
+    return (j->q.a[3] & ~may) != OIPC_HOOK_F_STREAM || ant == 0u || ant > 0x0fu || (ant & (ant - 1u)) != 0u ||
+           j->q.a[2] != OIPC_HOOK_FRAME_SAMPLES;
+}
+
 static unsigned make_answer(const job_t *j, uint8_t *out)
 {
     uint32_t fmt = asked_fmt(&j->q);
     const uint32_t fbytes = j->q.a[2] * sample_bytes(fmt) + (uint32_t)sizeof(struct frame_hdr);
     if (fault(j, "format")) fmt = 6u;
-    rsp_t r = { HOOK_MAGIC, CMD_STREAM, j->q.a[2] | fmt << 16, j->q.a[0] * fbytes + stats_bytes(asked_fmt(&j->q)) };
-    if (fault(j, "refused")) r.status = r.len = 0;
+    /* Our program says when it carried on with the stream before; the Analog mod's does not. */
+    const uint32_t resumed = fmt == FMT_IQ88 && (j->q.a[3] & 2u) ? 1u << 24 : 0u;
+    rsp_t r = { HOOK_MAGIC, CMD_STREAM, j->q.a[2] | fmt << 16 | resumed, j->q.a[0] * fbytes + stats_bytes(asked_fmt(&j->q)) };
+    if (refused(j)) r.status = r.len = 0;
     if (fault(j, "length")) r.len -= 64u;
     memcpy(out, &r, sizeof(r));
     return (unsigned)sizeof(r);
@@ -129,7 +149,7 @@ static unsigned next_shift(void)
 {
     static const char *at;
     const char *all = getenv("OIPC_FAKE_RADIO_SHIFTS");
-    if (!all || !*all) return 8u;
+    if (!all || !*all) return 4u;
     if (!at || !*at) at = all;
     char *end;
     const unsigned s = (unsigned)strtoul(at, &end, 10);
@@ -155,9 +175,9 @@ static unsigned make_frame(const job_t *j, uint8_t *out)
         h.shift = (uint8_t)next_shift();
         for (size_t i = 0; i < bytes; i++) {
             if (abs(iq[i]) > top) top = abs(iq[i]);
-            if (h.shift < 8u) iq[i] = saturate(iq[i] * (1 << (8u - h.shift)));
+            iq[i] = h.shift < 4u ? saturate(iq[i] * (1 << (4u - h.shift))) : (int8_t)(iq[i] >> (h.shift - 4u));
         }
-        h.peak = (uint16_t)env_num("OIPC_FAKE_RADIO_LEVEL", top * 256L > 32767 ? 32767 : top * 256L);
+        h.peak = (uint16_t)env_num("OIPC_FAKE_RADIO_LEVEL", top > 127 ? 2047 : top * 16L);
     }
     if (fault(j, "magic")) h.magic ^= 1u;
     if (fault(j, "count")) h.n++;
@@ -190,6 +210,7 @@ static unsigned next_transfer(uint8_t *out)
         len = make_answer(j, out);
         g_part = PART_FRAMES;
         g_frame = 0;
+        ended = refused(j);
     } else if (g_part == PART_FRAMES) {
         if (fault(j, "stall") && g_frame == 3u) return 0;
         const long us = env_num("OIPC_FAKE_RADIO_US", 200);
@@ -268,25 +289,80 @@ static int discard(struct usbdevfs_urb *u)
     return -1;
 }
 
-/* Synchronous transfers: PING, and the reads that throw away what a failed stream left. */
+/* The words of the radio's memory that parking and tuning look at. */
+static struct { uint32_t addr, v; } g_mem[] = {
+    { 0x71286ab0u, 0x00040a00u }, { 0x71248f7cu, 0x00000a00u },
+    { 0x71277468u, 0x0aec1900u }, { 0x7127746cu, 0x06121e2du }, { 0x712775a4u, 0x0aec1900u }, { 0x712775a8u, 0x06121e2du },
+    { 0x712776e0u, 0x0aec1900u }, { 0x712776e4u, 0x06121e2du }, { 0x7127781cu, 0x0aec1900u }, { 0x71277820u, 0x06121e28u },
+    { 0x71277958u, 0x0aec1900u }, { 0x7127795cu, 0x06121e2du },
+    { 0x7120ebd4u, 0x01000100u }, { 0x7120ebf0u, 0x01000100u }, { 0x7120ec0cu, 0x01000100u }, { 0x7120ec28u, 0x01000100u },
+    { 0x7120ec44u, 0x01000100u }, { 0x7120ec60u, 0x01000100u }, { 0x7120ec7cu, 0x01000100u }, { 0x7120ec98u, 0x01000100u },
+};
+
+/* The program, where the loader puts it. */
+#define PROGRAM_AT 0x51000u
+static uint8_t g_program[0x6000];
+static size_t g_program_len;
+
+static uint32_t *word(uint32_t addr)
+{
+    for (size_t i = 0; i < sizeof(g_mem) / sizeof(g_mem[0]); i++) {
+        if (g_mem[i].addr == addr) return &g_mem[i].v;
+    }
+    return NULL;
+}
+
+/* Synchronous transfers: PING, the memory, TUNE, and the reads that throw away what a failed stream left. As on the
+ * goggles, an answer's data is a transfer of its own. */
 static int bulk(const struct usbdevfs_bulktransfer *b)
 {
-    static int pinged;
+    static rsp_t r;
+    static uint8_t data[1024];
+    static int answers;
     if (b->ep == EP_OUT) {
-        note_bytes("bulk", b->data, b->len);
         req_t q;
-        if (b->len != sizeof(q)) abort();
+        if (b->len < sizeof(q)) abort();
         memcpy(&q, b->data, sizeof(q));
-        if (q.magic != HOOK_MAGIC || q.cmd != CMD_PING) abort();
-        pinged = 1;
+        if (q.magic != HOOK_MAGIC || b->len != sizeof(q) + (q.cmd == CMD_WRITE ? q.a[0] * 8u : 0u)) abort();
+        if (q.cmd != CMD_READ) note_bytes("bulk", b->data, b->len);
+        r = (rsp_t){ HOOK_MAGIC, q.cmd, 0, 0 };
+        if (q.cmd == CMD_PING) {
+            r.status = (uint32_t)env_num("OIPC_FAKE_RADIO_PING", 0x4f440001);
+            r.len = 32u;
+            for (uint32_t i = 0; i < 8u; i++) memcpy(data + 4u * i, &(uint32_t){ 0x11111111u * i }, 4);
+        } else if (q.cmd == CMD_READ) {
+            const uint32_t *w = word(q.a[0]);
+            const uint32_t at = q.a[0] - PROGRAM_AT;
+            if (w && q.a[1] == 4u) memcpy(data, w, 4);
+            else if (at < g_program_len && q.a[1] <= g_program_len - at && q.a[1] <= sizeof(data)) {
+                memcpy(data, g_program + at, q.a[1]);
+            } else {
+                abort();
+            }
+            r.len = q.a[1];
+        } else if (q.cmd == CMD_WRITE) {
+            for (uint32_t i = 0; i < q.a[0]; i++) {
+                uint32_t kv[2];
+                memcpy(kv, (const uint8_t *)b->data + sizeof(q) + i * sizeof(kv), sizeof(kv));
+                uint32_t *w = word(kv[0]);
+                if (w) *w = kv[1];
+                /* The search takes a new list: it listens on that list's channel. */
+                if (kv[0] == g_mem[0].addr) g_mem[1].v = kv[1] & 0xffffu;
+            }
+            r.status = q.a[0];
+        } else if (q.cmd != CMD_TUNE) {
+            abort();
+        }
+        answers = r.len ? 2 : 1;
         return (int)b->len;
     }
-    if (pinged) {
-        const rsp_t r = { HOOK_MAGIC, CMD_PING, (uint32_t)env_num("OIPC_FAKE_RADIO_PING", 0x4f440001), 0 };
-        if (b->len < sizeof(r)) abort();
-        memcpy(b->data, &r, sizeof(r));
-        pinged = 0;
-        return (int)sizeof(r);
+    if (answers > 0) {
+        const int head = answers == 1 ? r.len == 0u : 1;
+        const size_t len = head ? sizeof(r) : r.len;
+        if (b->len < len) abort();
+        memcpy(b->data, head ? (const void *)&r : (const void *)data, len);
+        answers--;
+        return (int)len;
     }
     g_jobs_n = 0;
     g_part = PART_ANSWER;
@@ -334,17 +410,6 @@ int __wrap_iqcap_radio_open_hooked(int *ep_in, int *ep_out, const volatile sig_a
     return g_fd;
 }
 
-int __wrap_iqcap_radio_park_and_tune(int fd, int ep_in, int ep_out, uint32_t freq_mhz, int gain_db,
-                                     const volatile sig_atomic_t *stop, char *errbuf, size_t errlen)
-{
-    (void)stop;
-    (void)errbuf;
-    (void)errlen;
-    if (fd != g_fd || ep_in != EP_IN || ep_out != EP_OUT) abort();
-    note("tune %u MHz %d dB", freq_mhz, gain_db);
-    return 0;
-}
-
 int __wrap_iqcap_radio_load_unmodified(const char *hook_path, const volatile sig_atomic_t *stop, char *errbuf,
                                        size_t errlen)
 {
@@ -352,6 +417,12 @@ int __wrap_iqcap_radio_load_unmodified(const char *hook_path, const volatile sig
     (void)errbuf;
     (void)errlen;
     note("load %s", hook_path);
+    FILE *f = fopen(hook_path, "rb");
+    if (!f) abort();
+    g_program_len = fread(g_program, 1, sizeof(g_program), f);
+    fclose(f);
+    const long flip = env_num("OIPC_FAKE_RADIO_FLIP", -1);
+    if (flip >= 0) g_program[flip] ^= 0x10u;
     return 0;
 }
 

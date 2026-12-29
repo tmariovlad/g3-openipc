@@ -69,6 +69,13 @@
 #define SP2_GUARD_TIER2_DEPTH 32u
 #define SP2_LAT_RING          256u
 #define SP2_DEFAULT_GAIN_DB   (-5)
+/* Rounding to 8 bits is 4.6 of the radio's steps, the receiver's own noise 0.33 at 0 dB (OpenOFDM, view/gain.h, at half
+ * this bandwidth; here 3 dB more). They are equal at about +20 dB: below it a weak signal drowns in the rounding. The
+ * price is that a strong one clips, from about -95 + 66 - 20 = -49 dBm at its peaks (the level formula of OpenOFDM's
+ * view/iq_capture.c). FALCON_GAIN_DB sets another. */
+#define SP2_DEFAULT_GAIN_20_DB 20
+#define SP2_CLIP_PEAK          120u        /* of 127 */
+#define SP2_CLIP_TELL_US       10000000ULL /* say it again */
 /* At 20 MHz the radio sends one antenna. 2 is the one its program prefers and OpenOFDM's recorder falls back to. */
 #define SP2_ONE_ANT_DEFAULT   2
 #define SP2_ANT_HEALTHY_RATE  50.0
@@ -814,7 +821,7 @@ static void sp2_squelch_flush(sp2_ctx_t *s, ofdm_rx_t *sq_rx, uint8_t fmt)
 #define SP2_IQP_F_OFDM30    0x00200000u  /* one antenna's 30.72 MS/s as they are */
 #define SP2_IQP_F_WIDE_RF   0x10000000u  /* filters of +/-16.5 MHz instead of about +/-9.5 MHz */
 #define SP2_IQP_F_NCO_500K  0x20000000u
-#define SP2_IQP_SHIFT_FULL  8u           /* the packing shift that keeps the top 8 bits of a 16-bit sample */
+#define SP2_IQP_SHIFT_MAX   8u
 #define SP2_STATUS_N(st)    ((st) & 0xffffu)
 #define SP2_STATUS_FMT(st)  (((st) >> 16) & 0xffu)
 #define SP2_CMD_STREAM      15u
@@ -1032,20 +1039,22 @@ static void sp2_sample_raw_adc(sp2_ctx_t *s, const uint8_t *iq, uint32_t n_samps
     if (f_peak > s->agc_raw_peak) s->agc_raw_peak = f_peak;
     s->agc_raw_sat += (uint64_t)f_sat;
     s->agc_raw_cnt += (uint64_t)sn;
-    if (f_peak >= 120u) {
+    if (f_peak >= SP2_CLIP_PEAK) {
         __atomic_store_n(&s->last_clip_us, sp2_now_us(), __ATOMIC_RELEASE);
     }
 }
 
-/* A frame's 8 bits are bits [shift+7 : shift] of its 16-bit samples: v stands for (2v+1) << (shift-1). The radio picks
- * the shift per frame, so the level would jump inside a packet. Bring all to the scale of the largest one, which is also
- * that of the four-antenna stream: the squelch, the burst levels and the gain control then mean the same at both
- * widths. The low bits that a smaller shift adds are lost. */
+/* A frame's 8 bits are bits [shift+7 : shift] of the radio's samples, which are 12 bits: v stands for
+ * (2v+1) << (shift-1). This mod's program always sends the top 8, on the scale of the four-antenna stream, so that the
+ * squelch, the burst levels and the gain control mean the same at both widths. OpenOFDM's program for the same stream
+ * picks the shift per frame, and the level would jump inside a packet: bring such frames to the one scale. */
 static void sp2_level_frame(int8_t *iq, uint32_t n_samps, uint32_t shift)
 {
-    const uint32_t down = SP2_IQP_SHIFT_FULL - shift;
-    if (down == 0u) return;
-    for (uint32_t i = 0; i < n_samps * 2u; i++) iq[i] = (int8_t)(iq[i] >> down);
+    if (shift == OIPC_HOOK_SHIFT) return;
+    for (uint32_t i = 0; i < n_samps * 2u; i++) {
+        const int v = iq[i] * (1 << shift) >> OIPC_HOOK_SHIFT;
+        iq[i] = (int8_t)(v > 127 ? 127 : v < -128 ? -128 : v);
+    }
 }
 
 static void sp2_resolve_hook_path(char *out, size_t cap)
@@ -1082,6 +1091,7 @@ static void *sp2_watchdog_thread(void *arg)
     int hushed = 0;
     uint32_t steps = 0;
     int64_t known_ms = sp2_uptime_ms();
+    uint64_t clip_told_us = 0;
     while (!__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
         struct timespec req = { .tv_sec = 0, .tv_nsec = 500000000L };
         nanosleep(&req, NULL);
@@ -1103,6 +1113,12 @@ static void *sp2_watchdog_thread(void *arg)
                 sp2_fatal(s, EIO, "the radio's guardian is gone -- stopped SDR");
                 break;
             }
+        }
+        const uint64_t clip_us = __atomic_load_n(&s->last_clip_us, __ATOMIC_ACQUIRE);
+        if (s->bw_mhz == 20 && !s->agc_en && clip_us != 0 &&
+            (clip_told_us == 0 || clip_us > clip_told_us + SP2_CLIP_TELL_US)) {
+            clip_told_us = clip_us;
+            fprintf(stderr, "oipc_onboard: the signal clips at a gain of %d dB, set FALCON_GAIN_DB lower\n", s->gain_db);
         }
         if (!hushed && oipc_gfsk_may_stop(now_ms)) {
             hushed = 1;
@@ -1145,6 +1161,14 @@ static int sp2_stream_chunk(sp2_ctx_t *s, sp2_usb_t *u, const sp2_req_t *q, cons
     const struct sp2_stream *st_want = s->stream;
     const uint32_t bps = st_want->bytes_per_sample;
     uint32_t fbytes = nf * bps + (uint32_t)sizeof(struct sp2_iqp_hdr);
+    if (st_want->fmt == SP2_IQP_FMT_IQ88 && r.status == 0u && r.len == 0u) {
+        /* It does not depend on the moment: asking again gets the same answer. */
+        sp2_fatal(s, EPROTO, q->a[3] & SP2_IQP_F_NCO_500K
+                  ? "the radio's program refuses the stream, perhaps because of the 500 kHz shift (OIPC_ONBOARD_NCO) -- "
+                    "restoring O4"
+                  : "the radio's program refuses the stream -- restoring O4");
+        return -1;
+    }
     if (st_want->fmt == SP2_IQP_FMT_IQ88 && nf > 0u && fmt != SP2_IQP_FMT_IQ88) {
         char msg[128];
         snprintf(msg, sizeof(msg), "the radio's program does not send 8-bit samples at 30.72 MS/s (format %u)", fmt);
@@ -1171,12 +1195,12 @@ static int sp2_stream_chunk(sp2_ctx_t *s, sp2_usb_t *u, const sp2_req_t *q, cons
         }
         uint8_t *iq = fbuf + sizeof(fh);
         if (st_want->fmt == SP2_IQP_FMT_IQ88) {
-            if (fh.shift > SP2_IQP_SHIFT_FULL) return -1;
+            if (fh.shift > SP2_IQP_SHIFT_MAX) return -1;
             sp2_level_frame((int8_t *)iq, fh.n, fh.shift);
             /* The peak before packing: with a small shift the samples saturate below full scale. */
-            if ((uint32_t)fh.peak >> SP2_IQP_SHIFT_FULL > s->agc_raw_peak) {
-                s->agc_raw_peak = (uint32_t)fh.peak >> SP2_IQP_SHIFT_FULL;
-            }
+            const uint32_t peak = (uint32_t)fh.peak >> OIPC_HOOK_SHIFT;
+            if (peak > s->agc_raw_peak) s->agc_raw_peak = peak;
+            if (peak >= SP2_CLIP_PEAK) __atomic_store_n(&s->last_clip_us, sp2_now_us(), __ATOMIC_RELEASE);
         }
         /* Unconditional raw-ADC peak/saturation sensing every 4th USB frame (never burst-gated). */
         if (((s->raw_frame_ctr++) & 3u) == 0u && fh.n >= 64u) {
@@ -1216,9 +1240,10 @@ static int sp2_send_gapless_gain(sp2_ctx_t *s, sp2_usb_t *u, int db)
  * wrong one would take the request for something else: ask before anything is written or tuned. */
 static int sp2_check_program(const sp2_ctx_t *s, const sp2_usb_t *u, char *err, size_t errlen)
 {
-    uint32_t proto = 0;
+    uint32_t proto = 0, words[16];
     if (s->stream->fmt != SP2_IQP_FMT_IQ88) return 0;
-    if (iqcap_radio_ping(u->fd, u->ep_in, u->ep_out, &proto) < 0) {
+    const int n = iqcap_radio_ping(u->fd, u->ep_in, u->ep_out, &proto, words, 16u);
+    if (n < 0) {
         snprintf(err, errlen, "the program in the radio does not answer -- restoring O4");
         return -1;
     }
@@ -1227,7 +1252,10 @@ static int sp2_check_program(const sp2_ctx_t *s, const sp2_usb_t *u, char *err, 
                  " -- restoring O4", proto, OIPC_HOOK_PROTO);
         return -1;
     }
-    return 0;
+    char line[16u * 9u + 1u] = "";
+    for (int i = 0; i < n; i++) snprintf(line + 9 * i, sizeof(line) - 9u * (unsigned)i, " %08x", words[i]);
+    fprintf(stderr, "oipc_onboard: the radio's program says:%s\n", line);
+    return iqcap_radio_check_image(u->fd, u->ep_in, u->ep_out, s->hook_path, err, errlen);
 }
 
 static void *sp2_usb_feeder_thread(void *arg)
@@ -1594,7 +1622,7 @@ static int sparrow2_open(falcon_rx_transport_t *t, falcon_rx_transport_opts_t *o
         return -1;
     }
 
-    int init_gain = SP2_DEFAULT_GAIN_DB;
+    int init_gain = bw_mhz == 20 ? SP2_DEFAULT_GAIN_20_DB : SP2_DEFAULT_GAIN_DB;
     if (opts && opts->gain_set) init_gain = iqcap_clamp_gain_db(opts->gain_db);
     const char *env_gain = getenv("FALCON_GAIN_DB");
     if (env_gain && *env_gain) init_gain = iqcap_clamp_gain_db((int)strtol(env_gain, NULL, 10));

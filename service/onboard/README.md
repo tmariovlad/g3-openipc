@@ -87,9 +87,12 @@ tests is `test/onboard/fake_radio.c`; nothing has run on goggles.**
 
 - **Radio program.** `openipc_radio_hook.bin`, looked for in `../assets` next to
   the program's own directory, then where the mod is installed. It has to answer
-  a ping with `OIPC_HOOK_PROTO` (`include/oipc_radio_hook.h`); any other answer
-  ends the start before the radio is tuned, and the guardian puts DJI's firmware
-  back. All checks of the 10 MHz start apply, also the Analog mod's armed state.
+  a ping with `OIPC_HOOK_PROTO` (`include/oipc_radio_hook.h`), and all of it is
+  read back from the radio and compared with the file; any other answer or a
+  wrong byte ends the start before the radio is tuned, and the guardian puts DJI's firmware
+  back. A refused stream ends the program as well. The program refuses to write
+  to the pads, the converters and the modem; a test checks that nothing sent to it
+  while parking, tuning and changing the gain needs that. All checks of the 10 MHz start apply, also the Analog mod's armed state.
 - **Stream.** The request, frames and flags are those of OpenOFDM's IQ recorder
   (`RADIO_FLAGS_IQ88`): one antenna, int8 I and Q, 30.72 MS/s, 61.4 MB/s, frames
   of 31744 bytes with 15864 samples (0.516 ms), 48 frames to a request.
@@ -98,10 +101,20 @@ tests is `test/onboard/fake_radio.c`; nothing has run on goggles.**
   half-clocked HT10 at 15.36 MS/s, so the decoder is unchanged: every
   frequency it names (`cfo_hz`) is half the real one, every time twice the real
   one. A burst holds 0.87 ms, so the PSDU limits per MCS are those of 10 MHz.
-- **Level.** The radio picks a packing shift from 0 to 8 per frame. The client
-  brings all frames to the scale of shift 8 (the top 8 bits of 16), the scale of
-  the 10 MHz stream; a smaller shift can still clip a packet that starts in its
-  frame, before the client sees it.
+- **Level.** The radio's samples are 12 bits, full scale 2047. Its program sends
+  the top 8 (packing shift 4), the scale of the 10 MHz stream; the client passes
+  them on as they are. Frames with another shift, as OpenOFDM's program sends
+  them, are brought to that scale.
+- **Gain.** Fixed at +20 dB. By OpenOFDM's figures (`view/gain.h`, measured at half
+  this bandwidth) rounding to 8 bits is 4.6 steps of 2047 and the receiver's noise
+  0.33 at 0 dB, 3 dB more here: they are equal at +20 dB, which costs the weakest
+  signals about 3 dB, and +26 dB would cost 1 dB. At -5 dB, the start of the 10 MHz
+  gain control, the rounding is about 15 dB above the radio's own noise. The price:
+  by the level formula of OpenOFDM's recorder (`view/iq_capture.c`), peaks clip
+  above about -29 dBm less the gain, so -49 dBm. **An air unit in the same room is
+  stronger: set `FALCON_GAIN_DB=-5` or less for it.** While samples come
+  near full scale the log says "the signal clips". None of this was measured with
+  Wi-Fi.
 - **Frequency offset.** The radio's tuning steps are 500 kHz above the channels,
   so the signal should come at -500 kHz; its oscillator can move it back
   (`IQP_F_NCO_500K`, which OpenOFDM uses). Others measured the opposite once: the
@@ -117,7 +130,7 @@ tests is `test/onboard/fake_radio.c`; nothing has run on goggles.**
   |---|---|---|
   | `OIPC_ONBOARD_NCO` | `1`: the radio shifts the samples by 500 kHz | off |
   | `FALCON_SDR_ANT` | antenna 0 to 3 | 2 |
-  | `FALCON_GAIN_DB` | -20 to 31 | -5 |
+  | `FALCON_GAIN_DB` | -20 to 31 | 20 |
   | `FALCON_SDR_AGC` | `1`: the gain follows the signal | off: fixed gain |
 
 - **Not known:** whether the goggles' processor decodes 20 MHz in real time, how
