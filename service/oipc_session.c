@@ -34,9 +34,10 @@
 #define OIPC_SESSION_LOG_NAME "openipc.log"
 #define OIPC_SESSION_LOG_MAX_DEFAULT (512 * 1024)
 /* tinkerglass sends SIGTERM to every program of a mod and SIGKILL 3 s later. Within that the radio must be given back
- * and the decoder closed (up to about 2 s), then the session ends; the toggle waits a little longer than the session. */
+ * and the decoder closed (up to about 1.5 s), then the session ends; the toggle waits a little longer than the session.
+ * All of it is measured with the clock: on a busy processor a 10 ms sleep takes much longer. */
 #define OIPC_SESSION_CHILD_STOP_MS 2500
-#define OIPC_SESSION_VIEW_STOP_MS 2000
+#define OIPC_SESSION_VIEW_STOP_MS 1700
 #define OIPC_SESSION_TOGGLE_STOP_MS 2900
 #define OIPC_SESSION_AGG_PORT_DEFAULT 5602
 #define OIPC_SESSION_CLIENT_PORT_DEFAULT 5600
@@ -492,8 +493,10 @@ static int session_toggle(void)
             if (may_kill) {
                 const int stop_wait_ms = env_ms("OIPC_SESSION_TOGGLE_STOP_MS", OIPC_SESSION_TOGGLE_STOP_MS, 100);
 
+                const int64_t deadline = mono_ms() + stop_wait_ms;
+
                 kill(old_pid, SIGTERM);
-                for (int waited = 0; waited < stop_wait_ms; waited += 10) {
+                while (mono_ms() < deadline) {
                     if (waitpid(old_pid, NULL, WNOHANG) == old_pid) {
                         break;
                     }
@@ -937,6 +940,7 @@ static int reap_child(pid_t *pid, uint64_t *exit_counter, int *wait_st)
 static void stop_child_sync(pid_t *pid, uint64_t *exit_counter, int term_wait_ms)
 {
     pid_t child;
+    int64_t deadline;
     int st = 0;
     int got_status = 0;
 
@@ -944,8 +948,9 @@ static void stop_child_sync(pid_t *pid, uint64_t *exit_counter, int term_wait_ms
         return;
     }
     child = *pid;
+    deadline = mono_ms() + term_wait_ms;
     kill_child(pid, SIGTERM);
-    for (int waited_ms = 0; waited_ms < term_wait_ms; waited_ms += 10) {
+    while (mono_ms() < deadline) {
         pid_t r = waitpid(child, &st, WNOHANG);
 
         if (r == child) {
@@ -994,23 +999,26 @@ static uint64_t *radio_exit_counter(oipc_session_counters *ctr, oipc_settings_so
 static void stop_children(oipc_session_children *ch, oipc_session_counters *ctr)
 {
     uint64_t *radio_exits = radio_exit_counter(ctr, ch->radio_source);
+    const int64_t deadline = mono_ms() + OIPC_SESSION_CHILD_STOP_MS;
+    int killed = 0;
 
     kill_child(&ch->radio_pid, SIGTERM);
     kill_child(&ch->rx_pid, SIGTERM);
     kill_child(&ch->view_pid, SIGTERM);
-    for (int waited_ms = 0;; waited_ms += 10) {
+    for (;;) {
         reap_child(&ch->radio_pid, radio_exits, NULL);
         reap_child(&ch->rx_pid, &ctr->rx_exits, NULL);
         reap_child(&ch->view_pid, &ctr->view_exits, NULL);
         if (ch->radio_pid <= 0 && ch->rx_pid <= 0 && ch->view_pid <= 0) {
             return;
         }
-        if (waited_ms == OIPC_SESSION_CHILD_STOP_MS) {
+        if (!killed && mono_ms() >= deadline) {
+            killed = 1;
             kill_child(&ch->radio_pid, SIGKILL);
             kill_child(&ch->rx_pid, SIGKILL);
             kill_child(&ch->view_pid, SIGKILL);
         }
-        if (waited_ms >= OIPC_SESSION_CHILD_STOP_MS + 200) {
+        if (mono_ms() >= deadline + 200) {
             return;
         }
         usleep(10000);
