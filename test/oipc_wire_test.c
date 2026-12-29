@@ -11,6 +11,12 @@
 
 #include "oipc_wire.h"
 
+/* wfb-ng wifibroadcast.hpp SRC_MAC_THIRD_BYTE / DST_MAC_THIRD_BYTE */
+enum {
+    WFB_SRC_CHANNEL_OFF = 12,
+    WFB_DST_CHANNEL_OFF = 18,
+};
+
 static void write_be32(uint8_t *p, uint32_t v)
 {
     p[0] = (uint8_t)((v >> 24) & 0xffu);
@@ -19,15 +25,16 @@ static void write_be32(uint8_t *p, uint32_t v)
     p[3] = (uint8_t)(v & 0xffu);
 }
 
-static void fill_wfb_ieee(uint8_t *h, uint32_t channel_id)
+static void fill_wfb_ieee(uint8_t *h, uint32_t channel_id, uint8_t fc0)
 {
     static const uint8_t base[OIPC_IEEE80211_HDR_LEN] = {
         0x08, 0x01, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x57, 0x42,
         0x00, 0x00, 0x00, 0x00, 0x57, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     };
     memcpy(h, base, sizeof(base));
-    write_be32(h + OIPC_IEEE80211_CHANNEL_ID_OFF, channel_id);
-    write_be32(h + OIPC_IEEE80211_BSSID_CHANNEL_ID_OFF, channel_id);
+    h[0] = fc0;
+    write_be32(h + WFB_SRC_CHANNEL_OFF, channel_id);
+    write_be32(h + WFB_DST_CHANNEL_OFF, channel_id);
 }
 
 static void test_channel_id(void)
@@ -35,6 +42,9 @@ static void test_channel_id(void)
     assert(oipc_channel_id(0, 0) == 0u);
     assert(oipc_channel_id(1, 2) == 0x102u);
     assert(oipc_channel_id(0xffff, 0xff) == 0xffffffu);
+    assert(oipc_channel_id(0x12345u, 0x42u) == 0x1234542u);
+    assert(oipc_channel_id(0xffffffu, 0u) == 0xffffff00u);
+    assert(oipc_channel_id(0x1000000u, 0u) == 0u);
 }
 
 static void test_layout_constants(void)
@@ -50,7 +60,7 @@ static void test_ieee80211_match(void)
 {
     const uint32_t ch = oipc_channel_id(0xAABB, 0xCC);
     uint8_t frame[OIPC_IEEE80211_HDR_LEN + 4];
-    fill_wfb_ieee(frame, ch);
+    fill_wfb_ieee(frame, ch, OIPC_IEEE80211_FC0_DATA);
     memcpy(frame + OIPC_IEEE80211_HDR_LEN, "WFB!", 4);
 
     assert(oipc_ieee80211_match(frame, sizeof(frame), ch) == OIPC_WIRE_OK);
@@ -62,24 +72,46 @@ static void test_ieee80211_match(void)
     assert(payload == frame + OIPC_IEEE80211_HDR_LEN);
     assert(plen == 4u);
 
+    fill_wfb_ieee(frame, ch, OIPC_IEEE80211_FC0_RTS);
+    memcpy(frame + OIPC_IEEE80211_HDR_LEN, "RTS!", 4);
+    assert(oipc_ieee80211_match(frame, sizeof(frame), ch) == OIPC_WIRE_OK);
+    assert(oipc_ieee80211_payload(frame, sizeof(frame), ch, &payload, &plen) == OIPC_WIRE_OK);
+
+    fill_wfb_ieee(frame, ch, OIPC_IEEE80211_FC0_DATA);
     assert(oipc_ieee80211_match(frame, sizeof(frame), ch + 1u) == OIPC_WIRE_BAD_CHANNEL);
 
+    fill_wfb_ieee(frame, ch, OIPC_IEEE80211_FC0_DATA);
+    write_be32(frame + WFB_DST_CHANNEL_OFF, ch + 1u);
+    assert(oipc_ieee80211_match(frame, sizeof(frame), ch) == OIPC_WIRE_BAD_CHANNEL);
+
     frame[10] = 0x00;
-    fill_wfb_ieee(frame, ch);
+    fill_wfb_ieee(frame, ch, OIPC_IEEE80211_FC0_DATA);
     frame[10] = 0x00;
     assert(oipc_ieee80211_match(frame, sizeof(frame), ch) == OIPC_WIRE_BAD_MAC);
 
-    fill_wfb_ieee(frame, ch);
-    frame[0] = 0xb4;
+    fill_wfb_ieee(frame, ch, OIPC_IEEE80211_FC0_DATA);
+    frame[11] = 0x00;
+    assert(oipc_ieee80211_match(frame, sizeof(frame), ch) == OIPC_WIRE_BAD_MAC);
+
+    fill_wfb_ieee(frame, ch, OIPC_IEEE80211_FC0_DATA);
+    frame[1] = 0x02;
     assert(oipc_ieee80211_match(frame, sizeof(frame), ch) == OIPC_WIRE_BAD_FRAME);
 
-    fill_wfb_ieee(frame, ch);
+    fill_wfb_ieee(frame, ch, OIPC_IEEE80211_FC0_DATA);
+    frame[0] = 0xaa;
+    assert(oipc_ieee80211_match(frame, sizeof(frame), ch) == OIPC_WIRE_BAD_FRAME);
+
+    fill_wfb_ieee(frame, ch, OIPC_IEEE80211_FC0_DATA);
     frame[4] = 0x01;
     assert(oipc_ieee80211_match(frame, sizeof(frame), ch) == OIPC_WIRE_BAD_FRAME);
 
-    fill_wfb_ieee(frame, ch);
+    fill_wfb_ieee(frame, ch, OIPC_IEEE80211_FC0_DATA);
     assert(oipc_ieee80211_match(frame, OIPC_IEEE80211_HDR_LEN - 1u, ch) == OIPC_WIRE_TRUNCATED);
     assert(oipc_ieee80211_payload(frame, 8, ch, NULL, NULL) == OIPC_WIRE_TRUNCATED);
+
+    fill_wfb_ieee(frame, ch, OIPC_IEEE80211_FC0_DATA);
+    assert(oipc_ieee80211_match(frame, OIPC_IEEE80211_HDR_LEN, ch) == OIPC_WIRE_OK);
+    assert(oipc_ieee80211_payload(frame, OIPC_IEEE80211_HDR_LEN, ch, NULL, NULL) == OIPC_WIRE_BAD_FRAME);
 }
 
 static void test_wrxfwd(void)

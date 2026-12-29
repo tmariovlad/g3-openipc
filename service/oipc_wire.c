@@ -28,9 +28,10 @@ static uint64_t read_be64(const uint8_t *p)
     return ((uint64_t)read_be32(p) << 32) | (uint64_t)read_be32(p + 4);
 }
 
-uint32_t oipc_channel_id(uint16_t link_id, uint8_t radio_port)
+uint32_t oipc_channel_id(uint32_t link_id, uint8_t radio_port)
 {
-    return ((uint32_t)link_id << 8) | (uint32_t)radio_port;
+    link_id &= OIPC_WFB_LINK_ID_MASK;
+    return (link_id << 8) | (uint32_t)radio_port;
 }
 
 uint32_t oipc_ieee80211_read_channel_id(const uint8_t *ieee_hdr)
@@ -43,7 +44,8 @@ static oipc_wire_status ieee80211_check_layout(const uint8_t *buf, size_t len)
     if (len < OIPC_IEEE80211_HDR_LEN) {
         return OIPC_WIRE_TRUNCATED;
     }
-    if (buf[0] != OIPC_IEEE80211_FC0_DATA || buf[1] != OIPC_IEEE80211_FC1_TODS) {
+    if ((buf[0] != OIPC_IEEE80211_FC0_DATA && buf[0] != OIPC_IEEE80211_FC0_RTS) ||
+        buf[1] != OIPC_IEEE80211_FC1_TODS) {
         return OIPC_WIRE_BAD_FRAME;
     }
     if (memcmp(buf + 4, ieee80211_broadcast, sizeof(ieee80211_broadcast)) != 0) {
@@ -77,6 +79,9 @@ oipc_wire_status oipc_ieee80211_payload(const uint8_t *buf, size_t len, uint32_t
     oipc_wire_status st = oipc_ieee80211_match(buf, len, channel_id);
     if (st != OIPC_WIRE_OK) {
         return st;
+    }
+    if (len <= OIPC_IEEE80211_HDR_LEN) {
+        return OIPC_WIRE_BAD_FRAME;
     }
     if (payload != NULL) {
         *payload = buf + OIPC_IEEE80211_HDR_LEN;

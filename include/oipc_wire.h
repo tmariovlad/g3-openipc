@@ -2,6 +2,9 @@
 /*
  * WFB-NG on-wire layouts and bounds-checked parsers for the OpenIPC receiver.
  * Derived from third_party/wfb-ng/src/wifibroadcast.hpp and rx.cpp (GPL-3.0).
+ *
+ * AGPL: the GPL-2.0 usb forwarder must not include this header; duplicate only
+ * the wrxfwd wire layout there if needed.
  */
 #ifndef OIPC_WIRE_H
 #define OIPC_WIRE_H
@@ -32,7 +35,10 @@ extern "C" {
 #define OIPC_IEEE80211_MAC_PREFIX_0 0x57u
 #define OIPC_IEEE80211_MAC_PREFIX_1 0x42u
 #define OIPC_IEEE80211_FC0_DATA 0x08u
+#define OIPC_IEEE80211_FC0_RTS 0xb4u
 #define OIPC_IEEE80211_FC1_TODS 0x01u
+
+#define OIPC_WFB_LINK_ID_MASK 0xffffffu
 
 #define OIPC_IEEE80211_SRC_MAC_PREFIX_OFF 10u
 #define OIPC_IEEE80211_CHANNEL_ID_OFF 12u
@@ -88,7 +94,7 @@ typedef struct {
     oipc_wrxfwd rx_info;
 } oipc_wrxfwd_dedup;
 
-uint32_t oipc_channel_id(uint16_t link_id, uint8_t radio_port);
+uint32_t oipc_channel_id(uint32_t link_id, uint8_t radio_port);
 
 oipc_wire_status oipc_ieee80211_match(const uint8_t *buf, size_t len, uint32_t channel_id);
 
@@ -104,6 +110,7 @@ oipc_wire_status oipc_fwd_datagram(const uint8_t *buf, size_t len, oipc_wrxfwd *
 
 oipc_wire_status oipc_wsession_hdr_decode(const uint8_t *buf, size_t len, oipc_wsession_hdr *out);
 
+/* buf is the ChaCha20-Poly1305 plaintext body, not ciphertext from the air. */
 oipc_wire_status oipc_wsession_data_decode(const uint8_t *buf, size_t len, oipc_wsession_data *out,
                                            size_t *tags_len);
 
