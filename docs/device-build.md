@@ -1,8 +1,8 @@
 # Device build (tinkerglass NDK)
 
 This mod’s `mod.json` declares the C NDK programs (`openipc_info`, `oipc_session`, `oipc_rx`,
-`oipc_view`). `oipc_usb` (USB adapter source under `usb/`) and any future onboard source are
-deliberately not in `build.bins` until the builder supports them (below). Host tests compile, link,
+`oipc_view`). `oipc_usb` (USB adapter source under `usb/`) and `oipc_onboard` (onboard radio,
+`service/oipc_onboard.c`) are deliberately not in `build.bins` yet (below). Host tests compile, link,
 and exercise the C stack and manifest on the build host; goggles binaries need the Android NDK via
 `./tg dev pack` (tinkerglass SDK pinned in CI).
 
@@ -39,7 +39,11 @@ into devourer).
 
 Sources are **not** committed here; see `THIRD-PARTY-NOTICES`.
 
-`service/oipc_onboard.c` is not on `main`, so **no `oipc_onboard` binary** is declared.
+## `oipc_onboard`
+
+`service/oipc_onboard.c` is C and is built and tested on the host by `test/lane-o-onb-wfb.sh`. It is
+**not declared** in `build.bins` because its goggles build has not been checked: the host tests do not
+compile the `__ANDROID__` parts of `service/onboard/`.
 
 ## Checking a release
 
@@ -55,6 +59,6 @@ bash tools/check_build.sh out/mod-pack/openipc/files/mods/openipc/bin/*
 - Whether the mod fits the 3 MiB code budget together on goggles.
 - `oipc_view` / `video_out` against real `libvdec` / `libgui` on device (host tests use fakes).
 - Full `oipc_usb` link with devourer + libusb and USB host mode on hardware.
-- Any onboard radio binary (not declared until `oipc_onboard.c` exists).
+- `oipc_onboard`, including the `__ANDROID__` capture code in `service/onboard/` (not declared).
 
 No release or publishing workflow is added; CI runs host tests and reusable `mod-build` only.

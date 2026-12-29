@@ -68,23 +68,28 @@ assert "oipc_usb" not in bins, (
     "oipc_usb must not be in build.bins: stock tinkerglass eb2565f9 compiles C only "
     "(see docs/device-build.md); declaring it breaks ./tg dev pack in CI"
 )
-assert "oipc_onboard" not in bins, "oipc_onboard must not be declared until service/oipc_onboard.c is on main"
+assert "oipc_onboard" not in bins, (
+    "oipc_onboard must not be declared until its goggles build has been checked (see docs/device-build.md)"
+)
 
 mod_dir = os.path.dirname(mod_path)
 for rel in ("usb/oipc_usb.cpp", "usb/oipc_usb_devourer.cpp"):
     assert os.path.isfile(os.path.join(mod_dir, rel)), (
         rel + " must exist while oipc_usb is undeclared in build.bins"
     )
+assert os.path.isfile(os.path.join(mod_dir, "service/oipc_onboard.c")), (
+    "service/oipc_onboard.c must exist: the description names the program"
+)
 
 desc = mod.get("description", "")
 assert re.search(
-    r"onboard radio code is ported in service/onboard/ and tested on the host only;\s+"
-    r"there is no oipc_onboard program yet",
+    r"onboard radio program \(oipc_onboard, service/onboard/\) is tested on the host only;\s+"
+    r"it is not in build\.bins and has not been built for the goggles",
     desc,
     re.I,
 ), (
-    "description must state onboard is ported in service/onboard/ (host only) "
-    "and that oipc_onboard is not built yet"
+    "description must state that oipc_onboard is tested on the host only "
+    "and has not been built for the goggles"
 )
 
 for unit in bins.values():
