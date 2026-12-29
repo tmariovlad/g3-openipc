@@ -103,6 +103,7 @@ int main(int argc, char **argv)
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
+    signal(SIGPIPE, SIG_IGN); /* the radio's guardian may be gone: that is an error to handle */
 
     for (i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--channel-id") == 0 && i + 1 < argc) {
@@ -174,6 +175,7 @@ int main(int argc, char **argv)
     opts.bw_mhz = 10;
     opts.onboard_frame_cb = on_frame;
     opts.onboard_frame_user = &run;
+    opts.stop = &g_stop;
 
     if (falcon_transport_sparrow2_sdr.open(&transport, &opts) != 0) {
         fprintf(stderr, "oipc_onboard: transport open failed: %s\n", transport.status);
@@ -195,7 +197,7 @@ int main(int argc, char **argv)
         if (errno == 0) {
             break;
         }
-        fprintf(stderr, "oipc_onboard: read error: %s\n", strerror(errno));
+        fprintf(stderr, "oipc_onboard: read error: %s (%s)\n", transport.status, strerror(errno));
         exit_code = 1;
         break;
     }

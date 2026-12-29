@@ -67,6 +67,14 @@ typedef struct {
 extern const iqcap_band_word_t g_iqcap_band_words[IQCAP_BAND_COUNT];
 extern const iqcap_fw_guard_t  g_iqcap_fw_guards[IQCAP_GUARD_COUNT];
 
+/* The radio's search list is moved to a channel no O4 aircraft uses, or DJI's firmware, which still runs under the
+ * hook, links with one that is switched on. scan: the list's first word. */
+#define IQCAP_PARK_CH  (2284u + 5633u - 5470u)
+typedef enum { IQCAP_PARK_WAIT = 0, IQCAP_PARK_WRITE, IQCAP_PARK_CHECK } iqcap_park_action_t;
+iqcap_park_action_t iqcap_park_next(uint32_t scan);
+/* Whether the radio listens on the parking channel, or on ours already. */
+int iqcap_park_tuned(uint32_t tuned, uint32_t ours);
+
 typedef int (*iqcap_read_word_cb)(uint32_t addr, uint32_t *out_val, void *ctx);
 
 /* Verifies ALL 10 01.00.1600 AP+CP firmware words before touching Sparrow2 RAM.
@@ -79,12 +87,12 @@ uint64_t iqcap_needed_bytes(uint32_t dur_ms);
 int      iqcap_check_free_space(const char *out_path, uint64_t needed_bytes,
                                 uint64_t *avail_out, char *errbuf, size_t errlen);
 
-/* Preflight checks (read-only except acquiring non-blocking flock on service.lock).
+/* Preflight checks (only takes, and if need be creates, service.lock).
  * Refuses start if FILES_FLYING exists, service.lock is held, or hook file missing/bad size. */
 int iqcap_check_live_preflight(const char *analog_dir, const char *hook_path,
                                int *out_lock_fd, char *errbuf, size_t errlen);
 
-/* Preflight checks (read-only except acquiring non-blocking flock on service.lock).
+/* Preflight checks (only takes, and if need be creates, service.lock).
  * Refuses start if FILES_FLYING exists, service.lock is held, hook file missing/bad size,
  * or parent filesystem lacks needed_bytes + 32 MiB free space. */
 int iqcap_check_preflight(const char *analog_dir, const char *hook_path,
@@ -101,23 +109,21 @@ int iqcap_hook_path_for_exe(const char *exe_path, char *out, size_t cap);
  * the preferred path that was checked so the caller can report ENOENT accurately). */
 int iqcap_resolve_hook_path(const char *exe_path, char *out, size_t cap);
 
-/* Shared boot_id marker helpers for SERVICE_RADIO. */
-int  iqcap_write_boot_id_marker(const char *analog_dir);
-void iqcap_remove_boot_id_marker(const char *analog_dir);
-
 /* Reusable I12 Sparrow2 radio lifecycle helpers (implemented in iq_cap_radio.c). */
 void   iqcap_gfsk_back(void);
 int    iqcap_gfsk_quiet(void);
-int    iqcap_radio_stock(int wait_back);
+/* The two halves of a restore, for oipc_radio_ops. */
+int    iqcap_radio_put_back(void *ctx, int attempt);
+int    iqcap_radio_is_back(void *ctx);
 int    iqcap_radio_load_unmodified(const char *hook_path, const volatile sig_atomic_t *stop,
                                    char *errbuf, size_t errlen);
 int    iqcap_radio_open_hooked(int *ep_in, int *ep_out, const volatile sig_atomic_t *stop);
 int    iqcap_radio_park_and_tune(int fd, int ep_in, int ep_out, uint32_t freq_mhz, int gain_db,
-                                 const volatile sig_atomic_t *stop);
-int    iqcap_radio_restore_and_park(int fd, int ep_in, int ep_out);
+                                 const volatile sig_atomic_t *stop, char *errbuf, size_t errlen);
 size_t iqcap_radio_build_gapless_gain_msg(void *dst, size_t cap, int db);
 
-/* Thermal / fan logcat helper (Goggles 3 has no /sys/class/thermal/thermal_zone*). */
+/* Fan and temperature lines of the log. Not used by the watchdog: no line firmware 01.00.1600 is known to write gives
+ * the processor's temperature (radio_guard.h reads it from the processor's own monitor). */
 int iqcap_parse_thermal_logcat_line(const char *line, int *temp_c_out, int *fan_rpm_out);
 const char *iqcap_thermal_hint_cmd(void);
 

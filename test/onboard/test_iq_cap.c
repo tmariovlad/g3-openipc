@@ -116,6 +116,17 @@ static void test_preflight_guards(void)
     close(held);
     unlink(lock_path);
 
+    /* No lock file yet: it is created, so two receivers never both go on without one. */
+    {
+        int first = -1, second = -1;
+        assert(iqcap_check_live_preflight(analog_dir, hook_path, &first, err, sizeof(err)) == 0);
+        assert(first >= 0 && access(lock_path, F_OK) == 0);
+        assert(iqcap_check_live_preflight(analog_dir, hook_path, &second, err, sizeof(err)) != 0);
+        assert(strstr(err, "held") != NULL);
+        close(first);
+        unlink(lock_path);
+    }
+
     /* Missing hook refusal: real ENOENT + analog-mod-missing hint (not Permission denied). */
     unlink(hook_path);
     errno = 0;
@@ -174,7 +185,18 @@ static void test_preflight_guards(void)
     assert(iqcap_parse_thermal_logcat_line("I dji_sys: DUSS7F temp:54 fan:4200", &tc, &rpm) == 3);
     assert(tc == 54 && rpm == 4200);
     assert(iqcap_parse_thermal_logcat_line("I unrelated: temp:99 fan:9999", &tc, &rpm) == 0);
+    /* What firmware 01.00.1600 is documented to log. None of it is the processor's temperature: the first is the
+     * battery, in tenths. The watchdog therefore reads the processor's own monitor (radio_guard.c). */
+    static const char *const real[] = {
+        "I DUSS7F  : 1,10,real_soc:100,bat_on_charge:0,temperature:250,len:43",
+        "I DUSS5A  : fan capture cnt[0:8]: period[0], cycle[0], duty[50], target[60], rps[120], rpm[7200]",
+        "E DUSS5A  :            e3t_temperature_group, 0<-> 612,  60, 0, 0, 0",
+        "E DUSS5A  :             rf_temperature_group, 0<-> 990,  60, 0, 0, 0",
+    };
+    for (size_t i = 0; i < sizeof real / sizeof *real; i++)
+        assert((iqcap_parse_thermal_logcat_line(real[i], &tc, &rpm) & 1) == 0);
 
+    unlink(lock_path);
     rmdir(analog_dir);
     rmdir(tmpdir);
     printf("[PASS] preflight FILES_FLYING, service.lock, hook bounds, and DUSS7F thermal parser\n");
@@ -227,6 +249,33 @@ static void test_gapless_gain_msg_bytes(void)
     printf("[PASS] gapless gain wire-message regression vectors stable (-20/0/+31 dB)\n");
 }
 
+static void test_parking(void)
+{
+    const uint32_t parked = 0x00040000u | IQCAP_PARK_CH, ours = 2284u + (5805u - 5470u);
+    /* the firmware's own search list is there: overwrite it at once */
+    assert(iqcap_park_next(0x00040a00u) == IQCAP_PARK_WRITE);
+    assert(iqcap_park_next(parked) == IQCAP_PARK_CHECK);
+    /* values it passes through, and one seen on other goggles that nobody has explained: never written over */
+    assert(iqcap_park_next(0u) == IQCAP_PARK_WAIT);
+    assert(iqcap_park_next(0x000403fcu) == IQCAP_PARK_WAIT);
+    /* listening on the parking channel, or on ours when the USB link was opened again */
+    assert(iqcap_park_tuned(IQCAP_PARK_CH, ours) && iqcap_park_tuned(0x00010000u | ours, ours));
+    assert(!iqcap_park_tuned(2284u + (5746u - 5470u), ours));
+    printf("[PASS] radio parking decisions\n");
+}
+
+/* The register that switches the power amplifiers on (0x5200c814) and its neighbours take no write from us. */
+static void test_no_amplifier_writes(void)
+{
+    uint32_t m[64];
+    const size_t n = iqcap_radio_build_gapless_gain_msg(m, sizeof m, 10);
+    assert(n == 24u + 19u * 8u);
+    for (size_t i = 6; i < n / 4u; i += 2) assert(m[i] < 0x5200c810u || m[i] > 0x5200c820u);
+    for (size_t i = 0; i < IQCAP_BAND_COUNT; i++)
+        assert(g_iqcap_band_words[i].addr < 0x5200c810u || g_iqcap_band_words[i].addr > 0x5200c820u);
+    printf("[PASS] no write to the power amplifier switches\n");
+}
+
 int main(void)
 {
     alarm(600);
@@ -234,6 +283,8 @@ int main(void)
     test_clamps_and_sizes();
     test_preflight_guards();
     test_gapless_gain_msg_bytes();
+    test_parking();
+    test_no_amplifier_writes();
     printf("ALL falcon_iq_cap SAFETY TESTS PASSED\n");
     return 0;
 }

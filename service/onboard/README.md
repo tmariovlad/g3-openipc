@@ -4,7 +4,7 @@ The files here were copied from
 [Tinkerglass-Mod-Falcon](https://github.com/djedenn/Tinkerglass-Mod-Falcon) at
 commit `6511e516c225375950d3e0d9d5ceb6f2df4fd497`
 (AGPL-3.0-or-later, Copyright (c) 2026 Falcon Project Contributors), except
-`oipc_onboard.h` and `onboard_synth_payload.h`, with
+`oipc_onboard.h`, `radio_guard.c`, `radio_guard.h` and `onboard_synth_payload.h`, with
 `test/onboard/test_ofdm.c`, `test/onboard/test_iq_cap.c`,
 `service/onboard/ofdm_bench_main.c`, and
 `tools/onboard_ofdm_forensics.py`. See `NOTICE.falcon` and
@@ -42,8 +42,25 @@ commit `6511e516c225375950d3e0d9d5ceb6f2df4fd497`
   `on_mpdu` with full 802.11 PSDUs (not linked into the goggles service).
 - `onboard_synth_payload.h`: shared payload verifier for synthetic replay tests and
   the bench (matches `tools/onboard_ofdm_forensics.py --synth`).
-- Safety guards, temperature watchdog, flying/service.lock preflight, guardian
-  restore of stock radio, and receive-only hook usage are unchanged.
+- Radio ownership and safety are ours now (`radio_guard.c`, tested by
+  `test/lane-o-onb-guard.sh`; none of it has run on goggles):
+  - Only the guardian process puts DJI's firmware back, and it keeps the locks
+    until that firmware answers. A receiver started meanwhile waits. In Falcon's
+    version the guardian gave up the lock first, so a channel change could load
+    the radio in the middle of a restore.
+  - The marker file that says "the radio is not DJI's" is deleted only after a
+    successful restore. Otherwise the Analog mod's part in DJI's UI tries again.
+  - The guardian also acts when it is told to stop itself (tinkerglass stops all
+    programs and kills them 3 s later) and when the receiver hangs for 15 s.
+  - The processor's temperature comes from its own monitor (`omc`), not from log
+    lines, none of which gives it. No reading, or none that changes for a minute,
+    stops the radio like 82 C does.
+  - No start while it cannot be known whether an O4 aircraft is armed. The Analog
+    mod writes that, so that mod must be installed and on.
+  - No start while OpenOFDM, fpvOS, Walksnail or Raven has the radio.
+  - DJI's 2.4 GHz module is left alone for the first minute after power-on.
+  - A radio that cannot be moved off O4's channels counts as a failed load, and
+    the reset pulse is 120 ms instead of 20.
 - Host tests: `test/lane-o-onb-port.sh` (unit tests, `iq_cap_safety`, synthetic
   10 MHz replay for MCS1–MCS4 and 802.11a, noise/CFO/truncated/corrupt checks).
 - `test/onboard/test_ofdm.c`: Falcon MAC filter, salvage, and early-abort tests

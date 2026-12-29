@@ -59,7 +59,7 @@ typedef struct {
 
 #define IFACE               10u
 #define HOOK_MAGIC          0x494a444fu
-#define PARK_CH             (2284u + 5633u - 5470u)
+#define PARK_CH             IQCAP_PARK_CH
 #define RADIO_FRAME_MAX     32768u
 #define URBS                128
 #define CHUNK_FRAMES        64u
@@ -142,7 +142,6 @@ static const uint32_t DC_TBL[8] = {
     0x7120ec44u, 0x7120ec60u, 0x7120ec7cu, 0x7120ec98u
 };
 #define SCAN_CH    0x71286ab0u
-#define SCAN_STOCK 0x00040a00u
 #define TUNED      0x71248f7cu
 
 static uint64_t now_us(void)
@@ -260,6 +259,8 @@ static uint8_t *slurp(const char *path, size_t max, size_t *len)
     return NULL;
 }
 
+#define RESET_US 120000             /* long enough for the supply to fall; 20 ms was not always (OpenOFDM) */
+
 static int radio_reset(int ms)
 {
     int fd = open(PATH_RADIO_RESET, O_WRONLY | O_CLOEXEC);
@@ -267,24 +268,34 @@ static int radio_reset(int ms)
     int ok = write(fd, "0", 1) == 1;
     (void)power_on(PATH_RADIO_POWER_1);
     (void)power_on(PATH_RADIO_POWER_2);
-    usleep(20000);
+    usleep(RESET_US);
     ok &= write(fd, "1", 1) == 1;
     close(fd);
     char path[64];
-    for (int i = 0; i < ms / 20 && usb_find(0x2ca3, 0x1020, path); i++) usleep(20000);
-    return ok ? 0 : -1;
+    int there = 1;
+    for (int i = 0; i <= ms / 20 && (there = usb_find(0x2ca3, 0x1020, path)); i++) usleep(20000);
+    return ok && !there ? 0 : -1;       /* still there: it was not reset */
 }
 
-int iqcap_radio_stock(int wait_back)
+int iqcap_radio_put_back(void *ctx, int attempt)
 {
-    (void)agent_set(SDRS_AGENT, SDRS_AGENT_SVC, 0, wait_back ? AGENT_TIMEOUT_MS : 500);
-    if (radio_reset(wait_back ? 2000 : 300) < 0) return -1;
-    if (agent_set(SDRS_AGENT, SDRS_AGENT_SVC, 1, wait_back ? AGENT_TIMEOUT_MS : 500) < 0) return -1;
-    if (!wait_back) return 0;
-    int fd = usb_wait(0x2ca3, 0x1020, 20000, NULL);
-    if (fd < 0) return -1;
-    close(fd);
+    (void)ctx;
+    iqcap_gfsk_back();
+    (void)agent_set(SDRS_AGENT, SDRS_AGENT_SVC, 0, attempt ? AGENT_TIMEOUT_MS : 500);
+    /* DJI's service never beside a hooked radio: it would save the blank pairing we loaded over the real one. */
+    if (radio_reset(attempt ? 2000 : 300) < 0) return -1;
+    (void)agent_set(SDRS_AGENT, SDRS_AGENT_SVC, 1, 0);
     return 0;
+}
+
+int iqcap_radio_is_back(void *ctx)
+{
+    (void)ctx;
+    char v[PROP_VALUE_MAX] = "";
+    const int fd = usb_wait(0x2ca3, 0x1020, 25000, NULL);
+    if (fd < 0) return 0;
+    close(fd);
+    return __system_property_get(SDRS_AGENT_SVC, v) > 0 && strcmp(v, "running") == 0;
 }
 
 static int send_bootloader(int fd)
@@ -664,7 +675,9 @@ static int set_fixed_gain_idle(int fd, int ep_in, int ep_out, int db)
     return (r.magic == HOOK_MAGIC && r.cmd == CMD_WRITE && r.status == n) ? 0 : -1;
 }
 
-static int park_search(int fd, int ep_in, int ep_out, int wait_ms, const volatile sig_atomic_t *stop)
+/* 0 when the radio listens away from O4's channels. *seen: the search list's first word as last read. */
+static int park_search(int fd, int ep_in, int ep_out, int wait_ms, uint32_t ours, uint32_t *seen,
+                       const volatile sig_atomic_t *stop)
 {
     static const struct { req_t q; uint32_t w[4][2]; } m = {
         { HOOK_MAGIC, CMD_WRITE, { 4, 0, 0, 0 } },
@@ -676,12 +689,17 @@ static int park_search(int fd, int ep_in, int ep_out, int wait_ms, const volatil
         uint32_t v = 0;
         if (hook_read_word(fd, ep_in, ep_out, SCAN_CH, &v) == 0) {
             rsp_t r;
-            if (v == SCAN_STOCK) {
+            *seen = v;
+            switch (iqcap_park_next(v)) {
+            case IQCAP_PARK_WRITE:
                 (void)usb_bulk(fd, ep_out, &m, sizeof(m), 1000);
                 (void)usb_bulk(fd, ep_in, &r, sizeof(r), 3000);
-            } else if (v == m.w[0][1] && hook_read_word(fd, ep_in, ep_out, TUNED, &v) == 0 &&
-                       (v & 0xffffu) == PARK_CH) {
-                return 0;
+                break;
+            case IQCAP_PARK_CHECK:
+                if (hook_read_word(fd, ep_in, ep_out, TUNED, &v) == 0 && iqcap_park_tuned(v, ours)) return 0;
+                break;
+            case IQCAP_PARK_WAIT:
+                break;
             }
         }
         usleep(500);
@@ -859,48 +877,32 @@ int iqcap_radio_open_hooked(int *ep_in, int *ep_out, const volatile sig_atomic_t
 }
 
 int iqcap_radio_park_and_tune(int fd, int ep_in, int ep_out, uint32_t freq_mhz, int gain_db,
-                              const volatile sig_atomic_t *stop)
+                              const volatile sig_atomic_t *stop, char *errbuf, size_t errlen)
 {
-    if (freq_mhz < 5470u || freq_mhz > 5969u) return -1;
-    (void)park_search(fd, ep_in, ep_out, 4000, stop);
+    if (freq_mhz < 5470u || freq_mhz > 5969u) {
+        snprintf(errbuf, errlen, "%u MHz is outside the radio's band", freq_mhz);
+        return -1;
+    }
+    uint32_t tune_st = 1, seen = 0;
+    uint32_t ch_code = 2284u + (freq_mhz - 5470u);
+    if (park_search(fd, ep_in, ep_out, 4000, ch_code, &seen, stop) < 0) {
+        snprintf(errbuf, errlen, "the radio still searches for O4 aircraft (search word 0x%08x)", seen);
+        return -1;
+    }
     int ready = 0;
     for (int i = 0; i < 50 && !(stop && *stop); i++) {
         if (gain_known_usb(fd, ep_in, ep_out)) { ready = 1; break; }
         usleep(100000);
     }
     if (!ready || set_fixed_gain_idle(fd, ep_in, ep_out, gain_db) < 0) {
+        snprintf(errbuf, errlen, "%s", ready ? "the gain could not be set" : "unknown gain table");
         return -1;
     }
-    uint32_t tune_st = 1;
-    uint32_t ch_code = 2284u + (freq_mhz - 5470u);
     for (int i = 0; i < 5; i++) {
         if (hook_cmd(fd, ep_in, ep_out, CMD_TUNE, ch_code, &tune_st) == 0 && tune_st == 0) break;
     }
+    if (tune_st != 0) snprintf(errbuf, errlen, "tuning to %u MHz failed", freq_mhz);
     return tune_st == 0 ? 0 : -1;
-}
-
-int iqcap_radio_restore_and_park(int fd, int ep_in, int ep_out)
-{
-    struct { req_t q; uint32_t w[19][2]; } m;
-    rsp_t r;
-    unsigned n = 0;
-    for (int i = 0; i < 5; i++) {
-        m.w[n][0] = GAIN_TBL[i].addr;      m.w[n++][1] = GAIN_TBL[i].a;
-        m.w[n][0] = GAIN_TBL[i].addr + 4u; m.w[n++][1] = GAIN_TBL[i].b;
-    }
-    for (int i = 0; i < 8; i++) {
-        m.w[n][0] = DC_TBL[i]; m.w[n++][1] = DC_STOCK;
-    }
-    m.w[n][0] = SEARCH_WORD; m.w[n++][1] = SEARCH_STOCK;
-    m.q = (req_t){ HOOK_MAGIC, CMD_WRITE, { n, 0, 0, 0 } };
-    int rc = 0;
-    if (usb_bulk(fd, ep_out, &m, sizeof(m), 1000) != (int)sizeof(m) ||
-        usb_bulk(fd, ep_in, &r, sizeof(r), 3000) != (int)sizeof(r) ||
-        r.magic != HOOK_MAGIC || r.cmd != CMD_WRITE || r.status != n) {
-        rc = -1;
-    }
-    if (hook_cmd(fd, ep_in, ep_out, CMD_TUNE, PARK_CH, NULL) < 0) rc = -1;
-    return rc;
 }
 
 int iqcap_child_capture(const iqcap_run_cfg_t *cfg, const volatile sig_atomic_t *stop)
@@ -908,7 +910,9 @@ int iqcap_child_capture(const iqcap_run_cfg_t *cfg, const volatile sig_atomic_t 
     int ep_in = 0, ep_out = 0;
     int fd = iqcap_radio_open_hooked(&ep_in, &ep_out, stop);
     if (fd < 0) return 1;
-    if (iqcap_radio_park_and_tune(fd, ep_in, ep_out, cfg->freq_mhz, cfg->gain_db, stop) < 0) {
+    char err[160] = "";
+    if (iqcap_radio_park_and_tune(fd, ep_in, ep_out, cfg->freq_mhz, cfg->gain_db, stop, err, sizeof(err)) < 0) {
+        fprintf(stderr, "%s\n", err);
         close(fd);
         return 1;
     }
@@ -1039,7 +1043,8 @@ int iqcap_child_capture(const iqcap_run_cfg_t *cfg, const volatile sig_atomic_t 
 
 void iqcap_gfsk_back(void) {}
 int  iqcap_gfsk_quiet(void) { return 0; }
-int  iqcap_radio_stock(int wait_back) { (void)wait_back; return 0; }
+int  iqcap_radio_put_back(void *ctx, int attempt) { (void)ctx; (void)attempt; return -1; }
+int  iqcap_radio_is_back(void *ctx) { (void)ctx; return 0; }
 int  iqcap_radio_load_unmodified(const char *hook_path, const volatile sig_atomic_t *stop,
                                  char *errbuf, size_t errlen)
 {
@@ -1053,14 +1058,9 @@ int  iqcap_radio_open_hooked(int *ep_in, int *ep_out, const volatile sig_atomic_
     return -1;
 }
 int  iqcap_radio_park_and_tune(int fd, int ep_in, int ep_out, uint32_t freq_mhz, int gain_db,
-                               const volatile sig_atomic_t *stop)
+                               const volatile sig_atomic_t *stop, char *errbuf, size_t errlen)
 {
-    (void)fd; (void)ep_in; (void)ep_out; (void)freq_mhz; (void)gain_db; (void)stop;
-    return -1;
-}
-int  iqcap_radio_restore_and_park(int fd, int ep_in, int ep_out)
-{
-    (void)fd; (void)ep_in; (void)ep_out;
+    (void)fd; (void)ep_in; (void)ep_out; (void)freq_mhz; (void)gain_db; (void)stop; (void)errbuf; (void)errlen;
     return -1;
 }
 int  iqcap_child_capture(const iqcap_run_cfg_t *cfg, const volatile sig_atomic_t *stop)

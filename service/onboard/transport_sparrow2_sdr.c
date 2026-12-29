@@ -11,10 +11,10 @@
  *
  * Android safety guarantees (100% I12-compliant):
  *   - Uses unmodified mods/analog/assets/radio_hook.bin + all 10 01.00.1600 word guards
- *   - Zero TX writes; refuses to start if FILES_FLYING exists or analog service.lock is held
- *   - Dedicated guardian child process ignores SIGINT/SIGTERM/SIGHUP, blocks on a pipe, and
- *     unconditionally restores stock O4 (gfsk_back + radio_stock(1)) even if falcon_rx crashes
- *   - Watchdog thread stops SDR & restores O4 on FILES_FLYING or SoC temp >= 82 C (2x)
+ *   - Zero TX writes; refuses to start while an O4 aircraft is armed or that cannot be known, while another mod has
+ *     the radio, or without a reading of the processor's temperature
+ *   - The guardian (radio_guard.h) puts DJI's firmware back however this process ends, and keeps the locks until then
+ *   - Watchdog thread stops the SDR on an armed aircraft, at 82 C (2x), or when the temperature is no longer measured
  *   - Host-paced gapless AGC (-20..+31 dB, IQP_F_FAST_GAIN OFF, IQP_F_CP_OFFLOAD OFF)
  *   - USB ingest locks best antenna and extracts FIQ1_FMT_IQ8 (4x lower memory bandwidth)
  *
@@ -26,6 +26,7 @@
 #include "fiq1.h"
 #include "iq_cap_safety.h"
 #include "ofdm_types.h"
+#include "radio_guard.h"
 #include "sparrow2_ctrl.h"
 
 #include <errno.h>
@@ -47,7 +48,6 @@
 #include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
-#include <sys/wait.h>
 #endif
 
 #define SP2_BURST_SLOTS       48u
@@ -241,12 +241,11 @@ typedef struct {
 
 #ifdef __ANDROID__
     char analog_dir[256];
+    char run_root[256];
     char hook_path[512];
-    char flying_path[512];
-    int lock_fd;
-    int guardian_fd;
-    pid_t guardian_pid;
-    int radio_loaded;
+    oipc_radio radio;
+    oipc_heat_watch heat;
+    uint32_t feed_steps;        /* atomic: the USB reader still does something */
     pthread_t th_watchdog;
     int th_watchdog_started;
 #else
@@ -989,84 +988,68 @@ static void sp2_resolve_hook_path(char *out, size_t cap)
     }
 }
 
-static int sp2_read_thermal_c(int *out_c)
+static int64_t sp2_uptime_ms(void)
 {
-    /* Try sysfs thermal_zone first, then Goggles 3 DUSS7F/DUSS5A logcat lines. */
-    DIR *d = opendir("/sys/class/thermal");
-    if (d) {
-        int best = -1;
-        struct dirent *e;
-        while ((e = readdir(d)) != NULL) {
-            if (strncmp(e->d_name, "thermal_zone", 12) != 0) continue;
-            char p[300], b[32];
-            snprintf(p, sizeof(p), "/sys/class/thermal/%s/temp", e->d_name);
-            int fd = open(p, O_RDONLY | O_CLOEXEC);
-            if (fd < 0) continue;
-            ssize_t n = read(fd, b, sizeof(b) - 1);
-            close(fd);
-            if (n <= 0) continue;
-            b[n] = '\0';
-            int v = (int)strtol(b, NULL, 10);
-            if (v > 1000) v /= 1000;
-            if (v > best && v < 150) best = v;
-        }
-        closedir(d);
-        if (best >= 0) { *out_c = best; return 0; }
-    }
-
-    FILE *fp = popen("logcat -d -t 60 2>/dev/null", "r");
-    if (!fp) return -1;
-    int got = -1, best = -1;
-    char line[256];
-    while (fgets(line, sizeof(line), fp)) {
-        int tc = 0;
-        if ((iqcap_parse_thermal_logcat_line(line, &tc, NULL) & 1) && tc > 0 && tc < 150) {
-            if (tc > best) best = tc;
-            got = 0;
-        }
-    }
-    pclose(fp);
-    if (got == 0 && out_c) *out_c = best;
-    return got;
+    struct timespec t;
+    clock_gettime(CLOCK_BOOTTIME, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
+
+static void sp2_fed(sp2_ctx_t *s) { __atomic_fetch_add(&s->feed_steps, 1u, __ATOMIC_RELAXED); }
+
+#define SP2_AIRCRAFT_UNKNOWN_MS 30000   /* DJI's UI may restart; with the radio ours no aircraft can link meanwhile */
 
 static void *sp2_watchdog_thread(void *arg)
 {
     sp2_ctx_t *s = (sp2_ctx_t *)arg;
     unsigned ticks = 0;
-    int hot_streak = 0;
+    int hushed = 0;
+    uint32_t steps = 0;
+    int64_t known_ms = sp2_uptime_ms();
     while (!__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
         struct timespec req = { .tv_sec = 0, .tv_nsec = 500000000L };
         nanosleep(&req, NULL);
         if (__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) break;
+        const int64_t now_ms = sp2_uptime_ms();
 
-        if (access(s->flying_path, F_OK) == 0) {
-            sp2_fatal(s, ECANCELED, "O4 aircraft armed -- stopped SDR & restoring O4");
+        const oipc_aircraft air = oipc_aircraft_state(s->analog_dir, s->run_root);
+        if (air == OIPC_AIRCRAFT_NONE) known_ms = now_ms;
+        if (air == OIPC_AIRCRAFT_ARMED || now_ms - known_ms > SP2_AIRCRAFT_UNKNOWN_MS) {
+            sp2_fatal(s, ECANCELED, air == OIPC_AIRCRAFT_ARMED
+                      ? "O4 aircraft armed -- stopped SDR & restoring O4"
+                      : "cannot tell any more whether an O4 aircraft is armed -- stopped SDR & restoring O4");
             break;
         }
+        const uint32_t now_steps = __atomic_load_n(&s->feed_steps, __ATOMIC_RELAXED);
+        if (now_steps != steps) {
+            steps = now_steps;
+            if (oipc_radio_alive(&s->radio) != 0) {
+                sp2_fatal(s, EIO, "the radio's guardian is gone -- stopped SDR");
+                break;
+            }
+        }
+        if (!hushed && oipc_gfsk_may_stop(now_ms)) {
+            hushed = 1;
+            (void)iqcap_gfsk_quiet();
+        }
         if ((++ticks % 10u) == 0u) {
-            int tc = 0;
-            if (sp2_read_thermal_c(&tc) == 0) {
-                __atomic_store_n(&s->thermal_c, tc, __ATOMIC_RELEASE);
-                if (tc >= IQCAP_THERMAL_CUTOFF_C) {
-                    if (++hot_streak >= 2) {
-                        char msg[128];
-                        snprintf(msg, sizeof(msg),
-                                 "Thermal protection: SoC %d C >= %d C -- stopped SDR & restoring O4",
-                                 tc, IQCAP_THERMAL_CUTOFF_C);
-                        sp2_fatal(s, ECANCELED, msg);
-                        break;
-                    }
-                } else {
-                    hot_streak = 0;
-                    if (tc >= IQCAP_THERMAL_WARN_C) {
-                        char msg[128];
-                        snprintf(msg, sizeof(msg),
-                                 "ch %d %d MHz | %d dB | WARN SoC %d C",
-                                 s->channel, s->bw_mhz, s->gain_db, tc);
-                        sp2_set_status(s, msg);
-                    }
-                }
+            char msg[160];
+            const oipc_heat heat = oipc_heat_step(&s->heat, now_ms);
+            __atomic_store_n(&s->thermal_c, s->heat.c, __ATOMIC_RELEASE);
+            if (heat == OIPC_HEAT_HOT) {
+                snprintf(msg, sizeof(msg), "Thermal protection: SoC %d C >= %d C -- stopped SDR & restoring O4",
+                         s->heat.c, IQCAP_THERMAL_CUTOFF_C);
+                sp2_fatal(s, ECANCELED, msg);
+                break;
+            }
+            if (heat == OIPC_HEAT_UNKNOWN) {
+                sp2_fatal(s, ECANCELED, "SoC temperature is not measured any more -- stopped SDR & restoring O4");
+                break;
+            }
+            if (heat == OIPC_HEAT_WARM) {
+                snprintf(msg, sizeof(msg), "ch %d %d MHz | %d dB | WARN SoC %d C",
+                         s->channel, s->bw_mhz, s->gain_db, s->heat.c);
+                sp2_set_status(s, msg);
             }
         }
     }
@@ -1103,6 +1086,7 @@ static int sp2_stream_chunk(sp2_ctx_t *s, sp2_usb_t *u, const sp2_req_t *q, cons
         /* Zero-copy inline NEON SDOT squelch with per-burst 4-ant non-clipping selection. */
         sp2_squelch_feed(s, sq_rx, (const int8_t *)iq, fh.n, FIQ1_FMT_IQ8X4);
         (*frames_good)++;
+        sp2_fed(s);
     }
 
     struct sp2_iqp_stats st;
@@ -1174,14 +1158,15 @@ static void *sp2_usb_feeder_thread(void *arg)
     u->ep_in = ep_in;
     u->ep_out = ep_out;
 
-    if (iqcap_radio_park_and_tune(u->fd, u->ep_in, u->ep_out, s->freq_mhz, s->gain_db, &s->stop_sig) < 0) {
-        (void)iqcap_radio_restore_and_park(u->fd, u->ep_in, u->ep_out);
+    char err[160] = "";
+    if (iqcap_radio_park_and_tune(u->fd, u->ep_in, u->ep_out, s->freq_mhz, s->gain_db, &s->stop_sig,
+                                  err, sizeof(err)) < 0) {
         close(u->fd);
         free(u->buf);
         ofdm_rx_destroy(sq_rx);
         free(fbuf);
         free(u);
-        sp2_fatal(s, EIO, "sparrow2_sdr: failed parking/tuning Sparrow2");
+        sp2_fatal(s, EIO, err);
         goto out;
     }
 
@@ -1212,6 +1197,7 @@ static void *sp2_usb_feeder_thread(void *arg)
     }
 
     while (!__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
+        sp2_fed(s);
         u->head = u->pos = u->len = 0;
         u->have = u->queued = u->out_busy = 0;
         uint32_t frames_good = 0;
@@ -1296,7 +1282,6 @@ static void *sp2_usb_feeder_thread(void *arg)
     if (!__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
         sp2_squelch_flush(s, sq_rx, FIQ1_FMT_IQ8X4);
     }
-    (void)iqcap_radio_restore_and_park(u->fd, u->ep_in, u->ep_out);
     close(u->fd);
     /* Free URB buffer strictly after close(fd) so kernel cannot DMA into freed memory. */
     free(u->buf);
@@ -1309,55 +1294,6 @@ out:
     __atomic_store_n(&s->squelch_done, 1, __ATOMIC_RELEASE);
     sp2_signal_all(s);
     return NULL;
-}
-
-static void sp2_guardian_spawn(sp2_ctx_t *s)
-{
-    int pfd[2];
-    if (pipe(pfd) != 0) return;
-    (void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pfd[0]);
-        close(pfd[1]);
-        return;
-    }
-    if (pid == 0) {
-        /* Guardian ignores group termination signals until parent writes 'K' or dies (pipe EOF). */
-        close(pfd[1]);
-        if (s->lock_fd >= 0) close(s->lock_fd);
-        signal(SIGINT, SIG_IGN);
-        signal(SIGTERM, SIG_IGN);
-        signal(SIGHUP, SIG_IGN);
-        signal(SIGPIPE, SIG_IGN);
-        char b = 0;
-        ssize_t n;
-        do {
-            n = read(pfd[0], &b, 1);
-        } while (n < 0 && errno == EINTR);
-        close(pfd[0]);
-        if (n == 1 && b == 'K') _exit(0);
-        iqcap_gfsk_back();
-        (void)iqcap_radio_stock(1);
-        iqcap_remove_boot_id_marker(s->analog_dir);
-        _exit(0);
-    }
-    close(pfd[0]);
-    s->guardian_fd = pfd[1];
-    s->guardian_pid = pid;
-}
-
-static void sp2_guardian_finish(sp2_ctx_t *s, int clean)
-{
-    if (s->guardian_fd >= 0) {
-        if (clean) (void)!write(s->guardian_fd, "K", 1);
-        close(s->guardian_fd);
-        s->guardian_fd = -1;
-    }
-    if (s->guardian_pid > 0) {
-        (void)waitpid(s->guardian_pid, NULL, 0);
-        s->guardian_pid = -1;
-    }
 }
 
 #else /* !__ANDROID__ host offline FIQ1 feeder */
@@ -1447,6 +1383,8 @@ static void sparrow2_close(falcon_rx_transport_t *t)
 
 #ifdef __ANDROID__
     if (s->th_watchdog_started) pthread_join(s->th_watchdog, NULL);
+    /* Before the other threads: there are 3 s in all, and the radio's reset also ends a USB read that hangs. */
+    oipc_radio_end(&s->radio);
 #endif
     if (s->th_feeder_started) pthread_join(s->th_feeder, NULL);
     __atomic_store_n(&s->feeder_done, 1, __ATOMIC_RELEASE);
@@ -1456,19 +1394,7 @@ static void sparrow2_close(falcon_rx_transport_t *t)
         for (int i = 0; i < s->th_workers_started; i++) pthread_join(s->th_workers[i], NULL);
     }
 
-#ifdef __ANDROID__
-    if (s->radio_loaded) {
-        iqcap_gfsk_back();
-        (void)iqcap_radio_stock(1);
-        iqcap_remove_boot_id_marker(s->analog_dir);
-        s->radio_loaded = 0;
-    }
-    sp2_guardian_finish(s, 1);
-    if (s->lock_fd >= 0) {
-        close(s->lock_fd);
-        s->lock_fd = -1;
-    }
-#else
+#ifndef __ANDROID__
     if (s->fiq_fp) {
         fclose(s->fiq_fp);
         s->fiq_fp = NULL;
@@ -1478,6 +1404,55 @@ static void sparrow2_close(falcon_rx_transport_t *t)
     sp2_free_ctx(s);
     t->priv = NULL;
 }
+
+#ifdef __ANDROID__
+static const oipc_radio_ops SP2_RADIO_OPS = { iqcap_radio_put_back, iqcap_radio_is_back, NULL, 0, 0 };
+
+static void sp2_env_path(char *out, size_t cap, const char *name, const char *fallback)
+{
+    const char *v = getenv(name);
+    snprintf(out, cap, "%s", v && *v ? v : fallback);
+}
+
+/* Every reason not to touch the radio, then the guardian, then the load. After a failure oipc_radio_end() does what is
+ * left to do. */
+static int sp2_take_radio(sp2_ctx_t *s, const volatile sig_atomic_t *stop, char *err, size_t errlen)
+{
+    char run_dir[320], own[300];
+    int analog_fd = -1;
+    oipc_radio_init(&s->radio);
+    sp2_env_path(s->analog_dir, sizeof(s->analog_dir), "FALCON_ANALOG_DIR", IQCAP_ANALOG_DEFAULT_DIR);
+    sp2_env_path(s->run_root, sizeof(s->run_root), "TG_RUN_ROOT", "/data/tinkerglass/run");
+    snprintf(own, sizeof(own), "%s/openipc", s->run_root);
+    sp2_env_path(run_dir, sizeof(run_dir), "TG_RUN_DIR", own);
+    sp2_resolve_hook_path(s->hook_path, sizeof(s->hook_path));
+
+    errno = 0;
+    if (oipc_radio_claim(&s->radio, run_dir, s->run_root, OIPC_RADIO_CLAIM_MS, stop, err, errlen) != 0) return -1;
+    if (iqcap_check_live_preflight(s->analog_dir, s->hook_path, &analog_fd, err, errlen) != 0) return -1;
+    s->radio.analog_fd = analog_fd;
+    if (oipc_aircraft_state(s->analog_dir, s->run_root) != OIPC_AIRCRAFT_NONE) {
+        snprintf(err, errlen, "cannot tell whether an O4 aircraft is armed: the Analog FPV mod must be on");
+        return -1;
+    }
+    int milli[OIPC_SOC_SENSORS];
+    const int sensors = oipc_soc_read(OIPC_SOC_MONITOR, milli);
+    for (int i = 0; i < sensors; i++) {
+        if (milli[i] / 1000 >= IQCAP_THERMAL_CUTOFF_C) {
+            snprintf(err, errlen, "the goggles are too hot (%d C)", milli[i] / 1000);
+            return -1;
+        }
+    }
+    if (sensors == 0) {
+        snprintf(err, errlen, "the processor's temperature cannot be read");
+        return -1;
+    }
+    if (oipc_radio_begin(&s->radio, s->analog_dir, analog_fd, &SP2_RADIO_OPS, err, errlen) != 0) return -1;
+    if (iqcap_radio_load_unmodified(s->hook_path, stop, err, errlen) != 0) return -1;
+    oipc_heat_init(&s->heat, OIPC_SOC_MONITOR, IQCAP_THERMAL_WARN_C, IQCAP_THERMAL_CUTOFF_C, sp2_uptime_ms());
+    return 0;
+}
+#endif
 
 static int sparrow2_open(falcon_rx_transport_t *t, falcon_rx_transport_opts_t *opts)
 {
@@ -1561,50 +1536,13 @@ static int sparrow2_open(falcon_rx_transport_t *t, falcon_rx_transport_opts_t *o
     }
 
 #ifdef __ANDROID__
-    s->lock_fd = -1;
-    s->guardian_fd = -1;
-    s->guardian_pid = -1;
-
-    const char *adir = getenv("FALCON_ANALOG_DIR");
-    snprintf(s->analog_dir, sizeof(s->analog_dir), "%s",
-             (adir && *adir) ? adir : IQCAP_ANALOG_DEFAULT_DIR);
-    sp2_resolve_hook_path(s->hook_path, sizeof(s->hook_path));
-    snprintf(s->flying_path, sizeof(s->flying_path), "%s/%s",
-             s->analog_dir, IQCAP_FILES_FLYING);
-
     char err[256] = "";
-    errno = 0;
-    if (iqcap_check_live_preflight(s->analog_dir, s->hook_path, &s->lock_fd, err, sizeof(err)) != 0) {
+    if (sp2_take_radio(s, opts ? opts->stop : NULL, err, sizeof(err)) != 0) {
         int e = errno ? errno : EIO;
         snprintf(t->status, sizeof(t->status), "sparrow2_sdr: %s", err);
+        oipc_radio_end(&s->radio);
         sp2_free_ctx(s);
         errno = e;
-        return -1;
-    }
-
-    sp2_guardian_spawn(s);
-    if (iqcap_write_boot_id_marker(s->analog_dir) != 0) {
-        snprintf(t->status, sizeof(t->status), "sparrow2_sdr: cannot write radio boot_id marker");
-        sp2_guardian_finish(s, 1);
-        if (s->lock_fd >= 0) close(s->lock_fd);
-        sp2_free_ctx(s);
-        errno = EIO;
-        return -1;
-    }
-    s->radio_loaded = 1;
-    (void)iqcap_gfsk_quiet();
-
-    volatile sig_atomic_t load_stop = 0;
-    if (iqcap_radio_load_unmodified(s->hook_path, &load_stop, err, sizeof(err)) != 0) {
-        snprintf(t->status, sizeof(t->status), "sparrow2_sdr: hook load failed: %s", err);
-        iqcap_gfsk_back();
-        (void)iqcap_radio_stock(1);
-        iqcap_remove_boot_id_marker(s->analog_dir);
-        s->radio_loaded = 0;
-        sp2_guardian_finish(s, 1);
-        if (s->lock_fd >= 0) close(s->lock_fd);
-        sp2_free_ctx(s);
-        errno = EIO;
         return -1;
     }
 

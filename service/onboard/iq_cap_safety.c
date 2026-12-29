@@ -3,7 +3,7 @@
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
-#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
 #include "iq_cap_safety.h"
 #include "fiq1.h"
 
@@ -207,18 +207,25 @@ int iqcap_check_live_preflight(const char *analog_dir, const char *hook_path,
     /* Check analog service.lock (non-blocking exclusive lock). */
     char lock_path[512];
     snprintf(lock_path, sizeof(lock_path), "%s/%s", analog_dir, IQCAP_SERVICE_LOCK);
-    int lfd = open(lock_path, O_RDWR | O_CLOEXEC);
+    int lfd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (lfd >= 0) {
-        if (flock(lfd, LOCK_EX | LOCK_NB) != 0) {
+        /* Who only looks whether a service runs holds the lock for a moment too. */
+        int busy = flock(lfd, LOCK_EX | LOCK_NB);
+        for (int i = 0; busy != 0 && i < 20; i++) {
+            usleep(10000);
+            busy = flock(lfd, LOCK_EX | LOCK_NB);
+        }
+        if (busy != 0) {
             close(lfd);
             if (errbuf && errlen) {
                 snprintf(errbuf, errlen, "refusing capture: analog %s is held", lock_path);
             }
             return -1;
         }
-    } else if (errno != ENOENT) {
+    } else {
         if (errbuf && errlen) {
-            snprintf(errbuf, errlen, "cannot inspect %s: %s", lock_path, strerror(errno));
+            snprintf(errbuf, errlen, "cannot create %s: %s%s", lock_path, strerror(errno),
+                     errno == ENOENT ? " -- the Analog FPV mod has never run" : "");
         }
         return -1;
     }
@@ -301,32 +308,15 @@ int iqcap_check_preflight(const char *analog_dir, const char *hook_path,
     return 0;
 }
 
-int iqcap_write_boot_id_marker(const char *analog_dir)
+iqcap_park_action_t iqcap_park_next(uint32_t scan)
 {
-    if (!analog_dir || !analog_dir[0]) return -1;
-    char boot_id[64] = "unknown\n";
-    int rfd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
-    if (rfd >= 0) {
-        ssize_t n = read(rfd, boot_id, sizeof(boot_id) - 1);
-        close(rfd);
-        if (n > 0) boot_id[n] = '\0';
-    }
-    char path[512];
-    snprintf(path, sizeof(path), "%s/%s", analog_dir, IQCAP_SERVICE_RADIO);
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0) return -1;
-    size_t len = strlen(boot_id);
-    int ok = write(fd, boot_id, len) == (ssize_t)len;
-    close(fd);
-    return ok ? 0 : -1;
+    if (scan == 0x00040a00u) return IQCAP_PARK_WRITE;
+    return scan == (0x00040000u | IQCAP_PARK_CH) ? IQCAP_PARK_CHECK : IQCAP_PARK_WAIT;
 }
 
-void iqcap_remove_boot_id_marker(const char *analog_dir)
+int iqcap_park_tuned(uint32_t tuned, uint32_t ours)
 {
-    if (!analog_dir || !analog_dir[0]) return;
-    char path[512];
-    snprintf(path, sizeof(path), "%s/%s", analog_dir, IQCAP_SERVICE_RADIO);
-    (void)unlink(path);
+    return (tuned & 0xffffu) == IQCAP_PARK_CH || (tuned & 0xffffu) == ours;
 }
 
 /* Parses Goggles 3 dji_sys logcat lines (DUSS7F / DUSS5A) for SoC temp (C) & fan RPM.

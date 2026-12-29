@@ -17,6 +17,7 @@
 
 #include "oipc_onboard.h"
 
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -47,6 +48,7 @@ typedef struct {
     int ant_set;           /* sparrow2_sdr: 1 if ant_sel explicitly provided */
     oipc_onboard_frame_cb onboard_frame_cb;   /* optional; serial in-order with read() */
     void *onboard_frame_user;                 /* user pointer for onboard_frame_cb */
+    const volatile sig_atomic_t *stop;        /* optional; non-zero ends a running open() */
 } falcon_rx_transport_opts_t;
 
 typedef struct {
