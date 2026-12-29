@@ -7,7 +7,8 @@ exec 2>&1
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-# PHY round-trip, wfb MAC/FCS, and minimal WFB_DIR -> FIQ1 pipeline (no keys committed).
+# PHY anchors from 802.11, pilot/scrambler/interleaver checks, and WFB_DIR -> FIQ1
+# pipeline checks including --snr-db, --cfo-hz, and --fmt 4.
 python3 -u tools/make_ofdm_vectors.py --self-test
 python3 -u test/ofdm_vector_check.py
 

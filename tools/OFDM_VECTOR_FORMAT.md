@@ -31,7 +31,8 @@ OUT_DIR/
 ```
 
 `skipped_packets` lists datagrams that were not modulated (unknown type, truncated
-length). Session and data packets produce FIQ1 files.
+length field, or declared lengths that run past EOF). Session and data packets
+produce FIQ1 files.
 
 ## `capture.fiq1` (FIQ1)
 
@@ -51,12 +52,14 @@ Little-endian 64-byte header (`service/onboard/fiq1.h`) followed by raw samples:
 
 Body: interleaved signed 8-bit I/Q at **15.36 MS/s**. For `FIQ1_FMT_IQ8`, bytes
 are `[I0, Q0, I0, Q0, …]`. For `FIQ1_FMT_IQ8X4`, each complex tick is 8 bytes
-`[I0,Q0,I1,Q1,I2,Q2,I3,Q3]`; the generator repeats antenna 0 on all four chains.
+`[I0,Q0,I1,Q1,I2,Q2,I3,Q3]`; signal is shared and optional AWGN is drawn
+independently per antenna.
 
 Baseband is synthesized at **10.00 MS/s** (half-clocked HT 10 MHz), then
-upsampled to 15.36 MS/s with a 192/125 polyphase windowed-sinc (cutoff 5.40 MHz,
-matched to the onboard 125/192 decimator). Optional AWGN (`--snr-db`) and carrier
-offset (`--cfo-hz`) are applied after upsampling. Default `--amp-scale` is `100`.
+upsampled to 15.36 MS/s with an independently designed 192/125 polyphase
+windowed-sinc interpolator (24 taps, 4.75 MHz cutoff for 10 MS/s source
+Nyquist/image rejection). Optional AWGN (`--snr-db`) and carrier offset
+(`--cfo-hz`) are applied after upsampling. Default `--amp-scale` is `100`.
 
 ## 802.11 MAC header (wfb-ng)
 
@@ -81,9 +84,10 @@ use BCC R=1/2; MCS 2/4 use R=3/4 puncturing.
 ## Tests
 
 `python3 tools/make_ofdm_vectors.py --self-test` checks scrambler/CRC/interleaver
-round-trips, HT-SIG CRC-8 anchor, bit-level PHY round-trip, and full **10 MS/s
-waveform demod** via `reference_demod_ht10_psdu`.
+anchors, pilot polarity, STF/LTF structure, HT-SIG CRC-8 anchor, bit-level PHY
+round-trip, and full **10 MS/s waveform demod** via `reference_demod_ht10_psdu`.
 
 `test/ofdm_vector_check.py` runs the same oracle checks plus a minimal
 `make_vectors.sh`-style tree (data + session packets, MCS from `meta.json`) and
-asserts FIQ1 layout and int8 sample levels.
+asserts FIQ1 layout, sample-rate duration, 15.36->10.00 waveform recovery, and
+option coverage for `--snr-db`, `--cfo-hz` and `--fmt 4`.

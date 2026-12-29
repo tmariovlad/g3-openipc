@@ -29,6 +29,12 @@ FIQ1_FLAG_HT10 = 0x02
 
 RATE_IN = 15_360_000
 RATE_10M = 10_000_000
+RESAMPLE_UP = 192
+RESAMPLE_DOWN = 125
+RESAMPLE_TAPS = 24
+# 10 -> 15.36 MS/s interpolation source is Nyquist-limited at 5.00 MHz.
+# Keep a transition band below 5 MHz for image rejection in this direction.
+RESAMPLE_CUTOFF_HZ = 4_750_000.0
 
 IEEE80211_HDR_LEN = 24
 WRXFWD_SIZE = 17
@@ -112,16 +118,18 @@ OFDM_FFT_LEN = 64
 OFDM_SYM_SAMPLES = OFDM_CP_LEN + OFDM_FFT_LEN
 LSIG_RATE_6MBPS = 0x0B
 
-PILOT_POL = [
-    1, 1, 1, 1, -1, -1, -1, 1, -1, -1, -1, -1, 1, 1, -1, 1,
-    -1, -1, 1, 1, -1, 1, 1, -1, 1, 1, 1, 1, 1, 1, -1, 1,
-    1, 1, -1, 1, 1, -1, -1, 1, 1, 1, -1, 1, -1, -1, -1, 1,
-    -1, 1, -1, -1, 1, -1, -1, 1, 1, 1, 1, 1, -1, -1, 1, 1,
-    -1, -1, 1, -1, 1, -1, 1, 1, -1, -1, -1, 1, 1, -1, -1, -1,
-    -1, 1, -1, -1, 1, -1, 1, 1, 1, 1, -1, 1, -1, 1, -1, 1,
-    -1, -1, -1, -1, -1, 1, -1, 1, 1, -1, 1, -1, 1, 1, 1, -1,
-    -1, 1, -1, -1, -1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1,
-]
+def _pilot_polarity_sequence(period: int = 127) -> list[int]:
+    # IEEE 802.11 pilot polarity sequence from x^7 + x^4 + 1, start state 0x7f.
+    reg = 0x7F
+    out: list[int] = []
+    for _ in range(period):
+        fb = ((reg >> 6) ^ (reg >> 3)) & 1
+        out.append(-1 if fb else 1)
+        reg = ((reg << 1) | fb) & 0x7F
+    return out
+
+
+PILOT_POL = _pilot_polarity_sequence()
 HT_PSI = np.array([[1, 1, 1, -1], [1, 1, -1, 1], [1, -1, 1, 1], [-1, 1, 1, 1]], dtype=np.int8)
 
 HT_NDBPS = {1: 52, 2: 78, 3: 104, 4: 156}
@@ -246,7 +254,8 @@ def build_wfb_mac_header(channel_id_val: int, seq_num: int = 0) -> bytes:
     hdr[12:16] = cid
     hdr[16:18] = WB_PREFIX
     hdr[18:22] = cid
-    seq_ctrl = (seq_num & 0x0FFF) << 4
+    # wfb-ng increments the on-air Sequence Control field in steps of 16 and writes it raw.
+    seq_ctrl = seq_num & 0xFFF0
     hdr[22] = seq_ctrl & 0xFF
     hdr[23] = (seq_ctrl >> 8) & 0xFF
     return bytes(hdr)
@@ -278,24 +287,20 @@ def build_lstf_lltf() -> tuple[np.ndarray, np.ndarray]:
 
 
 def build_upsample_poly192() -> np.ndarray:
-    # Inverse of onboard decimator: fc = 5.40 MHz at 15.36 MS/s in -> 5.40/10.0 at 10 MS/s out.
-    fc = 5.40 / 10.0
-    taps = 8
-    half = (taps - 1) * 0.5
-    tbl = np.zeros((192, taps), dtype=np.float64)
-    for p in range(192):
-        frac = p / 192.0
-        w = []
-        s = 0.0
-        for k in range(taps):
-            x = k - half - frac
-            sinc = 2.0 * fc if abs(x) < 1e-9 else math.sin(2.0 * math.pi * fc * x) / (math.pi * x)
-            u = max(0.0, min(1.0, (k - frac) / (taps - 1)))
-            win = 0.42 - 0.5 * math.cos(2.0 * math.pi * u) + 0.08 * math.cos(4.0 * math.pi * u)
-            v = sinc * win
-            w.append(v)
-            s += v
-        tbl[p] = np.array(w, dtype=np.float64) / s
+    # Windowed-sinc interpolation for 10.00 -> 15.36 MS/s (192/125), designed from source Nyquist.
+    fc = RESAMPLE_CUTOFF_HZ / float(RATE_10M)
+    center = (RESAMPLE_TAPS - 1) * 0.5
+    tbl = np.zeros((RESAMPLE_UP, RESAMPLE_TAPS), dtype=np.float64)
+    for phase in range(RESAMPLE_UP):
+        frac = phase / float(RESAMPLE_UP)
+        row: list[float] = []
+        for k in range(RESAMPLE_TAPS):
+            x = (k - center) - frac
+            sinc = 2.0 * fc if abs(x) < 1e-12 else math.sin(2.0 * math.pi * fc * x) / (math.pi * x)
+            win = 0.5 - 0.5 * math.cos(2.0 * math.pi * k / float(RESAMPLE_TAPS - 1))
+            row.append(sinc * win)
+        s = float(sum(row))
+        tbl[phase] = np.array(row, dtype=np.float64) / s
     return tbl
 
 
@@ -303,18 +308,20 @@ _UPSAMPLE_POLY = build_upsample_poly192()
 
 
 def resample_10_to_1536(sig: np.ndarray) -> np.ndarray:
-    padded = np.concatenate((np.zeros(4, dtype=np.complex128), sig, np.zeros(8, dtype=np.complex128)))
-    n_in = len(sig)
+    pad_l = RESAMPLE_TAPS // 2
+    pad_r = RESAMPLE_TAPS - pad_l
+    padded = np.concatenate((np.zeros(pad_l, dtype=np.complex128), sig, np.zeros(pad_r, dtype=np.complex128)))
+    n_out = math.ceil(len(sig) * RESAMPLE_UP / float(RESAMPLE_DOWN))
     out: list[complex] = []
     phase = 0
     idx = 0
-    while idx < n_in:
+    for _ in range(n_out):
         h = _UPSAMPLE_POLY[phase]
-        chunk = padded[idx : idx + 8]
+        chunk = padded[idx : idx + RESAMPLE_TAPS]
         out.append(complex(np.dot(chunk.real, h), np.dot(chunk.imag, h)))
-        phase += 125
-        if phase >= 192:
-            phase -= 192
+        phase += RESAMPLE_DOWN
+        while phase >= RESAMPLE_UP:
+            phase -= RESAMPLE_UP
             idx += 1
     return np.array(out, dtype=np.complex128)
 
@@ -461,18 +468,22 @@ def write_fiq1(
     path.write_bytes(hdr + iq_bytes)
 
 
-def read_wfb_packets(path: Path) -> list[bytes]:
+def read_wfb_packets(path: Path) -> list[tuple[int, bytes | None]]:
     data = path.read_bytes()
     if not data.startswith(WFBV_MAGIC):
         raise ValueError(f"{path}: bad WFBV magic")
     off = len(WFBV_MAGIC)
-    out: list[bytes] = []
+    out: list[tuple[int, bytes | None]] = []
     while off < len(data):
         if off + 4 > len(data):
-            raise ValueError(f"{path}: truncated length")
+            out.append((-1, None))
+            break
         (ln,) = struct.unpack_from(">I", data, off)
         off += 4
-        out.append(data[off : off + ln])
+        if off + ln > len(data):
+            out.append((ln, None))
+            break
+        out.append((ln, data[off : off + ln]))
         off += ln
     return out
 
@@ -518,18 +529,21 @@ def synthesize_capture(
     emit_gap(lead_gap)
     pkt_start = lead_gap
     for s in sig15:
-        vi = float(s.real)
-        vq = float(s.imag)
-        if noise_sd > 0:
-            vi += rng.normal(0, noise_sd)
-            vq += rng.normal(0, noise_sd)
         if fmt == FIQ1_FMT_IQ8X4:
-            i0 = clamp_i8(vi)
-            q0 = clamp_i8(vq)
             for _ in range(4):
-                buf.append(i0 & 0xFF)
-                buf.append(q0 & 0xFF)
+                vi = float(s.real)
+                vq = float(s.imag)
+                if noise_sd > 0:
+                    vi += rng.normal(0, noise_sd)
+                    vq += rng.normal(0, noise_sd)
+                buf.append(clamp_i8(vi) & 0xFF)
+                buf.append(clamp_i8(vq) & 0xFF)
         else:
+            vi = float(s.real)
+            vq = float(s.imag)
+            if noise_sd > 0:
+                vi += rng.normal(0, noise_sd)
+                vq += rng.normal(0, noise_sd)
             buf.append(clamp_i8(vi) & 0xFF)
             buf.append(clamp_i8(vq) & 0xFF)
     pkt_end = pkt_start + len(sig15)
@@ -563,7 +577,18 @@ def process_wfb_dir(
         packets = read_wfb_packets(case_dir / "packets.wfbv")
         seq = 0
         mcs = int(meta.get("mcs", args.mcs))
-        for pkt_idx, pkt in enumerate(packets):
+        for pkt_idx, (declared_len, pkt) in enumerate(packets):
+            if pkt is None:
+                reason = "truncated_length_field" if declared_len < 0 else "declared_length_exceeds_file"
+                skipped_meta.append(
+                    {
+                        "case": case_name,
+                        "packet_index": pkt_idx,
+                        "reason": reason,
+                        "declared_length": declared_len,
+                    }
+                )
+                continue
             if len(pkt) < WRXFWD_SIZE + 1:
                 skipped_meta.append({"case": case_name, "packet_index": pkt_idx, "reason": "truncated"})
                 continue
@@ -619,52 +644,40 @@ def process_wfb_dir(
     (out_dir / "index.json").write_text(json.dumps(index_doc, indent=2) + "\n")
 
 
-def _branch_metric(g0: int, g1: int, r0: int, r1: int) -> int:
-    b = 14
-    b += -r0 if g0 else r0
-    b += -r1 if g1 else r1
-    return b
-
-
 def _viterbi_r12_hard(llrs: Sequence[int], n_info: int, *, tail_zero: bool = True) -> list[int]:
-    pm = np.full(64, 128, dtype=np.uint8)
-    pm[0] = 0
-    decisions: list[int] = []
-    g_idx = []
-    for s in range(64):
-        g0 = parity7(s & 0x6D)
-        g1 = parity7(s & 0x4F)
-        g_idx.append((g0 << 1) | g1)
+    # IEEE 802.11 BCC K=7, R=1/2, generators 0x6d and 0x4f.
+    path = np.full(64, np.inf, dtype=np.float64)
+    path[0] = 0.0
+    prev_state = np.zeros((n_info, 64), dtype=np.int16)
+    prev_bit = np.zeros((n_info, 64), dtype=np.uint8)
+
     for t in range(n_info):
-        r0 = int(max(-7, min(7, llrs[t * 2])))
-        r1 = int(max(-7, min(7, llrs[t * 2 + 1])))
-        new_pm = np.full(64, 255, dtype=np.uint8)
-        dec_word = 0
-        for s_next in range(64):
-            p0 = s_next >> 1
-            p1 = (s_next >> 1) | 32
-            g = g_idx[s_next]
-            m0 = int(pm[p0]) + _branch_metric((g >> 1) & 1, g & 1, r0, r1)
-            g_flip = 3 ^ g
-            m1 = int(pm[p1]) + _branch_metric((g_flip >> 1) & 1, g_flip & 1, r0, r1)
-            if m1 < m0:
-                new_pm[s_next] = min(m1, 255)
-                dec_word |= 1 << s_next
-            else:
-                new_pm[s_next] = min(m0, 255)
-        sub = int(new_pm.min())
-        new_pm = np.minimum(new_pm - sub, 255).astype(np.uint8)
-        pm = new_pm
-        decisions.append(dec_word)
+        r0 = float(max(-7, min(7, int(llrs[t * 2]))))
+        r1 = float(max(-7, min(7, int(llrs[t * 2 + 1]))))
+        new_path = np.full(64, np.inf, dtype=np.float64)
+        for st in range(64):
+            base = path[st]
+            if not math.isfinite(base):
+                continue
+            for bit in (0, 1):
+                reg = ((st << 1) | bit) & 0x7F
+                y0 = parity7(reg & 0x6D)
+                y1 = parity7(reg & 0x4F)
+                tgt0 = 6.0 if y0 else -6.0
+                tgt1 = 6.0 if y1 else -6.0
+                metric = base + (r0 - tgt0) * (r0 - tgt0) + (r1 - tgt1) * (r1 - tgt1)
+                nxt = reg & 0x3F
+                if metric < new_path[nxt]:
+                    new_path[nxt] = metric
+                    prev_state[t, nxt] = st
+                    prev_bit[t, nxt] = bit
+        path = new_path
+
+    state = 0 if tail_zero else int(np.argmin(path))
     out = [0] * n_info
-    s = 0
-    if not tail_zero:
-        s = int(np.argmin(pm))
-    for t in range(n_info, 0, -1):
-        idx = t - 1
-        out[idx] = s & 1
-        d = (decisions[idx] >> s) & 1
-        s = (s >> 1) | (d << 5)
+    for t in range(n_info - 1, -1, -1):
+        out[t] = int(prev_bit[t, state])
+        state = int(prev_state[t, state])
     return out
 
 
@@ -729,7 +742,29 @@ def _equalize_symbol(sym80: np.ndarray, h: np.ndarray) -> np.ndarray:
     return out
 
 
+def _pilot_pol(sym_idx: int) -> int:
+    return PILOT_POL[sym_idx % len(PILOT_POL)]
+
+
+def _assert_legacy_pilots(Y: np.ndarray, sym_idx: int, label: str) -> None:
+    p = _pilot_pol(sym_idx)
+    expect = (p, p, p, -p)
+    for i, (idx, ev) in enumerate(zip(PILOT_IDX, expect)):
+        if (Y[idx].real * ev) < 0.25:
+            raise AssertionError(f"{label} pilot[{i}] polarity mismatch")
+
+
+def _assert_ht_data_pilots(Y: np.ndarray, sym_idx: int) -> None:
+    p = _pilot_pol(3 + sym_idx)
+    psi = ((1, 1, 1, -1), (1, 1, -1, 1), (1, -1, 1, 1), (-1, 1, 1, 1))[sym_idx & 3]
+    for i, (idx, ev) in enumerate(zip(PILOT_IDX, psi)):
+        expect = p * ev
+        if (Y[idx].real * expect) < 0.25:
+            raise AssertionError(f"HT-DATA symbol {sym_idx} pilot[{i}] polarity mismatch")
+
+
 def _decode_lsig_fields(Y: np.ndarray) -> tuple[int, int]:
+    _assert_legacy_pilots(Y, 0, "L-SIG")
     rx = [1 if Y[idx].real > 0 else 0 for idx in DATA_IDX_48]
     deint = deinterleave_bits(rx, INT_48)
     bits = _viterbi_r12_hard([6 if b else -6 for b in deint], 24, tail_zero=False)
@@ -745,7 +780,8 @@ def _decode_lsig_fields(Y: np.ndarray) -> tuple[int, int]:
 
 def _decode_htsig_fields(Y1: np.ndarray, Y2: np.ndarray) -> tuple[int, int]:
     ht_bits: list[int] = []
-    for Y in (Y1, Y2):
+    for i, Y in enumerate((Y1, Y2), start=1):
+        _assert_legacy_pilots(Y, i, "HT-SIG")
         rx = [1 if Y[idx].imag > 0 else 0 for idx in DATA_IDX_48]
         deint = deinterleave_bits(rx, INT_48)
         ht_bits.extend(_viterbi_r12_hard([6 if b else -6 for b in deint], 24, tail_zero=False))
@@ -788,6 +824,7 @@ def reference_demod_ht10_psdu(sig: np.ndarray, mcs: int, scrambler_seed: int) ->
     for m in range(n_syms):
         off = _preamble_data_start() + m * OFDM_SYM_SAMPLES
         Y = _equalize_symbol(sig[off : off + OFDM_SYM_SAMPLES], h_ht)
+        _assert_ht_data_pilots(Y, m)
         sbits: list[int] = []
         if not qam16:
             for idx in DATA_IDX_52:
@@ -853,20 +890,36 @@ def _check_interleaver_roundtrip(perm: np.ndarray) -> None:
 
 
 def _scrambler_known_sequence() -> None:
-    # First seven feedback bits after seed 0x5D with all-zero inputs (IEEE 802.11 LFSR).
-    reg = 0x5D & 0x7F
-    expect = [0, 1, 1, 0, 1, 1, 0]
-    got: list[int] = []
-    for _ in range(7):
-        fb = ((reg >> 6) ^ (reg >> 3)) & 1
-        got.append(fb)
-        reg = ((reg << 1) | fb) & 0x7F
+    # IEEE 802.11 scrambler sequence for seed 0x5D and all-zero input bits (first 32 bits).
+    expect = [0, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 1, 0, 0, 1, 1, 1, 0, 0, 1, 1, 1, 1]
+    got = scramble_bits([0] * len(expect), seed=0x5D)
     if got != expect:
-        raise AssertionError(f"scrambler LFSR sequence {got} != {expect}")
+        raise AssertionError("scrambler sequence mismatch")
+
+
+def _check_stf_lltf_properties() -> None:
+    lstf, lltf = build_lstf_lltf()
+    if len(lstf) != LSTF_LEN or len(lltf) != LLTF_LEN:
+        raise AssertionError("preamble lengths mismatch")
+    # L-STF: ten repetitions of a 16-sample short symbol.
+    for i in range(1, 10):
+        if not np.allclose(lstf[0:16], lstf[i * 16 : (i + 1) * 16], atol=1e-10):
+            raise AssertionError("L-STF periodicity mismatch")
+    # L-LTF: GI2 (32 samples) followed by two equal 64-sample symbols.
+    if not np.allclose(lltf[32:96], lltf[96:160], atol=1e-10):
+        raise AssertionError("L-LTF repetition mismatch")
+
+
+def _check_pilot_sequence_anchor() -> None:
+    expect = [1, 1, 1, 1, -1, -1, -1, 1, -1, -1, -1, -1, 1, 1, -1, 1]
+    if PILOT_POL[: len(expect)] != expect:
+        raise AssertionError("pilot polarity anchor mismatch")
 
 
 def run_self_tests() -> None:
     _scrambler_known_sequence()
+    _check_stf_lltf_properties()
+    _check_pilot_sequence_anchor()
     bits = [0, 1, 1, 0, 1, 0]
     scr = scramble_bits(bits, seed=0x5D)
     if scramble_bits(scr, seed=0x5D) != bits:
@@ -875,10 +928,14 @@ def run_self_tests() -> None:
         raise AssertionError("CRC-32 IEEE 802.11 reference mismatch")
     for perm in (INT_48, INT_96, INT_104, INT_208):
         _check_interleaver_roundtrip(perm)
-    # HT-SIG CRC-8 anchor: MCS1, 100-octet PSDU, short GI, 20 MHz (unused), BCC, 1 stream.
+    if int(INT_48[1]) != 3 or int(INT_48[16]) != 1:
+        raise AssertionError("INT_48 anchor mismatch")
+    if int(INT_104[1]) != 8 or int(INT_104[13]) != 1:
+        raise AssertionError("INT_104 anchor mismatch")
+    # HT-SIG CRC-8 anchor for MCS 127 and PSDU length 100.
     ht = [0] * 34
     for i in range(7):
-        ht[i] = 1  # MCS1
+        ht[i] = 1
     ht[24] = ht[25] = ht[26] = 1
     for i in range(16):
         ht[8 + i] = (100 >> i) & 1
