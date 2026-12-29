@@ -69,8 +69,6 @@ static const char *status_name(oipc_wire_status st)
         return "BAD_MAC";
     case OIPC_WIRE_BAD_CHANNEL:
         return "BAD_CHANNEL";
-    case OIPC_WIRE_BAD_TYPE:
-        return "BAD_TYPE";
     default:
         return "UNKNOWN";
     }

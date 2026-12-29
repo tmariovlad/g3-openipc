@@ -1,9 +1,11 @@
-/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* SPDX-License-Identifier: GPL-3.0-only */
 /*
- * WFB-NG on-wire layouts and bounds-checked parsers for the OpenIPC receiver.
- * Derived from third_party/wfb-ng/src/wifibroadcast.hpp and rx.cpp (GPL-3.0).
+ * Copyright (C) 2017 - 2026 Vasily Evseenko <svpcom@p2ptech.org>
  *
- * AGPL: the GPL-2.0 usb forwarder must not include this header; duplicate only
+ * WFB-NG on-wire layouts and bounds-checked parsers for the OpenIPC receiver.
+ * Derived from third_party/wfb-ng/src/wifibroadcast.hpp, rx.hpp and rx.cpp.
+ *
+ * GPL-3.0: the GPL-2.0 usb forwarder must not include this header; duplicate only
  * the wrxfwd wire layout there if needed.
  */
 #ifndef OIPC_WIRE_H
@@ -52,7 +54,6 @@ typedef enum {
     OIPC_WIRE_BAD_FRAME,
     OIPC_WIRE_BAD_MAC,
     OIPC_WIRE_BAD_CHANNEL,
-    OIPC_WIRE_BAD_TYPE,
 } oipc_wire_status;
 
 typedef struct {
@@ -114,6 +115,7 @@ oipc_wire_status oipc_wrxfwd_decode(const uint8_t *buf, size_t len, oipc_wrxfwd 
 oipc_wire_status oipc_fwd_datagram(const uint8_t *buf, size_t len, oipc_wrxfwd *fwd,
                                      const uint8_t **payload, size_t *payload_len);
 
+/* Decoders below do not validate packet_type; callers check it against OIPC_WFB_PACKET_* . */
 oipc_wire_status oipc_wsession_hdr_decode(const uint8_t *buf, size_t len, oipc_wsession_hdr *out);
 
 /* buf is the crypto_box_open_easy plaintext body, not ciphertext from the air. */

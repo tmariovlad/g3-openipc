@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# lane/q-o-headers host tests — run from repo root (cc and python3 with numpy only).
+# lane/q-o-headers host tests — run from repo root (cc and python3 only).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

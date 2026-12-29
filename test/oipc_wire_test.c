@@ -184,7 +184,9 @@ static void test_inner_headers(void)
     body[12] = OIPC_WFB_FEC_VDM_RS;
     body[13] = 8;
     body[14] = 12;
-    memset(body + 15, 0x5a, OIPC_CRYPTO_AEAD_CHACHA20POLY1305_KEYBYTES);
+    for (size_t i = 0; i < OIPC_CRYPTO_AEAD_CHACHA20POLY1305_KEYBYTES; i++) {
+        body[15u + i] = (uint8_t)(0xa0u + (uint8_t)i);
+    }
     body[47] = 0xfe;
 
     oipc_wsession_data sd;
@@ -193,8 +195,11 @@ static void test_inner_headers(void)
     assert(oipc_wsession_data_decode(body, 48, &sd, &tags) == OIPC_WIRE_OK);
     assert(sd.epoch == 0x1234u);
     assert(sd.channel_id == 0xaabbccddu);
+    assert(sd.fec_type == OIPC_WFB_FEC_VDM_RS);
     assert(sd.fec_k == 8 && sd.fec_n == 12);
-    assert(sd.session_key[0] == 0x5a);
+    for (size_t i = 0; i < OIPC_CRYPTO_AEAD_CHACHA20POLY1305_KEYBYTES; i++) {
+        assert(sd.session_key[i] == (uint8_t)(0xa0u + (uint8_t)i));
+    }
     assert(tags == 1u);
 
     uint8_t block[16] = {OIPC_WFB_PACKET_DATA, 0, 0, 0, 0, 0, 0, 0x12, 0x34, 0x56};

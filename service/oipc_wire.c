@@ -1,4 +1,10 @@
-/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* SPDX-License-Identifier: GPL-3.0-only */
+/*
+ * Copyright (C) 2017 - 2026 Vasily Evseenko <svpcom@p2ptech.org>
+ *
+ * Bounds-checked parsers for wfb-ng wire formats. Derived from
+ * third_party/wfb-ng/src/wifibroadcast.hpp, rx.hpp and rx.cpp.
+ */
 #include "oipc_wire.h"
 
 #include <string.h>
