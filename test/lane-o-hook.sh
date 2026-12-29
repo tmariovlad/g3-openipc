@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The radio hook (fw/hook/): what it refuses to write, its packer and requests, the whole of it on a simulated radio, and
+# The radio hook (fw/hook/): what it refuses to write, its packer and requests, four antennas combined, the whole of it on a simulated radio, and
 # its image where there is a compiler for the radio's core. SPDX-License-Identifier: AGPL-3.0-or-later
 # Run from repo root:
 #   bash test/lane-o-hook.sh
@@ -12,7 +12,7 @@ cd "$ROOT"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-for t in write_rule_test packer_test hook_sim_test; do
+for t in write_rule_test packer_test mrc4_test hook_sim_test; do
   cc -std=gnu11 -O2 -Wall -Wextra -Werror -I test/hook -I fw/hook -I include "test/hook/$t.c" -o "$work/$t" -lm
   "$work/$t"
 done
