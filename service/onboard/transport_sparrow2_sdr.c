@@ -52,7 +52,7 @@
 
 #define SP2_BURST_SLOTS       48u
 #define SP2_OUT_SLOTS         64u
-#define SP2_OUT_MAX_BYTES     2048u
+#define SP2_OUT_MAX_BYTES     OFDM_MAX_PSDU_BYTES
 #define SP2_REORDER_SLOTS     48u
  /* 45 ms max hold: three ARMv8.2 workers complete bursts out of order with a p95 latency
   * of ~13 ms and tails to ~25 ms. A shorter (12 ms) hold released bursts out of order and

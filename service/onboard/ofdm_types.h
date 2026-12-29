@@ -29,12 +29,12 @@ extern "C" {
 #define OFDM_ANT_BEST           (-1)   /* highest-AC-energy antenna, locked per burst */
 #define OFDM_ANT_AUTO           (-2)   /* lock-scored top-2 pair, retry-only coherent 2-ant MRC */
 
-#define OFDM_MAX_BURST_RAW      32768u  /* 2.13 ms @ 15.36 MS/s: a 1500-byte HT frame at MCS 1 needs 1.93 ms and the noise before and after it */
-#define OFDM_MAX_BURST_10M      21504u  /* 2.15 ms @ 10.00 MS/s */
+#define OFDM_MAX_BURST_RAW      163840u /* 10.7 ms @ 15.36 MS/s: 4096 bytes at MCS 0 need 10.2 ms and the noise before and after it */
+#define OFDM_MAX_BURST_10M      106752u /* the same time @ 10.00 MS/s */
 #define OFDM_PREROLL_RAW        160u    /* ~10.4 us pre-trigger margin */
-#define OFDM_MAX_PSDU_BYTES     2048u
-#define OFDM_MAX_CODED_BITS     34000u
-#define OFDM_MAX_INFO_BITS      18000u
+#define OFDM_MAX_PSDU_BYTES     4096u   /* wfb-ng packets end at 4045 bytes and the checksum */
+#define OFDM_MAX_CODED_BITS     66560u  /* 4096 bytes at rate 1/2 and the padding of two symbols */
+#define OFDM_MAX_INFO_BITS      33536u
 
 /* 802.11a L-SIG 4-bit RATE for QPSK 3/4 (9 Mbps at 10 MHz, 18 Mbps at 20 MHz); legacy 10 MHz demod accepts this only. */
 #define OFDM_LSIG_RATE_QPSK_34  0x0Eu

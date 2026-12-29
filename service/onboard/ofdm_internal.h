@@ -28,7 +28,7 @@ struct ofdm_ant_shared {
 #define OFDM_POLY_TAPS          8u
 #define OFDM_POLY_STRIDE        8u      /* 8 int8 taps per phase for packed 2x8 vdotq_s32 */
 
-#define OFDM_MAX_DATA_SYMS      272u    /* ceil(28000 / 104) = 270 */
+#define OFDM_MAX_DATA_SYMS      1264u   /* 4096 bytes at MCS 0 and the padding of two symbols */
 
 /* Fixed pre-allocated workspace inside ofdm_rx (zero per-packet malloc/free). */
 struct ofdm_rx {
@@ -134,6 +134,7 @@ struct ofdm_rx {
     float   pil_th0[OFDM_MAX_DATA_SYMS];
     float   pil_th1[OFDM_MAX_DATA_SYMS];
     float   pil_th0_sm[OFDM_MAX_DATA_SYMS];
+    int8_t  win_shift[OFDM_MAX_DATA_SYMS]; /* samples the FFT window of a symbol was moved to follow the sender's clock */
 
     /* Stage C -> D soft LLRs (signed 4-bit in [-7..+7]) */
     int8_t  llrs[OFDM_MAX_CODED_BITS];

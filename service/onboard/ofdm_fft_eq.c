@@ -442,6 +442,39 @@ static void track_pilots_f(const int64_t zr[4], const int64_t zi[4],
     *theta1 = t1;
 }
 
+/* The clocks of the two ends differ, so over a long frame the symbols move against the FFT window: 40 ppm are four samples
+ * in 10 ms. Every sample turns neighbouring tones by OFDM_SHIFT_RAD against each other. The window follows when the average
+ * of the measured slope passes six tenths of a sample; what the pilots show plus the moves made is a straight line again. */
+#define OFDM_SHIFT_RAD ((float)(2.0 * M_PI / OFDM_FFT_N))
+
+typedef struct {
+    int   shift; /* samples, negative = earlier */
+    float avg;
+} window_track_t;
+
+/* th1: slope measured in symbol m. Returns it with the moves of the window taken out. */
+static inline float window_follow(ofdm_rx_t *rx, window_track_t *w, size_t m, float th1)
+{
+    rx->win_shift[m] = (int8_t)w->shift;
+    const float moved = (float)w->shift * OFDM_SHIFT_RAD;
+    w->avg += (th1 - w->avg) * (1.0f / 16.0f);
+    if (w->avg > 0.6f * OFDM_SHIFT_RAD && w->shift > -8) {
+        w->shift--;
+        w->avg -= OFDM_SHIFT_RAD;
+    } else if (w->avg < -0.6f * OFDM_SHIFT_RAD && w->shift < 8) {
+        w->shift++;
+        w->avg += OFDM_SHIFT_RAD;
+    }
+    return th1 - moved;
+}
+
+/* Phase slope between neighbouring tones to remove from symbol m: the line through the burst and the window's position */
+static inline float slope_at(const ofdm_rx_t *rx, size_t m, float th1_a, float th1_b, float mid_m)
+{
+    const float th1 = th1_a + th1_b * ((float)m - mid_m) + (float)rx->win_shift[m] * OFDM_SHIFT_RAD;
+    return th1 > 0.20f ? 0.20f : th1 < -0.20f ? -0.20f : th1;
+}
+
 static inline int8_t to_llr4_f(float v, float inv_scale)
 {
     float x = v * inv_scale;
@@ -996,9 +1029,7 @@ static size_t eq_llr_deint_pass(ofdm_rx_t *rx, size_t actual_syms,
     for (size_t m = 0; m < actual_syms; m++) {
         int16_t c0 = 32767, s0 = 0;
         if (apply_cpe_sfo_inplace) {
-            float th1_m = th1_a + th1_b * ((float)m - mid_m);
-            if (th1_m > 0.20f) th1_m = 0.20f;
-            if (th1_m < -0.20f) th1_m = -0.20f;
+            const float th1_m = slope_at(rx, m, th1_a, th1_b, mid_m);
             if (!skip_sfo && (m == 0 || fabsf(th1_m - last_th1) * 28.0f > 0.02f)) {
                 compute_sfo_lut(sfo_re, sfo_im, k_arr, n_data_tones, th1_m, cos_lut, sin_lut);
                 last_th1 = th1_m;
@@ -1573,8 +1604,9 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
     static const float k_pi = (float)M_PI;
     static const float k_2pi = (float)(2.0 * M_PI);
     size_t actual_syms = 0;
+    window_track_t win = {0, 0.0f};
     for (size_t m = 0; m < n_syms; m++) {
-        size_t off = data_sym_start + m * OFDM_SYM_N + cp_off;
+        const size_t off = data_sym_start + m * OFDM_SYM_N + cp_off + (size_t)win.shift;
         if (off + 64u > n_10m) break;
         fft_symbol_scaled(rx, off);
 
@@ -1614,7 +1646,7 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
             while (d < -k_pi) d += k_2pi;
             rx->pil_th0[m] = rx->pil_th0[m - 1u] + d;
         }
-        rx->pil_th1[m] = th1;
+        rx->pil_th1[m] = window_follow(rx, &win, m, th1);
         actual_syms++;
     }
 
@@ -2263,9 +2295,7 @@ static size_t mrc_llr_pass(ofdm_rx_t *rx, size_t actual_syms, size_t n_data_tone
     const double g_use = qam16 ? llr_gain * (q16_s / 5.0) * 3.1622776601683795 : llr_gain;
     size_t llr_pos = 0;
     for (size_t m = 0; m < actual_syms; m++) {
-        float th1_m = th1_a + th1_b * ((float)m - mid_m);
-        if (th1_m > 0.20f) th1_m = 0.20f;
-        if (th1_m < -0.20f) th1_m = -0.20f;
+        const float th1_m = slope_at(rx, m, th1_a, th1_b, mid_m);
         if (!skip_sfo && (m == 0 || fabsf(th1_m - last_th1) * 28.0f > 0.02f)) {
             compute_sfo_lut(sfo_re, sfo_im, k_arr, n_data_tones, th1_m, cos_lut, sin_lut);
             last_th1 = th1_m;
@@ -2340,8 +2370,7 @@ static int mrc_hdd_refine(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
                           int32_t w_q[OFDM_MRC_MAX_ANTS], double *llr_gain,
                           size_t actual_syms, size_t n_data_tones, const int8_t *data_idx,
                           const int8_t k_arr[56], float th1_a, float th1_b, float mid_m,
-                          int skip_sfo, size_t data_sym_start, size_t cp_off, size_t n_min,
-                          int qam16)
+                          int skip_sfo, int qam16)
 {
     int64_t acc_re[OFDM_MRC_MAX_ANTS][56];
     int64_t acc_im[OFDM_MRC_MAX_ANTS][56];
@@ -2362,11 +2391,7 @@ static int mrc_hdd_refine(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
     /* Uses per-antenna FFT data tones cached in rx->mrc_fft_re/im during Pass 1:
      * ZERO extra FFTs in mrc_hdd_refine! */
     for (size_t m = 0; m < actual_syms; m++) {
-        size_t off = data_sym_start + m * OFDM_SYM_N + cp_off;
-        if (off + 64u > n_min) break;
-        float th1_m = th1_a + th1_b * ((float)m - mid_m);
-        if (th1_m > 0.20f) th1_m = 0.20f;
-        if (th1_m < -0.20f) th1_m = -0.20f;
+        const float th1_m = slope_at(rx, m, th1_a, th1_b, mid_m);
         if (!skip_sfo && (m == 0 || fabsf(th1_m - last_th1) * 28.0f > 0.02f)) {
             compute_sfo_lut(sfo_re, sfo_im, k_arr, n_data_tones, th1_m, cos_lut, sin_lut);
             last_th1 = th1_m;
@@ -2442,8 +2467,6 @@ static int mrc_hdd_refine(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
 
     /* Recombine cached per-antenna data-tone FFTs with the refined H and weights (zero FFTs). */
     for (size_t m = 0; m < actual_syms; m++) {
-        size_t off = data_sym_start + m * OFDM_SYM_N + cp_off;
-        if (off + 64u > n_min) break;
         for (size_t i = 0; i < n_data_tones; i++) {
             int b = data_idx[i];
             int32_t zr = 0, zi = 0;
@@ -2801,8 +2824,9 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
     static const float k_2pi = (float)(2.0 * M_PI);
     size_t actual_syms = 0;
     int32_t z_re[64], z_im[64];
+    window_track_t win = {0, 0.0f};
     for (size_t m = 0; m < n_syms; m++) {
-        size_t off = data_sym_start + m * OFDM_SYM_N + cp_off;
+        const size_t off = data_sym_start + m * OFDM_SYM_N + cp_off + (size_t)win.shift;
         if (off + 64u > n_min) break;
         mrc_combine_symbol_cache(rx, m, data_idx, n_data_tones,
                                  sigs, hs_re, hs_im, w_q, off, z_re, z_im);
@@ -2840,7 +2864,7 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
             while (d < -k_pi) d += k_2pi;
             rx->pil_th0[m] = rx->pil_th0[m - 1u] + d;
         }
-        rx->pil_th1[m] = th1;
+        rx->pil_th1[m] = window_follow(rx, &win, m, th1);
         actual_syms++;
     }
 
@@ -3002,8 +3026,7 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
         int hrc = mrc_hdd_refine(rx, sigs, h_re_a, h_im_a, sigma2, n_ants,
                                  hs_re, hs_im, w_q, &llr_gain2,
                                  actual_syms, n_data_tones, data_idx, k_arr,
-                                 th1_a, th1_b, mid_m, skip_sfo,
-                                 data_sym_start, cp_off, n_min, qam16);
+                                 th1_a, th1_b, mid_m, skip_sfo, qam16);
         if (hrc == 0) {
             llr_pos = mrc_llr_pass(rx, actual_syms, n_data_tones, n_cbps, deint_qpsk, k_arr,
                                    th1_a, th1_b, mid_m, skip_sfo, llr_gain2, 0, qam16);
