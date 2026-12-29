@@ -35,6 +35,15 @@ extern char *__real_dlerror(void);
 #define FAKE_U64(p, o) (*(uint64_t *)((uint8_t *)(p) + (o)))
 #define FAKE_PTR(p, o) (*(void **)((uint8_t *)(p) + (o)))
 
+#define FAKE_SUBMIT_MAX 4
+#define FAKE_SUBMIT_BUF 4096u
+
+typedef struct {
+    uint8_t data[FAKE_SUBMIT_BUF];
+    size_t len;
+    uint32_t codec;
+} fake_submit_t;
+
 /* panel_out.c k_timing words */
 enum { T_KHZ = 0, T_W, T_HSYNC, T_HSYNC_END, T_H, T_SKEW, T_ROWS, T_VSYNC, T_VSYNC_END, T_V, T_WORDS = 13 };
 
@@ -50,6 +59,7 @@ struct fake_vdec {
     uint32_t nframes;
     uint32_t nstrm;
     uint32_t frame_rr;
+    uint32_t codec;
     int stride;
     int height;
 };
@@ -70,6 +80,8 @@ static struct {
     struct fake_disp disp;
     int plane;
     int ion_started;
+    fake_submit_t submit[FAKE_SUBMIT_MAX];
+    unsigned submit_n;
 } G;
 
 struct fake_mem {
@@ -116,6 +128,7 @@ static int fake_device_open(const char *name, void *cfg, void **h)
         struct fake_vdec *d = &G.vdec[G.vdec_n++];
         memset(d, 0, sizeof *d);
         if (cfg) {
+            d->codec = FAKE_U32(cfg, 0);
             memcpy(&d->strm_empty_cb, (uint8_t *)cfg + 8, sizeof(void *));
             memcpy(&d->frame_full_cb, (uint8_t *)cfg + 24, sizeof(void *));
             memcpy(&d->error_cb, (uint8_t *)cfg + 32, sizeof(void *));
@@ -129,9 +142,7 @@ static int fake_device_open(const char *name, void *cfg, void **h)
 
 static int fake_device_start(void *h, void *cfg)
 {
-    if (h == (void *)&G.disp - 1) {
-        (void)cfg;
-    }
+    (void)cfg;
     struct fake_vdec *d = find_vdec(h);
     if (!d) {
         if (cfg) {
@@ -236,6 +247,14 @@ static int fake_decstrm(void *vdec, void *req)
     }
     if (!strm || !d->nframes) {
         return -1;
+    }
+    const uint32_t slen = FAKE_U32(strm, FAKE_STRM_LEN);
+    fake_mem *smem = FAKE_PTR(strm, FAKE_STRM_MEM);
+    if (G.submit_n < FAKE_SUBMIT_MAX && smem && smem->va && slen > 0u && slen <= FAKE_SUBMIT_BUF) {
+        fake_submit_t *rec = &G.submit[G.submit_n++];
+        rec->len = slen;
+        rec->codec = d->codec;
+        memcpy(rec->data, smem->va, slen);
     }
     uint32_t idx = d->frame_rr++ % d->nframes;
     void *frame = d->frames[idx];
@@ -347,6 +366,24 @@ static int fake_detach_disp(void *tbl, void *dev) { (void)tbl; (void)dev; return
 void oipc_video_hal_fake_reset(void)
 {
     memset(&G, 0, sizeof G);
+}
+
+unsigned oipc_video_hal_fake_submit_count(void)
+{
+    return G.submit_n;
+}
+
+int oipc_video_hal_fake_submit_get(unsigned i, const uint8_t **data, size_t *len, uint32_t *codec)
+{
+    if (i >= G.submit_n || !data || !len) {
+        return -1;
+    }
+    *data = G.submit[i].data;
+    *len = G.submit[i].len;
+    if (codec) {
+        *codec = G.submit[i].codec;
+    }
+    return 0;
 }
 
 static void *hal_shim_handle;

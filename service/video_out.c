@@ -10,7 +10,7 @@
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
-#define _DEFAULT_SOURCE
+#define _GNU_SOURCE
 #include "video_out.h"
 
 #include <dlfcn.h>

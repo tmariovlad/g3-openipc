@@ -16,6 +16,12 @@ struct oipc_video;
  * path (VC8000D + VIDEO0). hide_gui: acquire core.display gui_hide lease.
  * strips: 0 for whole pictures, 2..4 for strip decoders (fpvos video_out).
  * Reorder depth matches oipc_rtp (0 => default 64).
+ *
+ * Not verified in this repository (no NDK or goggles in host tests):
+ * Android/NDK packaging build; real libduml_hal / libduml_vcodec ABI (struct
+ * layouts and HAL offsets); core.display gui_hide lease and timing paths; 2D
+ * engine draw, strip decoders, panel scan-out and lead timing. lane-o-video.sh
+ * exercises submit_au -> fake duss_hal_vdec_decstrm stream bytes only.
  */
 struct oipc_video *oipc_video_create(enum oipc_rtp_codec codec, int width, int height, int hide_gui,
                                    int strips, unsigned reorder_depth);
