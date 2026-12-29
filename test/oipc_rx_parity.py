@@ -425,6 +425,13 @@ def expected_after_hole_block0(payloads: list[bytes], k: int) -> list[bytes]:
     return expected_hole_block0(payloads, k) + payloads[k:]
 
 
+def expected_hole_ring_overflow(payloads: list[bytes], k: int) -> list[bytes]:
+    """Every block has only data fragments 0 and 2; ring evicts blocks 0 and 1."""
+    if k < 3:
+        raise AssertionError("hole ring overflow needs k >= 3")
+    return [payloads[0], payloads[2], payloads[k], payloads[k + 2]]
+
+
 def make_payload_batch(seed_base: int, lengths: list[int], count: int) -> list[bytes]:
     out: list[bytes] = []
     for i in range(count):
@@ -535,9 +542,10 @@ def run_multiblock_scenarios(
         raise AssertionError(
             f"need {ring_blocks} blocks for ring overflow, got {len(blocks_ring)}"
         )
-    ring_feed: list[bytes] = [session_ring, blocks_ring[0][0], blocks_ring[0][2]]
-    for bi in range(1, ring_blocks):
-        ring_feed.extend(blocks_ring[bi])
+    ring_feed: list[bytes] = [session_ring]
+    for bi in range(ring_blocks):
+        ring_feed.append(blocks_ring[bi][0])
+        ring_feed.append(blocks_ring[bi][2])
     run_scenario(
         "multiblock",
         "hole_ring_overflow",
@@ -545,7 +553,8 @@ def run_multiblock_scenarios(
         oipc_rx,
         gs_key,
         ring_feed,
-        expected=expected_after_hole_block0(payloads_ring, k),
+        block_timeout_ms=0,
+        expected=expected_hole_ring_overflow(payloads_ring, k),
     )
 
 
