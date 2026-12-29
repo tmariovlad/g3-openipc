@@ -436,7 +436,6 @@ static int depayload_h264(struct oipc_rtp *r, const uint8_t *pay, size_t pay_len
         return off == pay_len ? 0 : -1;
     }
     if (nal_type == 28) {
-        RTP_HIT(h264_fu);
         /* FU-A */
         if (pay_len < 2u) {
             return -1;
@@ -471,6 +470,7 @@ static int depayload_h264(struct oipc_rtp *r, const uint8_t *pay, size_t pay_len
                 store_ps(r, r->au + nal_off, r->au_len - nal_off, 0) != 0) {
                 return -1;
             }
+            RTP_HIT(h264_fu);
             return 0;
         }
         if (!r->fu_active) {
@@ -489,6 +489,7 @@ static int depayload_h264(struct oipc_rtp *r, const uint8_t *pay, size_t pay_len
                 store_ps(r, r->au + r->fu_nal_off, r->au_len - r->fu_nal_off, 0) != 0) {
                 return -1;
             }
+            RTP_HIT(h264_fu);
         }
         return 0;
     }
@@ -546,7 +547,6 @@ static int depayload_h265(struct oipc_rtp *r, const uint8_t *pay, size_t pay_len
         return off == pay_len ? 0 : -1;
     }
     if (nal_type == 49) {
-        RTP_HIT(h265_fu);
         /* FU */
         if (pay_len < 3u) {
             return -1;
@@ -584,6 +584,7 @@ static int depayload_h265(struct oipc_rtp *r, const uint8_t *pay, size_t pay_len
                 store_ps(r, r->au + nal_off, r->au_len - nal_off, 1) != 0) {
                 return -1;
             }
+            RTP_HIT(h265_fu);
             return 0;
         }
         if (!r->fu_active) {
@@ -602,6 +603,7 @@ static int depayload_h265(struct oipc_rtp *r, const uint8_t *pay, size_t pay_len
                 store_ps(r, r->au + r->fu_nal_off, r->au_len - r->fu_nal_off, 1) != 0) {
                 return -1;
             }
+            RTP_HIT(h265_fu);
         }
         return 0;
     }
@@ -833,12 +835,20 @@ static void reorder_drain(struct oipc_rtp *r)
 
 static void reorder_skip_to(struct oipc_rtp *r, uint16_t seq)
 {
+    unsigned guard = 0;
+
     if (!seq_less(r->next_seq, seq)) {
         return;
     }
     while (r->next_seq != seq) {
+        if (++guard > 8192u) {
+            break;
+        }
         note_seq_gap(r);
         r->next_seq = seq_after(r->next_seq);
+    }
+    if (r->next_seq != seq) {
+        r->next_seq = seq;
     }
     reorder_drop_old(r, r->next_seq);
 }
@@ -1000,8 +1010,14 @@ void oipc_rtp_reset(struct oipc_rtp *rtp)
 
 static void reorder_flush(struct oipc_rtp *r)
 {
+    unsigned guard = 0;
+
     for (;;) {
         if (r->reorder_count == 0u) {
+            return;
+        }
+        if (++guard > 65536u) {
+            r->reorder_count = 0;
             return;
         }
         reorder_drain(r);

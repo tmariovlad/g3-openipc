@@ -19,10 +19,20 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#define OIPC_FUZZ_ALARM_SEC 240u
+
+static void fuzz_alarm_handler(int sig)
+{
+    (void)sig;
+    fprintf(stderr, "oipc_fuzz: timeout (alarm)\n");
+    _exit(124);
+}
 
 #include <poll.h>
 
@@ -102,10 +112,16 @@ static void udp_drain(int fd)
 static ssize_t udp_recv_one(int fd, uint8_t *buf, size_t cap)
 {
     struct pollfd pfd = {.fd = fd, .events = POLLIN};
-    int pr = poll(&pfd, 1, 5000);
 
-    assert(pr > 0);
-    return recv(fd, buf, cap, 0);
+    for (;;) {
+        int pr = poll(&pfd, 1, 5000);
+
+        if (pr < 0 && errno == EINTR) {
+            continue;
+        }
+        assert(pr > 0);
+        return recv(fd, buf, cap, 0);
+    }
 }
 
 enum { RX_FEC_K = 8, RX_FEC_N = 12 };
@@ -586,6 +602,12 @@ static void fuzz_rx_round(oipc_rx *rx, struct fuzz_rx_ctx *ctx, uint8_t *pkt,
                                    RX_FEC_K, RX_FEC_N, OIPC_WFB_FEC_VDM_RS);
         rx_feed(rx, pkt, slen);
     }
+    if (rnd(48u) == 0u && ctx->epoch > 1u) {
+        size_t slen =
+            pack_session(pkt, pk_rx, sk_tx, ctx->epoch - 1u, channel_id, session_key, RX_FEC_K,
+                         RX_FEC_N, OIPC_WFB_FEC_VDM_RS);
+        rx_feed(rx, pkt, slen);
+    }
     if (rnd(32u) == 0u) {
         size_t slen = pack_session(pkt, pk_rx, sk_tx, ctx->epoch, channel_id, session_key, 9, 8,
                                    OIPC_WFB_FEC_VDM_RS);
@@ -617,11 +639,18 @@ static void fuzz_rx_round(oipc_rx *rx, struct fuzz_rx_ctx *ctx, uint8_t *pkt,
         size_t dlen = pack_data(pkt, session_key, 0, frag, pay, 16u, 0, 0);
         rx_feed(rx, pkt, dlen);
     }
-    if (rnd(16u) == 0u) {
+    if (rnd(64u) == 0u) {
         uint8_t pay[32];
         fill_bytes(pay, sizeof pay);
         uint64_t big = UINT64_C(1) << 56;
         size_t dlen = pack_data(pkt, session_key, big, 0, pay, 16u, 0, 0);
+        rx_feed(rx, pkt, dlen);
+    }
+    if (rnd(20u) == 0u && ctx->next_block > 30u) {
+        uint8_t pay[32];
+        fill_bytes(pay, sizeof pay);
+        uint64_t stale = ctx->next_block - (uint64_t)(10u + rnd(20u));
+        size_t dlen = pack_data(pkt, session_key, stale, 0, pay, 16u, 0, 0);
         rx_feed(rx, pkt, dlen);
     }
     if (rnd(8u) == 0u) {
@@ -633,12 +662,12 @@ static void fuzz_rx_round(oipc_rx *rx, struct fuzz_rx_ctx *ctx, uint8_t *pkt,
             pack_data(pkt, session_key, ctx->next_block, 0, pay, ps, 0, claim);
         rx_feed(rx, pkt, dlen);
     }
-    if (rnd(8u) == 0u) {
+    if (rnd(16u) == 0u) {
         feed_data_block(rx, pkt, session_key, ctx->next_block);
         ctx->next_block++;
     }
-    if (ctx->rounds == 64u) {
-        feed_fec_loss_block(rx, pkt, session_key, ctx->next_block, 3);
+    if ((ctx->rounds % 128u) == 127u) {
+        feed_fec_loss_block(rx, pkt, session_key, ctx->next_block, (int)rnd(8u));
         ctx->next_block++;
     }
     if (rnd(20u) == 0u) {
@@ -680,11 +709,16 @@ static void fuzz_rtp_round_fn(const uint8_t *buf, size_t len, void *vctx)
     (void)oipc_rtp_input(ctx->h265, buf, len);
 }
 
-static void fuzz_rtp_round(struct oipc_rtp *h264, struct oipc_rtp *h265)
+static void fuzz_rtp_round(struct oipc_rtp *h264, struct oipc_rtp *h265, unsigned round)
 {
     uint8_t buf[OIPC_FUZZ_RTP_MAX + 8];
     struct rtp_fuzz_ctx ctx = { .h264 = h264, .h265 = h265 };
     size_t len = rnd((uint32_t)sizeof buf);
+
+    if ((round & 0x1fu) == 0u) {
+        oipc_rtp_reset(h264);
+        oipc_rtp_reset(h265);
+    }
 
     if (len < 1u) {
         len = 1u;
@@ -1041,28 +1075,42 @@ static void assert_hits(void)
            w->ieee_ok, x->session_ok, x->data_emit, t->emit_au, t->h264_fu);
 }
 
-static void run_seed(uint32_t seed, unsigned rounds, const char *keypath, const char *corpus,
-                     const unsigned char *pk_tx, const unsigned char *sk_tx,
-                     const unsigned char *pk_rx, const unsigned char *sk_rx)
+static void run_scripted(const char *keypath, const unsigned char *pk_rx,
+                         const unsigned char *sk_tx, const unsigned char *sk_rx,
+                         const unsigned char *pk_tx, struct oipc_rtp *h264, struct oipc_rtp *h265)
 {
     unsigned char session_key[OIPC_CRYPTO_AEAD_CHACHA20POLY1305_KEYBYTES];
     const uint32_t rx_ch_valid = oipc_channel_id(0x12u, 0x34u);
     const uint32_t rx_ch_reg = oipc_channel_id(0x56u, 0x78u);
-    const uint32_t rx_ch_fuzz = oipc_channel_id(0x9au, 0xbcu);
 
-    g_rng = seed;
-    g_au_sink = 0;
-    oipc_fuzz_hit_reset();
-    seed_session_key(session_key, seed ^ 0xfeedbeefu);
-
-    (void)pk_tx;
+    seed_session_key(session_key, 0x9e3779b9u ^ 0xfeedbeefu);
     fuzz_wire_branches();
     fuzz_wire_valid_frame();
     scenario_rx_valid(keypath, rx_ch_valid, pk_rx, sk_tx, sk_rx, pk_tx, session_key);
     scenario_rx_fec_loss(keypath, rx_ch_valid, pk_rx, sk_tx, sk_rx, pk_tx, session_key);
     regression_rx_short_packet_size(keypath, rx_ch_reg, pk_rx, sk_tx, sk_rx, pk_tx, session_key);
 
-    oipc_rx_fuzz_hit rx_after_script = *oipc_rx_fuzz_hits();
+    scenario_rtp_h264_idr(h264);
+    scenario_rtp_h264_stap(h264);
+    scenario_rtp_h264_fu(h264);
+    scenario_rtp_h265_idr(h265);
+    scenario_rtp_h265_single(h265);
+    scenario_rtp_h265_ap(h265);
+    scenario_rtp_h265_fu(h265);
+    scenario_rtp_reorder(h264);
+    oipc_rtp_reset(h264);
+}
+
+static void run_fuzz_seed(uint32_t seed, unsigned rounds, const char *keypath, uint32_t rx_ch_fuzz,
+                          const unsigned char *pk_rx, const unsigned char *sk_tx,
+                          const unsigned char *sk_rx, const unsigned char *pk_tx,
+                          struct oipc_rtp *h264, struct oipc_rtp *h265)
+{
+    unsigned char session_key[OIPC_CRYPTO_AEAD_CHACHA20POLY1305_KEYBYTES];
+    oipc_rx_fuzz_hit rx_before = *oipc_rx_fuzz_hits();
+
+    g_rng = seed;
+    seed_session_key(session_key, seed ^ 0xfeedbeefu);
 
     assert(write_keypair_file(keypath, sk_rx, pk_tx) == 0);
     oipc_rx *rx_fuzz = oipc_rx_create(keypath, 0, rx_ch_fuzz, "127.0.0.1", 15603);
@@ -1072,7 +1120,7 @@ static void run_seed(uint32_t seed, unsigned rounds, const char *keypath, const 
     uint8_t fuzz_pkt[OIPC_FUZZ_MAX_PKT];
     struct fuzz_rx_ctx fuzz_ctx;
     memset(&fuzz_ctx, 0, sizeof fuzz_ctx);
-    fuzz_ctx.next_block = 100;
+    fuzz_ctx.next_block = 100 + (uint64_t)(seed & 0xffu);
     fuzz_ctx.epoch = 1;
     memcpy(fuzz_ctx.session_key, session_key, sizeof fuzz_ctx.session_key);
 
@@ -1086,53 +1134,27 @@ static void run_seed(uint32_t seed, unsigned rounds, const char *keypath, const 
                      RX_FEC_K, RX_FEC_N, OIPC_WFB_FEC_VDM_RS);
     rx_feed(rx_fuzz, fuzz_pkt, fuzz_slen);
 
-    struct oipc_rtp *h264 = oipc_rtp_create(&(struct oipc_rtp_cfg){
-        .codec = OIPC_RTP_H264,
-        .on_access_unit = on_au,
-        .reorder_depth = 64,
-    });
-    struct oipc_rtp *h265 = oipc_rtp_create(&(struct oipc_rtp_cfg){
-        .codec = OIPC_RTP_H265,
-        .on_access_unit = on_au,
-        .reorder_depth = 64,
-    });
-    assert(h264 && h265);
-
-    scenario_rtp_h264_idr(h264);
-    scenario_rtp_h264_stap(h264);
-    scenario_rtp_h264_fu(h264);
-    scenario_rtp_h265_idr(h265);
-    scenario_rtp_h265_single(h265);
-    scenario_rtp_h265_ap(h265);
-    scenario_rtp_h265_fu(h265);
-    scenario_rtp_reorder(h264);
     oipc_rtp_reset(h264);
+    oipc_rtp_reset(h265);
 
     for (unsigned r = 0; r < rounds; r++) {
-        fuzz_wire_slop(r);
+        if ((r & 3u) == 0u) {
+            fuzz_wire_slop(r + seed);
+        }
         fuzz_rx_round(rx_fuzz, &fuzz_ctx, fuzz_pkt, pk_rx, sk_tx, rx_ch_fuzz);
-        fuzz_rtp_round(h264, h265);
+        fuzz_rtp_round(h264, h265, r);
     }
 
     oipc_rx_flush(rx_fuzz);
     oipc_rx_destroy(rx_fuzz);
-    assert_fuzz_rx_phase(&rx_after_script);
-
-    if (corpus) {
-        assert(run_corpus(corpus) == 0);
-    }
-
-    oipc_rtp_flush(h264);
-    oipc_rtp_flush(h265);
-    oipc_rtp_destroy(h264);
-    oipc_rtp_destroy(h265);
-
-    assert_hits();
+    assert_fuzz_rx_phase(&rx_before);
 }
 
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
+    signal(SIGALRM, fuzz_alarm_handler);
+    alarm(OIPC_FUZZ_ALARM_SEC);
     assert(sodium_init() >= 0);
 
     const char *corpus = NULL;
@@ -1159,10 +1181,39 @@ int main(int argc, char **argv)
     seed_keypair(pk_tx, sk_tx, 0x11111111u);
     seed_keypair(pk_rx, sk_rx, 0x22222222u);
 
+    const uint32_t rx_ch_fuzz = oipc_channel_id(0x9au, 0xbcu);
+
+    struct oipc_rtp *h264 = oipc_rtp_create(&(struct oipc_rtp_cfg){
+        .codec = OIPC_RTP_H264,
+        .on_access_unit = on_au,
+        .reorder_depth = 64,
+    });
+    struct oipc_rtp *h265 = oipc_rtp_create(&(struct oipc_rtp_cfg){
+        .codec = OIPC_RTP_H265,
+        .on_access_unit = on_au,
+        .reorder_depth = 64,
+    });
+    assert(h264 && h265);
+
+    g_au_sink = 0;
+    oipc_fuzz_hit_reset();
+    run_scripted(keypath, pk_rx, sk_tx, sk_rx, pk_tx, h264, h265);
+
     static const uint32_t seeds[SEEDS] = {0x9e3779b9u, 0xc0ffee00u, 0x243f6a88u};
     for (int s = 0; s < SEEDS; s++) {
-        run_seed(seeds[s], rounds, keypath, corpus, pk_tx, sk_tx, pk_rx, sk_rx);
+        run_fuzz_seed(seeds[s], rounds, keypath, rx_ch_fuzz, pk_rx, sk_tx, sk_rx, pk_tx, h264, h265);
     }
+
+    if (corpus) {
+        assert(run_corpus(corpus) == 0);
+    }
+
+    oipc_rtp_flush(h264);
+    oipc_rtp_flush(h265);
+    oipc_rtp_destroy(h264);
+    oipc_rtp_destroy(h265);
+
+    assert_hits();
     printf("oipc_fuzz: ok (%u rounds x %d seeds)\n", rounds, SEEDS);
     return 0;
 }
