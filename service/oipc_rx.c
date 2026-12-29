@@ -426,6 +426,22 @@ static void process_data_packet(oipc_rx *rx, const uint8_t *buf, size_t size, co
         return;
     }
 
+    {
+        oipc_wpacket_hdr wph;
+
+        st = oipc_wpacket_hdr_decode(decrypted, (size_t)decrypted_len, &wph);
+        if (st != OIPC_WIRE_OK) {
+            RX_HIT(data_bad_plain);
+            return;
+        }
+        if (wph.packet_size > OIPC_MAX_PAYLOAD_SIZE ||
+            (size_t)oipc_wpacket_hdr_wire_size() + (size_t)wph.packet_size >
+                (size_t)decrypted_len) {
+            RX_HIT(data_bad_plain);
+            return;
+        }
+    }
+
     block_idx = block_hdr.data_nonce >> 8;
     fragment_idx = (uint8_t)(block_hdr.data_nonce & 0xffu);
     if (block_idx > OIPC_MAX_BLOCK_IDX || fragment_idx >= (uint8_t)rx->fec_n) {
@@ -498,13 +514,18 @@ static void process_data_packet(oipc_rx *rx, const uint8_t *buf, size_t size, co
         }
 
         while (p->fragment_to_send_idx < (uint8_t)rx->fec_k) {
+            if (!p->fragment_map[p->fragment_to_send_idx]) {
+                break;
+            }
             emit_fec_fragment(rx, ring_idx, p->fragment_to_send_idx);
             p->fragment_to_send_idx++;
         }
-        close_block(rx, ring_idx);
-        rx->rx_ring_front = mod_n(rx->rx_ring_front + 1, OIPC_RX_RING_SIZE);
-        rx->rx_ring_alloc--;
-        RX_HIT(data_block_done);
+        if (p->fragment_to_send_idx == (uint8_t)rx->fec_k) {
+            close_block(rx, ring_idx);
+            rx->rx_ring_front = mod_n(rx->rx_ring_front + 1, OIPC_RX_RING_SIZE);
+            rx->rx_ring_alloc--;
+            RX_HIT(data_block_done);
+        }
     }
 }
 

@@ -25,7 +25,8 @@
 #include <string.h>
 #include <unistd.h>
 
-#define OIPC_FUZZ_ALARM_SEC 240u
+#define OIPC_FUZZ_ALARM_SEC 120u
+#define OIPC_UDP_RECV_MS 2000u
 
 static void fuzz_alarm_handler(int sig)
 {
@@ -35,6 +36,7 @@ static void fuzz_alarm_handler(int sig)
 }
 
 #include <poll.h>
+#include <sys/time.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -91,6 +93,15 @@ struct fuzz_rx_ctx {
     unsigned rounds;
 };
 
+static void udp_sock_recv_timeout(int fd)
+{
+    struct timeval tv;
+
+    tv.tv_sec = (time_t)(OIPC_UDP_RECV_MS / 1000u);
+    tv.tv_usec = (suseconds_t)((OIPC_UDP_RECV_MS % 1000u) * 1000u);
+    assert(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) == 0);
+}
+
 static void udp_drain(int fd)
 {
     uint8_t junk[2048];
@@ -112,16 +123,29 @@ static void udp_drain(int fd)
 static ssize_t udp_recv_one(int fd, uint8_t *buf, size_t cap)
 {
     struct pollfd pfd = {.fd = fd, .events = POLLIN};
+    unsigned tries = 0;
 
     for (;;) {
-        int pr = poll(&pfd, 1, 5000);
+        int pr = poll(&pfd, 1, (int)OIPC_UDP_RECV_MS);
 
         if (pr < 0 && errno == EINTR) {
             continue;
         }
-        assert(pr > 0);
+        if (pr == 0) {
+            tries++;
+            assert(tries <= 3u && "udp_recv_one: timed out waiting for packet");
+            continue;
+        }
         return recv(fd, buf, cap, 0);
     }
+}
+
+static ssize_t udp_recv_expect(int fd, uint8_t *buf, size_t cap)
+{
+    ssize_t got = udp_recv_one(fd, buf, cap);
+
+    assert(got > 0);
+    return got;
 }
 
 enum { RX_FEC_K = 8, RX_FEC_N = 12 };
@@ -197,7 +221,6 @@ static void fuzz_with_exact(const uint8_t *buf, size_t len,
 static void on_au(void *ctx, const uint8_t *data, size_t len, int keyframe)
 {
     (void)ctx;
-    (void)keyframe;
     if (g_au_cap.n < (int)AU_CAP_MAX && len <= AU_CAP_BYTES) {
         memcpy(g_au_cap.buf[g_au_cap.n], data, len);
         g_au_cap.len[g_au_cap.n] = len;
@@ -445,6 +468,7 @@ static void scenario_rx_fec_loss(const char *keypath, uint32_t channel_id,
 
     int rcv = socket(AF_INET, SOCK_DGRAM, 0);
     assert(rcv >= 0);
+    udp_sock_recv_timeout(rcv);
     struct sockaddr_in bind_addr;
     memset(&bind_addr, 0, sizeof bind_addr);
     bind_addr.sin_family = AF_INET;
@@ -474,7 +498,7 @@ static void scenario_rx_fec_loss(const char *keypath, uint32_t channel_id,
 
     uint8_t paybuf[512];
     for (int i = 0; i < RX_FEC_K; i++) {
-        ssize_t got = udp_recv_one(rcv, paybuf, sizeof paybuf);
+        ssize_t got = udp_recv_expect(rcv, paybuf, sizeof paybuf);
         assert(got == 48);
         for (ssize_t j = 0; j < got; j++) {
             assert(paybuf[j] == (uint8_t)(0xa0 + i));
@@ -502,6 +526,7 @@ static void regression_rx_short_packet_size(const char *keypath, uint32_t channe
     const int out_port = 15602;
     int rcv = socket(AF_INET, SOCK_DGRAM, 0);
     assert(rcv >= 0);
+    udp_sock_recv_timeout(rcv);
     struct sockaddr_in bind_addr;
     memset(&bind_addr, 0, sizeof bind_addr);
     bind_addr.sin_family = AF_INET;
@@ -532,7 +557,7 @@ static void regression_rx_short_packet_size(const char *keypath, uint32_t channe
     dlen = pack_data(pkt, session_key, 0, 0, good, (uint16_t)sizeof good, 0, 0);
     rx_feed(rx, pkt, dlen);
     oipc_rx_flush(rx);
-    got = recvfrom(rcv, junk, sizeof junk, 0, NULL, NULL);
+    got = udp_recv_expect(rcv, junk, sizeof junk);
     assert(got == (ssize_t)sizeof good);
     assert(memcmp(junk, good, sizeof good) == 0);
     got = recvfrom(rcv, junk, sizeof junk, MSG_DONTWAIT, NULL, NULL);
@@ -840,14 +865,17 @@ static void scenario_rtp_h265_idr(struct oipc_rtp *h265)
 
 static void scenario_rtp_h265_single(struct oipc_rtp *h265)
 {
+    static const uint8_t idr_boot[] = {0x26, 0x01, 0xaf, 0x00};
     const uint8_t nal[] = {0x40, 0x01, 0x0c};
     uint8_t pkt[64];
     uint8_t exp[32];
     size_t el;
 
-    au_cap_reset();
     oipc_rtp_reset(h265);
-    size_t n = rtp_pack(pkt, 10, 3050, 1, nal, sizeof nal);
+    size_t n_boot = rtp_pack(pkt, 1, 3049, 1, idr_boot, sizeof idr_boot);
+    assert(oipc_rtp_input(h265, pkt, n_boot) == 0);
+    au_cap_reset();
+    size_t n = rtp_pack(pkt, 2, 3050, 1, nal, sizeof nal);
     assert(oipc_rtp_input(h265, pkt, n) == 0);
     oipc_rtp_flush(h265);
     el = annexb_append(exp, 0, nal, sizeof nal);
@@ -857,16 +885,21 @@ static void scenario_rtp_h265_single(struct oipc_rtp *h265)
 
 static void scenario_rtp_h265_ap(struct oipc_rtp *h265)
 {
+    static const uint8_t idr_boot[] = {0x26, 0x01, 0xaf, 0x00};
     uint8_t ap[32];
     size_t off = 0;
     static const uint8_t nal0[] = {0x40, 0x01, 0x0c};
     static const uint8_t nal1[] = {0x42, 0x01, 0x01};
 
+    uint8_t pkt[64];
     uint8_t exp[64];
     size_t el = 0;
 
-    au_cap_reset();
     oipc_rtp_reset(h265);
+    size_t n_boot = rtp_pack(pkt, 1, 3055, 1, idr_boot, sizeof idr_boot);
+    assert(oipc_rtp_input(h265, pkt, n_boot) == 0);
+
+    au_cap_reset();
     ap[off++] = 0x60;
     ap[off++] = 0x01;
     ap[off++] = 0;
@@ -877,8 +910,7 @@ static void scenario_rtp_h265_ap(struct oipc_rtp *h265)
     ap[off++] = (uint8_t)sizeof nal1;
     memcpy(ap + off, nal1, sizeof nal1);
     off += sizeof nal1;
-    uint8_t pkt[64];
-    size_t n = rtp_pack(pkt, 11, 3060, 1, ap, off);
+    size_t n = rtp_pack(pkt, 2, 3060, 1, ap, off);
     assert(oipc_rtp_input(h265, pkt, n) == 0);
     oipc_rtp_flush(h265);
     el = annexb_append(exp, el, nal0, sizeof nal0);
@@ -1152,9 +1184,9 @@ static void run_fuzz_seed(uint32_t seed, unsigned rounds, const char *keypath, u
 
 int main(int argc, char **argv)
 {
-    setvbuf(stdout, NULL, _IOLBF, 0);
     signal(SIGALRM, fuzz_alarm_handler);
     alarm(OIPC_FUZZ_ALARM_SEC);
+    setvbuf(stdout, NULL, _IOLBF, 0);
     assert(sodium_init() >= 0);
 
     const char *corpus = NULL;
