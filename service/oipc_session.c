@@ -344,7 +344,7 @@ static void kill_child(pid_t *pid, int sig)
     }
 }
 
-static int reap_child(pid_t *pid, uint64_t *exit_counter)
+static int reap_child(pid_t *pid, uint64_t *exit_counter, int *wait_st)
 {
     int st;
     pid_t r;
@@ -358,6 +358,9 @@ static int reap_child(pid_t *pid, uint64_t *exit_counter)
     }
     if (exit_counter != NULL) {
         (*exit_counter)++;
+    }
+    if (wait_st != NULL) {
+        *wait_st = st;
     }
     if (WIFEXITED(st)) {
         log_msg("child pid=%d exit=%d", (int)r, WEXITSTATUS(st));
@@ -373,8 +376,8 @@ static void stop_children(oipc_session_children *ch, oipc_session_counters *ctr)
     kill_child(&ch->usb_pid, SIGTERM);
     kill_child(&ch->rx_pid, SIGTERM);
     for (int i = 0; i < 50; i++) {
-        reap_child(&ch->usb_pid, &ctr->usb_exits);
-        reap_child(&ch->rx_pid, &ctr->rx_exits);
+        reap_child(&ch->usb_pid, &ctr->usb_exits, NULL);
+        reap_child(&ch->rx_pid, &ctr->rx_exits, NULL);
         if (ch->usb_pid <= 0 && ch->rx_pid <= 0) {
             return;
         }
@@ -382,8 +385,8 @@ static void stop_children(oipc_session_children *ch, oipc_session_counters *ctr)
     }
     kill_child(&ch->usb_pid, SIGKILL);
     kill_child(&ch->rx_pid, SIGKILL);
-    reap_child(&ch->usb_pid, &ctr->usb_exits);
-    reap_child(&ch->rx_pid, &ctr->rx_exits);
+    reap_child(&ch->usb_pid, &ctr->usb_exits, NULL);
+    reap_child(&ch->rx_pid, &ctr->rx_exits, NULL);
 }
 
 static int spawn_usb(const oipc_session_children *ch, uint32_t channel_id, int wifi_channel, int width_mhz,
@@ -458,13 +461,21 @@ static int spawn_rx(const oipc_session_children *ch, int agg_port, int client_po
 
 static void apply_backoff(int64_t *until_ms, int64_t now, int base_ms, int max_ms, int failures)
 {
-    int shift = failures > 6 ? 6 : failures;
-    int64_t delay = (int64_t)base_ms << shift;
+    int shift;
+    int64_t delay;
 
+    if (failures <= 0 || until_ms == NULL) {
+        return;
+    }
+    shift = failures;
+    if (shift > 6) {
+        shift = 6;
+    }
+    delay = (int64_t)base_ms << shift;
     if (delay > max_ms) {
         delay = max_ms;
     }
-    if (until_ms != NULL) {
+    {
         int64_t candidate = now + delay;
 
         if (*until_ms < candidate) {
@@ -473,15 +484,38 @@ static void apply_backoff(int64_t *until_ms, int64_t now, int base_ms, int max_m
     }
 }
 
-static void clear_child_stable(oipc_session_children *ch, int64_t now, int min_uptime_ms)
+static void note_child_exit(oipc_session_children *ch, int64_t now, int min_uptime_ms, int is_usb, int wait_st)
 {
-    if (ch->usb_pid > 0 && ch->usb_spawn_ms > 0 && now - ch->usb_spawn_ms >= min_uptime_ms) {
-        ch->usb_failures = 0;
-        ch->usb_spawn_ms = 0;
+    int64_t up;
+    int *failures;
+    int64_t *backoff_until;
+    int crashed = 0;
+
+    if (WIFSIGNALED(wait_st)) {
+        crashed = 1;
+    } else if (WIFEXITED(wait_st) && WEXITSTATUS(wait_st) != 0) {
+        crashed = 1;
     }
-    if (ch->rx_pid > 0 && ch->rx_spawn_ms > 0 && now - ch->rx_spawn_ms >= min_uptime_ms) {
-        ch->rx_failures = 0;
+
+    if (is_usb) {
+        up = ch->usb_spawn_ms > 0 ? now - ch->usb_spawn_ms : 0;
+        ch->usb_spawn_ms = 0;
+        failures = &ch->usb_failures;
+        backoff_until = &ch->usb_backoff_until_ms;
+    } else {
+        up = ch->rx_spawn_ms > 0 ? now - ch->rx_spawn_ms : 0;
         ch->rx_spawn_ms = 0;
+        failures = &ch->rx_failures;
+        backoff_until = &ch->rx_backoff_until_ms;
+    }
+
+    if (!crashed && up >= min_uptime_ms) {
+        *failures = 0;
+        *backoff_until = 0;
+        return;
+    }
+    if (crashed || up < min_uptime_ms) {
+        (*failures)++;
     }
 }
 
@@ -528,16 +562,21 @@ static int session_loop(void)
         int present;
 
         ctr.poll_loops++;
-        clear_child_stable(&ch, now, min_uptime_ms);
-        if (reap_child(&ch.usb_pid, &ctr.usb_exits)) {
-            ch.usb_spawn_ms = 0;
-            ch.usb_failures++;
-            apply_backoff(&ch.usb_backoff_until_ms, now, backoff_base, backoff_max, ch.usb_failures);
+        {
+            int wait_st = 0;
+
+            if (reap_child(&ch.usb_pid, &ctr.usb_exits, &wait_st)) {
+                note_child_exit(&ch, now, min_uptime_ms, 1, wait_st);
+                apply_backoff(&ch.usb_backoff_until_ms, now, backoff_base, backoff_max, ch.usb_failures);
+            }
         }
-        if (reap_child(&ch.rx_pid, &ctr.rx_exits)) {
-            ch.rx_spawn_ms = 0;
-            ch.rx_failures++;
-            apply_backoff(&ch.rx_backoff_until_ms, now, backoff_base, backoff_max, ch.rx_failures);
+        {
+            int wait_st = 0;
+
+            if (reap_child(&ch.rx_pid, &ctr.rx_exits, &wait_st)) {
+                note_child_exit(&ch, now, min_uptime_ms, 0, wait_st);
+                apply_backoff(&ch.rx_backoff_until_ms, now, backoff_base, backoff_max, ch.rx_failures);
+            }
         }
 
         present = find_adapter(dev, sizeof dev, id, sizeof id) == 0;
@@ -615,9 +654,11 @@ static int session_loop(void)
 
         if (access(adapter_path, F_OK) != 0) {
             /* raced unplug */
+            usleep((useconds_t)poll_ms * 1000u);
             continue;
         }
 
+        now = mono_ms();
         if (ch.usb_pid <= 0 && now >= ch.usb_backoff_until_ms) {
             int pid = spawn_usb(&ch, channel_id, wifi_channel, width_mhz, agg_port);
 
