@@ -97,8 +97,8 @@ Tinkerglass-Mod-Falcon (copied sources)
 
 third_party/ceva-sdk
   The CEVA-XC assembler and simulator from https://github.com/wdunn001/g3-walksnail
-  dsp/ceva/sdk/, first written for tinkerglass-mod-open-ofdm (git author
-  earlynerd), with later changes by Benedikt Kleiner and wdunn001.
+  dsp/ceva/sdk/, first written for tinkerglass-mod-open-ofdm (git
+  authors earlynerd and fpvdangy), with later changes by Benedikt Kleiner and wdunn001.
   Unchanged copies, MIT License; the text is in third_party/ceva-sdk/README.md.
   Used by the host test of dsp/; no program of the mod links it.
 

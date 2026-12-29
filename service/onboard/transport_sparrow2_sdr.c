@@ -223,6 +223,7 @@ typedef struct {
     uint64_t last_wall_ns;
     int active_ant;
     int thermal_c;
+    uint64_t ht_stbc, ht_ldpc, ht_sgi;
     int refused_said;
 
     /* Burst-active + unconditional raw-ADC AGC accumulator (feeder/squelch thread only). */
@@ -565,12 +566,19 @@ static void sp2_on_mpdu(const uint8_t *psdu, size_t len,
     cb->got_mpdu = 1;
 }
 
-/* Once per program: which setting of the air unit has to change. */
-static void sp2_report_refused(sp2_ctx_t *s, const ofdm_stage_stats_t *st)
+/* Once per program: which setting of the air unit has to change. Noise passes the 8-bit check of the header now and
+ * then with any flags, so it takes several such frames, and more of them than good ones. */
+static void sp2_report_refused(sp2_ctx_t *s, const ofdm_stage_stats_t *add)
 {
-    if (!(st->ht_stbc | st->ht_ldpc | st->ht_sgi) || __atomic_exchange_n(&s->refused_said, 1, __ATOMIC_RELAXED)) return;
+    const uint64_t stbc = __atomic_add_fetch(&s->ht_stbc, add->ht_stbc, __ATOMIC_RELAXED);
+    const uint64_t ldpc = __atomic_add_fetch(&s->ht_ldpc, add->ht_ldpc, __ATOMIC_RELAXED);
+    const uint64_t sgi = __atomic_add_fetch(&s->ht_sgi, add->ht_sgi, __ATOMIC_RELAXED);
+    uint64_t least = __atomic_load_n(&s->fcs_ok, __ATOMIC_RELAXED);
+    if (least < 8u) least = 8u;
+    if (stbc < least && ldpc < least && sgi < least) return;
+    if (__atomic_exchange_n(&s->refused_said, 1, __ATOMIC_RELAXED)) return;
     fprintf(stderr, "oipc_onboard: the air unit transmits with%s%s%s, which this receiver cannot decode: turn it off there\n",
-            st->ht_stbc ? " STBC" : "", st->ht_ldpc ? " LDPC" : "", st->ht_sgi ? " a short guard interval" : "");
+            stbc >= least ? " STBC" : "", ldpc >= least ? " LDPC" : "", sgi >= least ? " a short guard interval" : "");
 }
 
 static void *sp2_worker_thread(void *arg)
@@ -598,6 +606,7 @@ static void *sp2_worker_thread(void *arg)
     }
 
     uint64_t prev_fcs_ok = 0, prev_fcs_bad = 0, prev_htsig_ok = 0;
+    ofdm_stage_stats_t refused = {0};
     uint64_t prev_hdd = 0, prev_hdd_skip = 0, prev_attempts = 0, prev_mrc_retry = 0, prev_mrc_ok = 0, prev_mrc_skip = 0;
     uint64_t prev_ant_r = 0, prev_ant_ok = 0;
     for (;;) {
@@ -666,7 +675,13 @@ static void *sp2_worker_thread(void *arg)
             prev_fcs_ok = cur->fcs_ok;
             __atomic_store_n(&s->last_rx_ok_us, sp2_now_us(), __ATOMIC_RELEASE);
         }
-        sp2_report_refused(s, cur);
+        if (cur->ht_stbc + cur->ht_ldpc + cur->ht_sgi > refused.ht_stbc + refused.ht_ldpc + refused.ht_sgi) {
+            const ofdm_stage_stats_t add = {.ht_stbc = cur->ht_stbc - refused.ht_stbc,
+                                            .ht_ldpc = cur->ht_ldpc - refused.ht_ldpc,
+                                            .ht_sgi = cur->ht_sgi - refused.ht_sgi};
+            refused = *cur;
+            sp2_report_refused(s, &add);
+        }
         if (cur->fcs_bad > prev_fcs_bad) {
             __atomic_fetch_add(&s->fcs_bad, cur->fcs_bad - prev_fcs_bad, __ATOMIC_RELAXED);
             prev_fcs_bad = cur->fcs_bad;

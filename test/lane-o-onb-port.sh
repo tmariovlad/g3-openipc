@@ -110,8 +110,10 @@ synth cfo.iq --phy ht10 --mcs 2 --snr 24 --cfo-ppm -94.865 --multipath 0.05 --du
 synth noisy.iq --phy ht10 --mcs 2 --snr 10 --cfo-ppm 8 --multipath 0.05 --duty 0.68 --max-packets 60 --seed 55
 for flag in ldpc stbc sgi; do
   synth "flag_$flag.iq" --phy ht10 --mcs 2 --snr 26 --cfo-ppm 8 --multipath 0.08 --duty 0.70 \
-    --max-packets 4 --seed 61 --ht-flags "$flag"
+    --max-packets 12 --seed 61 --ht-flags "$flag"
 done
+synth flag_few.iq --phy ht10 --mcs 2 --snr 26 --cfo-ppm 8 --multipath 0.08 --duty 0.70 \
+  --max-packets 4 --seed 61 --ht-flags ldpc
 
 build() {
   local out="$1"; shift
@@ -149,15 +151,20 @@ PY
 
 # These two watch the time they take, so they run before the decoders load the machine.
 need unit_ht10.iq unit_mrc.iq pair_bad.iq mcs1.iq mcs2.iq mcs3.iq mcs4.iq ht10.iq 11a10.iq mcs3_corrupt.iq \
-  cfo.iq noisy.iq flag_ldpc.iq flag_stbc.iq flag_sgi.iq
+  cfo.iq noisy.iq flag_ldpc.iq flag_stbc.iq flag_sgi.iq flag_few.iq
 "$work/onboard_iq_cap_tests"
 OIPC_ONBOARD_SYNTH_HT10="$work/build/unit_ht10.iq" OIPC_ONBOARD_SYNTH_MRC="$work/build/unit_mrc.iq" \
   OIPC_ONBOARD_SYNTH_FCS_GOOD="$work/build/pair.iq" OIPC_ONBOARD_SYNTH_FCS_BAD="$work/build/pair_bad.iq" \
   "$work/onboard_ofdm_tests"
 OIPC_ONBOARD_TRANSPORT_IQ="$work/build/mcs2.iq" "$work/onboard_transport_sparrow2_tests"
-said="$(OIPC_ONBOARD_TRANSPORT_NONE=1 OIPC_ONBOARD_TRANSPORT_IQ="$work/build/flag_ldpc.iq" \
-  "$work/onboard_transport_sparrow2_tests" 2>&1)"
-require_eq "$(grep -c "the air unit transmits with LDPC, which" <<<"$said" || true)" 1 "LDPC named once in the log"
+said_of() {
+  local said
+  said="$(OIPC_ONBOARD_TRANSPORT_NONE=1 OIPC_ONBOARD_TRANSPORT_IQ="$work/build/$1" \
+    "$work/onboard_transport_sparrow2_tests" 2>&1)" || { echo "$said" >&2; return 1; }
+  grep -c "the air unit transmits with LDPC, which" <<<"$said" || true
+}
+n="$(said_of flag_ldpc.iq)"; require_eq "$n" 1 "LDPC named once in the log"
+n="$(said_of flag_few.iq)"; require_eq "$n" 0 "a few frames are no reason to name a setting"
 
 decode() { "$work/onboard_ofdm_bench_san" "$work/build/$1" --phy auto --ant "$2" --threads 1; }
 
@@ -206,7 +213,7 @@ case_flag() {
   for other in ldpc stbc sgi; do
     n="$(kv_get_num "$out" "ht_$other")"
     if [ "$other" = "$flag" ]; then
-      require_eq "$n" 4 "$flag frames counted"
+      require_eq "$n" 12 "$flag frames counted"
     else
       require_eq "$n" 0 "$other in $flag frames"
     fi

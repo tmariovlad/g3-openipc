@@ -38,6 +38,11 @@ commit `6511e516c225375950d3e0d9d5ceb6f2df4fd497`
   full (real-time path). After decode, bursts that arrive too late for the
   48-slot reorder window or after a hold timeout are discarded; the 64-slot
   output queue drops the oldest entry when full (`o_drops`).
+- Frames whose HT-SIG announces STBC, LDPC or a short guard interval are refused and counted
+  (`ht_stbc`, `ht_ldpc`, `ht_sgi`); Falcon decoded them to a bad FCS. When there are several and more
+  of them than good frames, the transport names the setting once on stderr.
+- The descrambler works on bytes, the FCS uses the CRC32 instructions where the CPU has them, and
+  `atan2f` is a polynomial (`ofdm_atan2f`). `test_ofdm.c` compares each with a plain version.
 - `ofdm_bench_main.c`: adapted from Falcon's host offline replay benchmark to call
   `on_mpdu` with full 802.11 PSDUs (not linked into the goggles service).
 - `onboard_synth_payload.h`: shared payload verifier for synthetic replay tests and

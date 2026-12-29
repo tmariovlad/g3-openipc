@@ -62,6 +62,10 @@ ps | grep -v grep | grep wfb_tx               # the video one has -M 2 -B 20 -S 
 ps | grep -v grep | grep alink_drone          # nothing
 ```
 
+`iw` shows what the driver was told, not what is on air; only a spectrum analyser or an SDR shows that the signal is
+about 9 MHz wide. If it is not, the driver has a second way, `monitor_chan_override`, described in
+[onboard-radio.md](onboard-radio.md).
+
 `wifibroadcast start` sets 20 MHz again, so run the `iw` line, or restart the unit, after it.
 
 ## 4. Pair and receive
