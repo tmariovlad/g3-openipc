@@ -364,13 +364,20 @@ static void test_menu_toggle_start_stop(const char *fake_bin)
     assert(run_toggle() == 0);
     {
         int st = 0;
+        int exited = 0;
         for (int i = 0; i < 200; i++) {
-            if (waitpid(sup, &st, WNOHANG) == sup) {
+            pid_t r = waitpid(sup, &st, WNOHANG);
+
+            if (r == sup) {
+                exited = 1;
                 break;
+            }
+            if (r < 0 && errno == EINTR) {
+                continue;
             }
             usleep(25000);
         }
-        assert(waitpid(sup, &st, WNOHANG) == sup);
+        assert(exited);
     }
 }
 
