@@ -272,9 +272,8 @@ def build_psdu(air_payload: bytes, channel_id_val: int, seq_num: int) -> bytes:
 
 
 def ifft64(freq: np.ndarray) -> np.ndarray:
-    # Match service/onboard OFDM time-domain scaling: IDFT sums subcarriers then * (1/sqrt(64)).
-    # NumPy ifft already applies 1/64; multiply by 8 so int8 captures match Sparrow2 / forensics synth.
-    return np.fft.ifft(freq, n=64) * 8.0
+    # Match 64-point IDFT normalization used in time-domain LTF construction (sum/64).
+    return np.fft.ifft(freq, n=64)
 
 
 def ofdm_symbol(freq_bins: np.ndarray, cp_len: int = 16) -> np.ndarray:

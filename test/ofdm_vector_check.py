@@ -167,12 +167,12 @@ def test_waveform_oracle(m) -> None:
     lstf, lltf = m.build_lstf_lltf()
     assert len(lstf) == m.LSTF_LEN and len(lltf) == m.LLTF_LEN
     # IEEE 802.11 time-domain anchors (not repetition-only checks).
-    assert abs(lstf[0].real - 0.3679900) < 1e-4 and abs(lstf[0].imag - 0.3679900) < 1e-4
-    assert abs(lstf[1].real - (-1.0595497)) < 1e-4
-    assert abs(lltf[0].real - (-1.25)) < 1e-6 and abs(lltf[0].imag) < 1e-12
-    assert abs(lltf[32].real - 1.25) < 1e-6
-    assert abs(lltf[33].real - (-0.0409700)) < 1e-4 and abs(lltf[33].imag - (-0.9626011)) < 1e-4
-    assert abs(lltf[96].real - 1.25) < 1e-6
+    assert abs(lstf[0].real - 0.0459985) < 1e-5 and abs(lstf[0].imag - 0.0459985) < 1e-5
+    assert abs(lstf[1].real - (-0.1324437)) < 1e-5
+    assert abs(lltf[0].real - (-0.15625)) < 1e-6 and abs(lltf[0].imag) < 1e-12
+    assert abs(lltf[32].real - 0.15625) < 1e-6
+    assert abs(lltf[33].real - (-0.00512125)) < 1e-5 and abs(lltf[33].imag - (-0.12032513)) < 1e-5
+    assert abs(lltf[96].real - 0.15625) < 1e-6
     for i in range(1, 10):
         assert np.allclose(lstf[0:16], lstf[i * 16 : (i + 1) * 16], atol=1e-10)
     assert np.allclose(lltf[32:96], lltf[96:160], atol=1e-10)

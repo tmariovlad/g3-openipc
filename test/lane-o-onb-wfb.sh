@@ -41,23 +41,13 @@ cc -std=c11 -Wall -Wextra -Werror -Iinclude -I"$ONB" \
   test/oipc_onboard_fwd_test.c \
   -o "$work/oipc_onboard_fwd_test"
 
-cc -std=c11 "${ZFEX_CFLAGS[@]}" -Wno-sign-compare -I"$WFB_SRC/src" \
-  -c -o "$work/zfex_emit.o" "$WFB_SRC/src/zfex.c"
-
-cc -std=c11 -Wall -Wextra -Werror -O2 -Iinclude -I"$WFB_SRC/src" \
-  test/oipc_wfb_emit.c \
-  service/oipc_wire.c \
-  "$work/zfex_emit.o" \
-  -o "$work/oipc_wfb_emit" \
-  -lsodium
+cc -std=c11 "${ZFEX_CFLAGS[@]}" -Wno-sign-compare \
+  -I"$WFB_SRC/src" \
+  -c -o "$work/zfex_rx.o" "$WFB_SRC/src/zfex.c"
 
 cc -std=gnu11 -Wall -Wextra -Wno-sign-compare \
   -Ithird_party/tweetnacl \
   -c third_party/tweetnacl/tweetnacl.c -o "$work/tweetnacl.o"
-
-cc -std=c11 "${ZFEX_CFLAGS[@]}" -Wno-sign-compare \
-  -I"$WFB_SRC/src" \
-  -c -o "$work/zfex_rx.o" "$WFB_SRC/src/zfex.c"
 
 cc -std=c11 "${ZFEX_CFLAGS[@]}" \
   -Iinclude \
@@ -84,12 +74,6 @@ cc -std=gnu11 -Wall -Wextra -Werror -O2 \
   -lm -lpthread \
   -o "$work/oipc_onboard"
 
-cc -std=gnu99 -Wall -Wextra -Werror -O2 \
-  -I"$WFB_SRC/src" \
-  -o "$work/wfb_keygen" \
-  "$WFB_SRC/src/keygen.c" \
-  -lsodium
-
 "$work/oipc_onboard_fwd_test"
 
 cc -std=gnu11 -Wall -Wextra -Werror -O2 \
@@ -99,16 +83,18 @@ cc -std=gnu11 -Wall -Wextra -Werror -O2 \
   -lm -lpthread \
   -o "$work/onboard_ofdm_bench"
 
+bash tools/make_vectors.sh "$work/vectors"
+
+timeout "${TEST_TIMEOUT_SEC}" python3 -u test/oipc_onboard_cli_test.py "$work/oipc_onboard"
+
 timeout "${TEST_TIMEOUT_SEC}" python3 -u test/oipc_onboard_vector_decode.py \
   "$work/onboard_ofdm_bench" \
-  "$work/oipc_wfb_emit" \
-  "$work/wfb_keygen"
+  "$work/vectors/k2_n5_s512"
 
 timeout "${TEST_TIMEOUT_SEC}" python3 -u test/oipc_onboard_e2e.py \
-  "$work" \
+  "$work/e2e" \
   "$work/oipc_onboard" \
   "$work/oipc_rx" \
-  "$work/oipc_wfb_emit" \
-  "$work/wfb_keygen"
+  "$work/vectors"
 
 echo "lane-o-onb-wfb passed"

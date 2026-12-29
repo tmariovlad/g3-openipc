@@ -44,6 +44,17 @@ static void on_frame(const uint8_t *psdu, size_t len, const ofdm_pkt_meta_t *met
     }
 }
 
+static int onboard_wifi_channel_ok(int ch)
+{
+    uint32_t freq_mhz;
+
+    if (ch <= 0 || ch > 255) {
+        return 0;
+    }
+    freq_mhz = 5000u + (uint32_t)ch * 5u;
+    return freq_mhz >= 5470u && freq_mhz <= 5969u;
+}
+
 static int parse_u32_hex(const char *s, uint32_t *out)
 {
     char *end = NULL;
@@ -64,8 +75,9 @@ static void usage(const char *prog)
 {
     const char *name = (prog != NULL && prog[0] != '\0') ? prog : "oipc_onboard";
     fprintf(stderr,
-            "usage: %s --channel-id HEX --wifi-channel N --width 10|20|40 --udp-port PORT\n"
-            "       [--iq-file PATH]\n",
+            "usage: %s --channel-id HEX --wifi-channel N --width 10 --udp-port PORT\n"
+            "       [--iq-file PATH]\n"
+            "  wifi-channel must map to Sparrow2 Band-4 (5470..5969 MHz, e.g. channels 94..193).\n",
             name);
 }
 
@@ -85,7 +97,6 @@ int main(int argc, char **argv)
     uint8_t buf[FALCON_RX_MAX_PACKET];
     int i;
 
-    alarm(600);
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
 
@@ -120,9 +131,16 @@ int main(int argc, char **argv)
     wifi_channel = atoi(wifi_str);
     width_mhz = atoi(width_str);
     udp_port = atoi(port_str);
-    if (wifi_channel <= 0 || (width_mhz != 10 && width_mhz != 20 && width_mhz != 40) || udp_port <= 0 ||
-        udp_port > 65535) {
-        fprintf(stderr, "oipc_onboard: invalid channel, width or port\n");
+    if (udp_port <= 0 || udp_port > 65535) {
+        fprintf(stderr, "oipc_onboard: invalid --udp-port\n");
+        return 2;
+    }
+    if (width_mhz != 10) {
+        fprintf(stderr, "oipc_onboard: onboard radio is 10 MHz only (--width %d)\n", width_mhz);
+        return 2;
+    }
+    if (!onboard_wifi_channel_ok(wifi_channel)) {
+        fprintf(stderr, "oipc_onboard: wifi-channel %d outside Sparrow2 Band-4 (5470..5969 MHz)\n", wifi_channel);
         return 2;
     }
     if (iq_file == NULL) {
@@ -149,7 +167,7 @@ int main(int argc, char **argv)
     memset(&opts, 0, sizeof(opts));
     opts.source = iq_file;
     opts.channel = wifi_channel;
-    opts.bw_mhz = (width_mhz == 20) ? 20 : 10;
+    opts.bw_mhz = 10;
     opts.onboard_frame_cb = on_frame;
     opts.onboard_frame_user = &run;
 

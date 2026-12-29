@@ -1468,7 +1468,7 @@ static void sparrow2_close(falcon_rx_transport_t *t)
 
 static int sparrow2_open(falcon_rx_transport_t *t, falcon_rx_transport_opts_t *opts)
 {
-    int ch = (opts && opts->channel >= 36 && opts->channel <= 165) ? opts->channel : 149;
+    int ch = (opts && opts->channel > 0) ? opts->channel : 149;
     int bw_mhz = (opts && opts->bw_mhz == 20) ? 20 : 10;
     uint32_t freq_mhz = 5000u + (uint32_t)ch * 5u;
     if (freq_mhz < 5470u || freq_mhz > 5969u) {

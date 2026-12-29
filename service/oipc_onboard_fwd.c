@@ -38,6 +38,7 @@ static void wrxfwd_from_meta(const ofdm_pkt_meta_t *meta, uint8_t wifi_channel, 
     }
     memset(out, 0, sizeof(*out));
     out->wlan_idx = 0;
+    /* RSSI, noise and mcs_index are placeholders until oipc_rx consumes real PHY stats. */
     rssi = -48;
     if (meta != NULL && meta->snr_db_x10 > 0) {
         rssi = (int8_t)(-30 - (40 - meta->snr_db_x10 / 10));

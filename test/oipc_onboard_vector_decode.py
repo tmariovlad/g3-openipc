@@ -15,6 +15,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 TEST_TIMEOUT = 300
+# 36 * default --amp-scale compensates for 10 MHz waveform level at the int8 FIQ1 capture.
+ONBOARD_AMP_SCALE = 288.0
+ONBOARD_FREQ_MHZ = 5745
 
 
 def _load_ofdm_tool():
@@ -29,63 +32,32 @@ def main(argv: list[str] | None = None) -> int:
     signal.alarm(TEST_TIMEOUT)
     ap = argparse.ArgumentParser()
     ap.add_argument("bench_bin", type=Path)
-    ap.add_argument("emit_bin", type=Path)
-    ap.add_argument("keygen_bin", type=Path)
+    ap.add_argument("wfb_case_dir", type=Path, help="make_vectors.sh case (packets.wfbv + meta.json)")
     args = ap.parse_args(argv)
 
     m = _load_ofdm_tool()
+    case = args.wfb_case_dir
+    if not (case / "packets.wfbv").is_file() or not (case / "meta.json").is_file():
+        raise SystemExit(f"missing wfb case under {case}")
+
     with tempfile.TemporaryDirectory() as td:
-        work = Path(td)
-        case = work / "case"
-        case.mkdir()
-        subprocess.check_call([str(args.keygen_bin)], cwd=case)
-        payloads = bytes(range(64))
-        (case / "payloads.bin").write_bytes(payloads)
-        subprocess.check_call(
-            [
-                str(args.emit_bin),
-                "-o",
-                str(case / "packets.wfbv"),
-                "-K",
-                "drone.key",
-                "-k",
-                "2",
-                "-n",
-                "5",
-                "-i",
-                "0",
-                "-p",
-                "0",
-                "--payload-len",
-                "64",
-                "--payload-count",
-                "1",
-                "--payload-bin",
-                "payloads.bin",
-            ],
-            cwd=case,
-        )
-        (case / "meta.json").write_text(
-            json.dumps({"k": 2, "n": 5, "link_id": 0, "radio_port": 0, "mcs": 2}) + "\n"
-        )
-        ofdm_out = work / "ofdm"
+        ofdm_out = Path(td) / "ofdm"
         ns = argparse.Namespace(
             seed=11,
             link_id=0,
             radio_port=0,
             mcs=2,
-            freq_mhz=5745,
+            freq_mhz=ONBOARD_FREQ_MHZ,
             fmt=m.FIQ1_FMT_IQ8X4,
             snr_db=28.0,
             cfo_hz=0.0,
-            amp_scale=36.0,
+            amp_scale=ONBOARD_AMP_SCALE,
             lead_gap=640,
             trail_gap=320,
             scrambler_seed=0x5D,
         )
         m.process_wfb_dir(case, ofdm_out, ns)
         index = json.loads((ofdm_out / "index.json").read_text())
-        # First wfb data packet frame (skip session-only ordering if both exist).
         frame_id = None
         for fid in index["frames"]:
             meta = json.loads((ofdm_out / fid / "meta.json").read_text())

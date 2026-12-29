@@ -6,7 +6,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
-import os
+import re
 import signal
 import socket
 import struct
@@ -24,9 +24,10 @@ WFB_PACKET_DATA = 0x1
 FIQ1_HDR_FMT = "<IHHIIBBBBiQQQQ8s"
 FIQ1_HDR_SIZE = 64
 TEST_TIMEOUT = 300
-# Sparrow2 onboard Band-4 (see transport_sparrow2_sdr open); vectors must match wrxfwd freq.
+ONBOARD_AMP_SCALE = 288.0
 ONBOARD_WIFI_CH = 149
 ONBOARD_FREQ_MHZ = 5745
+WFB_CASE_NAME = "k2_n5_s512"
 
 
 def _load_ofdm_tool():
@@ -37,11 +38,26 @@ def _load_ofdm_tool():
     return mod
 
 
-def make_payload(seed: int, length: int) -> bytes:
-    rng = np.random.Generator(np.random.PCG64(seed & ((1 << 64) - 1)))
-    if length == 0:
-        return b""
-    return rng.integers(0, 256, length, dtype=np.uint8).tobytes()
+def parse_onboard_stats(log: str) -> tuple[int, int]:
+    m_fwd = re.search(r"forwarded=(\d+)", log)
+    m_flt = re.search(r"filtered=(\d+)", log)
+    forwarded = int(m_fwd.group(1)) if m_fwd else -1
+    filtered = int(m_flt.group(1)) if m_flt else -1
+    return forwarded, filtered
+
+
+def expected_payloads_from_meta(meta_path: Path) -> list[bytes]:
+    meta = json.loads(meta_path.read_text())
+    out: list[bytes] = []
+    for spec in meta["payloads"]:
+        seed = int(spec["seed"])
+        plen = int(spec["len"])
+        rng = np.random.Generator(np.random.PCG64(seed & ((1 << 64) - 1)))
+        if plen == 0:
+            out.append(b"")
+        else:
+            out.append(rng.integers(0, 256, plen, dtype=np.uint8).tobytes())
+    return out
 
 
 def read_packets(path: Path) -> list[bytes]:
@@ -180,137 +196,117 @@ def run_pipeline(
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
     )
-    time.sleep(0.25)
-    if rx.poll() is not None:
-        err = rx.stderr.read() if rx.stderr else b""
-        raise AssertionError(f"oipc_rx exited early: {err.decode(errors='replace')}")
+    onb_log = ""
+    try:
+        time.sleep(0.25)
+        if rx.poll() is not None:
+            err = rx.stderr.read() if rx.stderr else b""
+            raise AssertionError(f"oipc_rx exited early: {err.decode(errors='replace')}")
 
-    ch_hex = f"{channel_id:08x}"
-    onb = subprocess.Popen(
-        [
-            str(onboard),
-            "--channel-id",
-            ch_hex,
-            "--wifi-channel",
-            str(ONBOARD_WIFI_CH),
-            "--width",
-            "10",
-            "--udp-port",
-            str(agg_port),
-            "--iq-file",
-            str(iq_path),
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
-    rc = onb.wait(timeout=TEST_TIMEOUT)
-    err = onb.stderr.read() if onb.stderr else b""
-    if rc != 0:
-        raise AssertionError(f"oipc_onboard exit {rc}: {err.decode(errors='replace')}")
+        ch_hex = f"{channel_id:08x}"
+        onb = subprocess.Popen(
+            [
+                str(onboard),
+                "--channel-id",
+                ch_hex,
+                "--wifi-channel",
+                str(ONBOARD_WIFI_CH),
+                "--width",
+                "10",
+                "--udp-port",
+                str(agg_port),
+                "--iq-file",
+                str(iq_path),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        rc = onb.wait(timeout=TEST_TIMEOUT)
+        err = onb.stderr.read() if onb.stderr else b""
+        onb_log = err.decode(errors="replace")
+        if rc != 0:
+            raise AssertionError(f"oipc_onboard exit {rc}: {onb_log}")
 
-    time.sleep(0.35)
-    stop_proc(rx)
-    done.set()
-    cap_t.join(timeout=2.0)
-    return captured, err.decode(errors="replace")
+        time.sleep(0.35)
+    finally:
+        stop_proc(rx)
+        done.set()
+        cap_t.join(timeout=2.0)
+    return captured, onb_log
 
 
 def build_case(
     work: Path,
-    emit_bin: Path,
-    keygen_bin: Path,
-    k: int,
-    n: int,
-    seeds: list[int],
-    plen: int,
+    wfb_case: Path,
     *,
     drop_data_frag: int | None,
     foreign_cid: int | None,
 ) -> tuple[Path, list[bytes]]:
-    case = work / "case"
-    case.mkdir(parents=True, exist_ok=True)
-    subprocess.check_call([str(keygen_bin)], cwd=case)
-    payloads = b"".join(make_payload(s, plen) for s in seeds)
-    (case / "payloads.bin").write_bytes(payloads)
-    subprocess.check_call(
-        [
-            str(emit_bin),
-            "-o",
-            str(case / "packets.wfbv"),
-            "-K",
-            "drone.key",
-            "-k",
-            str(k),
-            "-n",
-            str(n),
-            "-i",
-            "0",
-            "-p",
-            "0",
-            "--payload-len",
-            str(plen),
-            "--payload-count",
-            str(len(seeds)),
-            "--payload-bin",
-            "payloads.bin",
-        ],
-        cwd=case,
-    )
-    (case / "meta.json").write_text(
-        json.dumps({"k": k, "n": n, "link_id": 0, "radio_port": 0, "mcs": 2, "payloads": []}) + "\n"
-    )
+    work.mkdir(parents=True, exist_ok=True)
+    meta_path = wfb_case / "meta.json"
+    meta = json.loads(meta_path.read_text())
     ofdm_out = work / "ofdm"
     m = _load_ofdm_tool()
     argv = argparse.Namespace(
         seed=42,
-        link_id=0,
-        radio_port=0,
+        link_id=int(meta["link_id"]),
+        radio_port=int(meta["radio_port"]),
         mcs=2,
         freq_mhz=ONBOARD_FREQ_MHZ,
         fmt=4,
         snr_db=28.0,
         cfo_hz=0.0,
-        amp_scale=36.0,
+        amp_scale=ONBOARD_AMP_SCALE,
         lead_gap=640,
         trail_gap=320,
         scrambler_seed=0x5D,
     )
-    m.process_wfb_dir(case, ofdm_out, argv)
+    m.process_wfb_dir(wfb_case, ofdm_out, argv)
 
     index = json.loads((ofdm_out / "index.json").read_text())
     frame_ids = index["frames"]
-    pkts = read_packets(case / "packets.wfbv")
+    pkts = read_packets(wfb_case / "packets.wfbv")
     drop_idxs: set[int] = set()
     if drop_data_frag is not None:
         for i, pkt in enumerate(pkts):
             if len(pkt) > WRXFWD_SIZE and pkt[WRXFWD_SIZE] == WFB_PACKET_DATA:
                 if fragment_index(pkt) == drop_data_frag:
                     drop_idxs.add(i)
+        if not drop_idxs:
+            raise ValueError(f"no wfb data fragment index {drop_data_frag} to drop")
 
     paths: list[Path] = []
     for fid in frame_ids:
-        meta = json.loads((ofdm_out / fid / "meta.json").read_text())
-        pkt_i = int(meta["packet_index"])
+        fmeta = json.loads((ofdm_out / fid / "meta.json").read_text())
+        pkt_i = int(fmeta["packet_index"])
         if pkt_i in drop_idxs:
             continue
         paths.append(ofdm_out / fid / "capture.fiq1")
 
     if foreign_cid is not None:
-        sess_air = pkts[1][WRXFWD_SIZE:] if len(pkts) > 1 else pkts[0][WRXFWD_SIZE:]
-        psdu = m.build_psdu(sess_air, foreign_cid, 99)
+        foreign_air = bytes(range(16, 16 + 48))
+        psdu = m.build_psdu(foreign_air, foreign_cid, 99)
         iq, total, _, _ = m.synthesize_capture(
-            psdu, 2, scrambler_seed=0x5D, snr_db=28.0, cfo_hz=0.0, amp_scale=36.0, fmt=4, lead_gap=640, trail_gap=320,
+            psdu,
+            2,
+            scrambler_seed=0x5D,
+            snr_db=28.0,
+            cfo_hz=0.0,
+            amp_scale=ONBOARD_AMP_SCALE,
+            fmt=4,
+            lead_gap=640,
+            trail_gap=320,
             rng=np.random.default_rng(99),
         )
         foreign = work / "foreign.fiq1"
         m.write_fiq1(foreign, iq, total, ONBOARD_FREQ_MHZ, 4, m.FIQ1_FLAG_SYNTH | m.FIQ1_FLAG_HT10)
-        paths.insert(len(paths) // 2, foreign)
+        paths.insert(1, foreign)
 
     if not paths:
         raise ValueError("no OFDM frames for wfb packets")
     merged = work / "stream.fiq1"
     merge_fiq1(paths, merged)
-    expected = [make_payload(s, plen) for s in seeds]
+    expected = expected_payloads_from_meta(meta_path)
     return merged, expected
 
 
@@ -320,19 +316,16 @@ def main() -> int:
     ap.add_argument("work_dir")
     ap.add_argument("onboard_bin")
     ap.add_argument("oipc_rx_bin")
-    ap.add_argument("emit_bin")
-    ap.add_argument("keygen_bin")
+    ap.add_argument("vectors_dir", help="make_vectors.sh output tree")
     args = ap.parse_args()
     work = Path(args.work_dir)
+    wfb_case = Path(args.vectors_dir) / WFB_CASE_NAME
+    if not wfb_case.is_dir():
+        raise SystemExit(f"missing {WFB_CASE_NAME} under {args.vectors_dir}")
 
     iq, expected = build_case(
         work,
-        Path(args.emit_bin),
-        Path(args.keygen_bin),
-        k=2,
-        n=5,
-        seeds=[4001, 4002],
-        plen=64,
+        wfb_case,
         drop_data_frag=None,
         foreign_cid=None,
     )
@@ -340,7 +333,7 @@ def main() -> int:
     got, onb_log = run_pipeline(
         onboard=Path(args.onboard_bin),
         oipc_rx=Path(args.oipc_rx_bin),
-        gs_key=work / "case" / "gs.key",
+        gs_key=wfb_case / "gs.key",
         iq_path=iq,
         channel_id=0,
         link_id=0,
@@ -360,12 +353,7 @@ def main() -> int:
 
     iq2, expected2 = build_case(
         work / "fec",
-        Path(args.emit_bin),
-        Path(args.keygen_bin),
-        k=2,
-        n=5,
-        seeds=[4011, 4012],
-        plen=64,
+        wfb_case,
         drop_data_frag=1,
         foreign_cid=None,
     )
@@ -373,7 +361,7 @@ def main() -> int:
     got2, _onb2 = run_pipeline(
         onboard=Path(args.onboard_bin),
         oipc_rx=Path(args.oipc_rx_bin),
-        gs_key=work / "fec" / "case" / "gs.key",
+        gs_key=wfb_case / "gs.key",
         iq_path=iq2,
         channel_id=0,
         link_id=0,
@@ -390,20 +378,15 @@ def main() -> int:
 
     iq3, expected3 = build_case(
         work / "foreign",
-        Path(args.emit_bin),
-        Path(args.keygen_bin),
-        k=2,
-        n=5,
-        seeds=[4021, 4022],
-        plen=64,
+        wfb_case,
         drop_data_frag=None,
         foreign_cid=0x00FF00FF,
     )
     agg_port3, client_port3 = distinct_ports()
-    got3, _onb3 = run_pipeline(
+    got3, onb3 = run_pipeline(
         onboard=Path(args.onboard_bin),
         oipc_rx=Path(args.oipc_rx_bin),
-        gs_key=work / "foreign" / "case" / "gs.key",
+        gs_key=wfb_case / "gs.key",
         iq_path=iq3,
         channel_id=0,
         link_id=0,
@@ -412,28 +395,28 @@ def main() -> int:
         client_port=client_port3,
         wrong_key=False,
     )
+    fwd3, flt3 = parse_onboard_stats(onb3)
     if got3 != expected3:
-        if _onb3.strip():
-            sys.stderr.write(_onb3 if _onb3.endswith("\n") else _onb3 + "\n")
+        if onb3.strip():
+            sys.stderr.write(onb3 if onb3.endswith("\n") else onb3 + "\n")
         raise AssertionError("foreign frame changed accepted payloads")
+    if flt3 < 1:
+        raise AssertionError(f"foreign MPDU should be filtered at oipc_onboard (filtered={flt3})")
+    if fwd3 < 5:
+        raise AssertionError(f"k2_n5 FEC block should forward data MPDUs (forwarded={fwd3})")
     print("ok foreign_dropped", flush=True)
 
     iq4, _ = build_case(
         work / "badkey",
-        Path(args.emit_bin),
-        Path(args.keygen_bin),
-        k=2,
-        n=5,
-        seeds=[4031, 4032],
-        plen=64,
+        wfb_case,
         drop_data_frag=None,
         foreign_cid=None,
     )
     agg_port4, client_port4 = distinct_ports()
-    got4, _onb4 = run_pipeline(
+    got4, onb4 = run_pipeline(
         onboard=Path(args.onboard_bin),
         oipc_rx=Path(args.oipc_rx_bin),
-        gs_key=work / "badkey" / "case" / "gs.key",
+        gs_key=wfb_case / "gs.key",
         iq_path=iq4,
         channel_id=0,
         link_id=0,
@@ -442,8 +425,11 @@ def main() -> int:
         client_port=client_port4,
         wrong_key=True,
     )
+    fwd4, _flt4 = parse_onboard_stats(onb4)
     if got4:
-        raise AssertionError("wrong key should emit no payloads")
+        raise AssertionError("wrong key should emit no payloads from oipc_rx")
+    if fwd4 < 1:
+        raise AssertionError(f"wrong key: onboard should still forward datagrams (forwarded={fwd4})")
     print("ok wrong_key", flush=True)
     print("oipc_onboard_e2e passed", flush=True)
     return 0

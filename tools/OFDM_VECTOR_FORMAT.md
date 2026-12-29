@@ -86,9 +86,7 @@ FCS: CRC-32 (Ethernet polynomial, init/xor `0xFFFFFFFF`), appended little-endian
 ## PHY (HT-MF @ 10 MHz)
 
 Subcarrier maps and pilot indices are derived from IEEE 802.11 \(k\) indices, not
-from `service/onboard/ofdm_tables.c`. The 64-point IDFT uses \(1/\sqrt{64}\)
-time-domain scaling so int8 FIQ1 levels match the onboard decoder and
-`tools/onboard_ofdm_forensics.py --synth`. Preamble: L-STF (160 samples), L-LTF (160:
+from `service/onboard/ofdm_tables.c`. Preamble: L-STF (160 samples), L-LTF (160:
 32-sample GI + two 64-sample symbols), L-SIG (6 Mb/s rate `0x0B`, LENGTH
 `3·N_SYM + 9`), HT-SIG (2 symbols), HT-STF, HT-LTF, data OFDM symbols. MCS 1/3
 use BCC R=1/2; MCS 2/4 use R=3/4 puncturing.
