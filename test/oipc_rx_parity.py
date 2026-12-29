@@ -324,6 +324,7 @@ def capture_wfb_tx_feed(
     debug_sock, debug_port = bind_ephemeral()
     input_probe, input_port = bind_ephemeral()
     input_probe.close()
+    debug_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
     debug_sock.settimeout(0.2)
 
     cmd = [
@@ -354,30 +355,38 @@ def capture_wfb_tx_feed(
         err = stop_proc_with_stderr(tx)
         raise AssertionError(f"wfb_tx exited early: {err}")
 
+    expected_data = ((len(payloads) + k - 1) // k) * n
+    session_holder: list[bytes | None] = [None]
+    data_pkts: list[bytes] = []
+
+    def drain_debug() -> None:
+        while True:
+            try:
+                pkt, _ = debug_sock.recvfrom(65535)
+            except (socket.timeout, BlockingIOError, OSError):
+                return
+            if len(pkt) <= WRXFWD_SIZE:
+                continue
+            ptype = pkt[WRXFWD_SIZE]
+            if ptype == WFB_PACKET_SESSION:
+                session_holder[0] = pkt
+            elif ptype == WFB_PACKET_DATA:
+                data_pkts.append(pkt)
+
     send_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     for payload in payloads:
         send_sock.sendto(payload, ("127.0.0.1", input_port))
+        drain_debug()
         time.sleep(0.001)
     send_sock.close()
 
-    expected_data = ((len(payloads) + k - 1) // k) * n
-    session_pkt: bytes | None = None
-    data_pkts: list[bytes] = []
-    deadline = time.monotonic() + 5.0
+    deadline = time.monotonic() + max(8.0, len(payloads) * 0.04)
     while time.monotonic() < deadline:
-        if session_pkt is not None and len(data_pkts) >= expected_data:
+        if session_holder[0] is not None and len(data_pkts) >= expected_data:
             break
-        try:
-            pkt, _ = debug_sock.recvfrom(65535)
-        except socket.timeout:
-            continue
-        if len(pkt) <= WRXFWD_SIZE:
-            continue
-        ptype = pkt[WRXFWD_SIZE]
-        if ptype == WFB_PACKET_SESSION:
-            session_pkt = pkt
-        elif ptype == WFB_PACKET_DATA:
-            data_pkts.append(pkt)
+        drain_debug()
+
+    session_pkt = session_holder[0]
 
     debug_sock.close()
     stop_proc_with_stderr(tx)
@@ -402,6 +411,18 @@ def split_blocks(data: list[bytes], n: int) -> list[list[bytes]]:
             raise AssertionError(f"block {idx} has {len(block)} fragment(s), expected {n}")
         out.append(block)
     return out
+
+
+def expected_hole_block0(payloads: list[bytes], k: int) -> list[bytes]:
+    """Payloads emitted when block 0 has only data fragments 0 and 2 (k >= 3)."""
+    if k < 3:
+        raise AssertionError("hole block 0 needs k >= 3")
+    return [payloads[0], payloads[2]]
+
+
+def expected_after_hole_block0(payloads: list[bytes], k: int) -> list[bytes]:
+    """Hole partial block 0 then every payload from block 1 onward."""
+    return expected_hole_block0(payloads, k) + payloads[k:]
 
 
 def make_payload_batch(seed_base: int, lengths: list[int], count: int) -> list[bytes]:
@@ -443,11 +464,12 @@ def run_multiblock_scenarios(
 
     run_scenario(
         "multiblock",
-        "drop_under_k_then_full",
+        "hole_then_b1",
         wfb_rx,
         oipc_rx,
         gs_key,
-        [session_a, *b0[: k - 1], *b1, *b2],
+        [session_a, b0[0], b0[2], *b1, *b2],
+        expected=expected_after_hole_block0(payloads_a, k),
     )
 
     dup_idx = 1 if len(b0) > 1 else 0
@@ -461,15 +483,19 @@ def run_multiblock_scenarios(
         expected=payloads_a,
     )
 
-    timeout_plan: list[tuple[float, bytes]] = [(0.0, session_a)]
-    for pkt in b0[: k - 1]:
+    timeout_plan: list[tuple[float, bytes]] = [
+        (0.0, session_a),
+        (0.001, b0[0]),
+        (0.001, b0[2]),
+        (0.12, b0[1]),
+    ]
+    for pkt in b0[3:]:
         timeout_plan.append((0.001, pkt))
-    timeout_plan.append((0.12, b0[k - 1]))
-    for pkt in b0[k:] + b1 + b2:
+    for pkt in b1 + b2:
         timeout_plan.append((0.001, pkt))
     run_scenario(
         "multiblock",
-        "timeout_pause",
+        "hole_timeout",
         wfb_rx,
         oipc_rx,
         gs_key,
@@ -477,6 +503,7 @@ def run_multiblock_scenarios(
         block_timeout_ms=40,
         send_plan=timeout_plan,
         post_wait_s=0.35,
+        expected=expected_after_hole_block0(payloads_a, k),
     )
 
     payloads_b = make_payload_batch(91000, [13, 29, 0, 47, 5, 9, 33, 1], k * 2)
@@ -488,12 +515,37 @@ def run_multiblock_scenarios(
         raise AssertionError("need at least 2 blocks for session change scenario")
     run_scenario(
         "multiblock",
-        "session_change_unfinished",
+        "hole_session_change",
         wfb_rx,
         oipc_rx,
         gs_key,
-        [session_a, *b0[: k - 1], session_b, *blocks_b[0], *blocks_b[1]],
-        expected=payloads_a[: k - 1] + payloads_b,
+        [session_a, b0[0], b0[2], session_b, *blocks_b[0], *blocks_b[1]],
+        expected=expected_hole_block0(payloads_a, k) + payloads_b,
+    )
+
+    ring_blocks = 42
+    payloads_ring = make_payload_batch(
+        93000, [17, 3, 44, 0, 8, 22, 61, 5, 14, 29], k * ring_blocks
+    )
+    session_ring, data_ring = capture_wfb_tx_feed(
+        wfb_tx, drone_key, payloads_ring, k, n
+    )
+    blocks_ring = split_blocks(data_ring, n)
+    if len(blocks_ring) < ring_blocks:
+        raise AssertionError(
+            f"need {ring_blocks} blocks for ring overflow, got {len(blocks_ring)}"
+        )
+    ring_feed: list[bytes] = [session_ring, blocks_ring[0][0], blocks_ring[0][2]]
+    for bi in range(1, ring_blocks):
+        ring_feed.extend(blocks_ring[bi])
+    run_scenario(
+        "multiblock",
+        "hole_ring_overflow",
+        wfb_rx,
+        oipc_rx,
+        gs_key,
+        ring_feed,
+        expected=expected_after_hole_block0(payloads_ring, k),
     )
 
 
@@ -528,7 +580,13 @@ def main(argv: list[str]) -> int:
             if scen_name == "drop_data" and len(data) < 3:
                 continue
             feed = transform(session, data)
-            expect_full = scen_name in {"in_order", "drop_parity", "duplicate", "reorder"}
+            expect_full = scen_name in {
+                "in_order",
+                "drop_parity",
+                "drop_data",
+                "duplicate",
+                "reorder",
+            }
             run_scenario(
                 case,
                 scen_name,

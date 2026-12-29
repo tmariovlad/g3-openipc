@@ -19,9 +19,15 @@ extern "C" {
 #endif
 
 /* Sizes matching libsodium names used by wfb-ng (wire-only; no libsodium link required). */
+#ifndef OIPC_CRYPTO_BOX_NONCEBYTES
 #define OIPC_CRYPTO_BOX_NONCEBYTES 24u
+#endif
+#ifndef OIPC_CRYPTO_AEAD_CHACHA20POLY1305_KEYBYTES
 #define OIPC_CRYPTO_AEAD_CHACHA20POLY1305_KEYBYTES 32u
+#endif
+#ifndef OIPC_CRYPTO_AEAD_CHACHA20POLY1305_ABYTES
 #define OIPC_CRYPTO_AEAD_CHACHA20POLY1305_ABYTES 16u
+#endif
 
 #define OIPC_WIFI_MTU 4045u
 #define OIPC_RX_ANT_MAX 4u

@@ -88,44 +88,13 @@ typedef struct oipc_rx {
     uint64_t last_known_block;
     int block_timeout_ms;
 
-    uint64_t pending_block;
-    uint8_t pending_fragments[32];
-
     uint64_t epoch;
     uint32_t channel_id;
 
     int out_sock;
     struct sockaddr_in out_addr;
 
-    uint32_t count_p_override;
 } oipc_rx;
-
-static void pending_set(oipc_rx *rx, unsigned fragment_idx)
-{
-    if (fragment_idx < 256u) {
-        rx->pending_fragments[fragment_idx / 8u] |= (uint8_t)(1u << (fragment_idx % 8u));
-    }
-}
-
-static void pending_reset(oipc_rx *rx)
-{
-    memset(rx->pending_fragments, 0, sizeof(rx->pending_fragments));
-}
-
-static unsigned pending_count(oipc_rx *rx)
-{
-    unsigned total = 0;
-    size_t i;
-
-    for (i = 0; i < sizeof(rx->pending_fragments); i++) {
-        uint8_t b = rx->pending_fragments[i];
-        while (b) {
-            total += (unsigned)(b & 1u);
-            b >>= 1;
-        }
-    }
-    return total;
-}
 
 static void send_to_socket(oipc_rx *rx, const uint8_t *payload, uint16_t packet_size)
 {
@@ -158,10 +127,6 @@ static void emit_fec_fragment(oipc_rx *rx, int ring_idx, int fragment_idx)
     payload = (uint8_t *)(packet_raw + oipc_wpacket_hdr_wire_size());
     packet_size = phdr.packet_size;
     packet_seq = ring->block_idx * (uint64_t)rx->fec_k + (uint64_t)fragment_idx;
-
-    if (packet_seq > rx->seq + 1 && rx->seq > 0) {
-        /* lost count mirrors upstream; output payloads unaffected */
-    }
     rx->seq = packet_seq;
 
     if (packet_size > OIPC_MAX_PAYLOAD_SIZE) {
@@ -213,27 +178,10 @@ static void apply_fec(oipc_rx *rx, int ring_idx)
     }
 }
 
-static void count_block(oipc_rx *rx, int received)
-{
-    (void)rx;
-    (void)received;
-}
-
 static void close_block(oipc_rx *rx, int ring_idx)
 {
-    oipc_rx_ring_item *ring = &rx->rx_ring[ring_idx];
-    int f_idx;
-
-    if (rx->pending_block != UINT64_MAX) {
-        count_block(rx, (int)pending_count(rx));
-    }
-    rx->pending_block = ring->block_idx;
-    pending_reset(rx);
-    for (f_idx = 0; f_idx < rx->fec_n; f_idx++) {
-        if (ring->fragment_map[f_idx]) {
-            pending_set(rx, (unsigned)f_idx);
-        }
-    }
+    (void)rx;
+    (void)ring_idx;
 }
 
 static void deinit_fec(oipc_rx *rx)
@@ -280,7 +228,6 @@ static int init_fec(oipc_rx *rx, int k, int n)
     rx->rx_ring_front = 0;
     rx->rx_ring_alloc = 0;
     rx->last_known_block = UINT64_MAX;
-    rx->pending_block = UINT64_MAX;
     rx->seq = 0;
 
     for (ring_idx = 0; ring_idx < OIPC_RX_RING_SIZE; ring_idx++) {
@@ -339,12 +286,10 @@ static int rx_ring_push(oipc_rx *rx)
         return idx;
     }
 
-    rx->count_p_override++;
     {
         oipc_rx_ring_item *front = &rx->rx_ring[rx->rx_ring_front];
         int f_idx;
 
-        count_block(rx, (int)front->has_fragments);
         for (f_idx = front->fragment_to_send_idx; f_idx < rx->fec_k; f_idx++) {
             if (front->fragment_map[f_idx]) {
                 emit_fec_fragment(rx, rx->rx_ring_front, f_idx);
@@ -470,9 +415,6 @@ static void process_data_packet(oipc_rx *rx, const uint8_t *buf, size_t size, co
 
     ring_idx = get_block_ring_idx(rx, block_idx);
     if (ring_idx < 0) {
-        if (block_idx == rx->pending_block) {
-            pending_set(rx, fragment_idx);
-        }
         return;
     }
 
@@ -512,7 +454,6 @@ static void process_data_packet(oipc_rx *rx, const uint8_t *buf, size_t size, co
                     emit_fec_fragment(rx, rx->rx_ring_front, f_idx);
                 }
             }
-            count_block(rx, (int)front->has_fragments);
             rx->rx_ring_front = mod_n(rx->rx_ring_front + 1, OIPC_RX_RING_SIZE);
             rx->rx_ring_alloc--;
             nrm--;
@@ -674,7 +615,6 @@ oipc_rx *oipc_rx_create(const char *keypair_path, uint64_t epoch, uint32_t chann
     rx->fec_k = -1;
     rx->fec_n = -1;
     rx->last_known_block = UINT64_MAX;
-    rx->pending_block = UINT64_MAX;
     rx->epoch = epoch;
     rx->channel_id = channel_id;
 
@@ -743,6 +683,7 @@ static int network_loop(oipc_rx *rx, int srv_port)
 
     fd = open_rx_socket(srv_port);
     if (fd < 0) {
+        fprintf(stderr, "Error opening socket: %s\n", strerror(errno));
         return 1;
     }
     fds[0].fd = fd;
@@ -768,7 +709,9 @@ static int network_loop(oipc_rx *rx, int srv_port)
             if (errno == EINTR) {
                 continue;
             }
-            break;
+            fprintf(stderr, "poll error: %s\n", strerror(errno));
+            close(fd);
+            return 1;
         }
         cur = time_ms();
         if (cur >= get_flush_ts(rx)) {
@@ -812,7 +755,7 @@ static int network_loop(oipc_rx *rx, int srv_port)
     }
 
     close(fd);
-    return 1;
+    return 0;
 }
 
 static void usage(const char *prog)
@@ -881,7 +824,10 @@ int main(int argc, char **argv)
     rx->block_timeout_ms = block_timeout;
 
     signal(SIGPIPE, SIG_IGN);
-    (void)network_loop(rx, srv_port);
-    oipc_rx_destroy(rx);
-    return 0;
+    {
+        int rc = network_loop(rx, srv_port);
+
+        oipc_rx_destroy(rx);
+        return rc;
+    }
 }
