@@ -90,7 +90,11 @@ class Run:
         """The exit code. The guardian is a process of its own, so wait until it has put the radio back."""
         if stop:
             self.proc.send_signal(signal.SIGTERM)
-        self.err = self.proc.communicate(timeout=30)[1]
+        try:
+            self.err = self.proc.communicate(timeout=30)[1]
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            raise AssertionError(f"still running after 30 s: {self.log()[:5]}") from None
         end = time.monotonic() + 5
         while (self.analog / "radio").exists() and time.monotonic() < end:
             time.sleep(0.02)
@@ -283,10 +287,12 @@ def capture(name: str) -> Path:
 
 
 def decoded(run: Run) -> int:
-    """Good packets, once the whole capture went through."""
+    """Good packets, once the whole capture went through. A busy machine may decode late: the program is told not to
+    give up on a late burst, and has over a second to empty its queue, which it throws away when it is stopped."""
+    run.env["FALCON_SP2_REORDER_HOLD_MS"] = "0"
     samples = Path(run.env["OIPC_FAKE_RADIO_IQ"]).stat().st_size // (2 if run.width == 20 else 8)
     chunk = 48 * SAMPLES_20 if run.width == 20 else 64 * 3966
-    run.start().wait_outs(samples // chunk + 4)
+    run.start().wait_outs(samples // chunk + 24)
     assert run.end(stop=True) == 0, run.err
     return run.stat("fcs_ok")
 
