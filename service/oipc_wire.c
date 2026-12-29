@@ -31,6 +31,12 @@ static uint16_t read_be16(const uint8_t *p)
     return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
 }
 
+static void write_be16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)(v & 0xffu);
+}
+
 static uint32_t read_be32(const uint8_t *p)
 {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
@@ -145,6 +151,22 @@ oipc_wire_status oipc_wrxfwd_decode(const uint8_t *buf, size_t len, oipc_wrxfwd 
     out->bandwidth = buf[1u + 3u * OIPC_RX_ANT_MAX + 3u];
     WIRE_HIT(wrxfwd_ok);
     return OIPC_WIRE_OK;
+}
+
+size_t oipc_wrxfwd_encode(uint8_t *buf, size_t cap, const oipc_wrxfwd *fwd)
+{
+    if (cap < WRXFWD_WIRE_SIZE || fwd == NULL) {
+        return 0;
+    }
+    buf[0] = fwd->wlan_idx;
+    memcpy(buf + 1, fwd->antenna, OIPC_RX_ANT_MAX);
+    memcpy(buf + 1u + OIPC_RX_ANT_MAX, fwd->rssi, OIPC_RX_ANT_MAX);
+    memcpy(buf + 1u + 2u * OIPC_RX_ANT_MAX, fwd->noise, OIPC_RX_ANT_MAX);
+    write_be16(buf + 1u + 3u * OIPC_RX_ANT_MAX, fwd->freq_mhz);
+    buf[1u + 3u * OIPC_RX_ANT_MAX + 2u] = fwd->mcs_index;
+    buf[1u + 3u * OIPC_RX_ANT_MAX + 3u] = fwd->bandwidth;
+    WIRE_HIT(wrxfwd_ok);
+    return WRXFWD_WIRE_SIZE;
 }
 
 oipc_wire_status oipc_fwd_datagram(const uint8_t *buf, size_t len, oipc_wrxfwd *fwd,

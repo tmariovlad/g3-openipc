@@ -118,6 +118,8 @@ oipc_wire_status oipc_ieee80211_read_channel_id(const uint8_t *buf, size_t len,
 
 oipc_wire_status oipc_wrxfwd_decode(const uint8_t *buf, size_t len, oipc_wrxfwd *out);
 
+size_t oipc_wrxfwd_encode(uint8_t *buf, size_t cap, const oipc_wrxfwd *fwd);
+
 oipc_wire_status oipc_fwd_datagram(const uint8_t *buf, size_t len, oipc_wrxfwd *fwd,
                                      const uint8_t **payload, size_t *payload_len);
 
