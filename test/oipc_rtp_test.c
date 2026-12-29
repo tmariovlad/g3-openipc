@@ -398,17 +398,26 @@ static int run_vectors(const char *path)
             fclose(f);
             return -1;
         }
-        au_sink sink = {0};
-        struct oipc_rtp *r = oipc_rtp_create(&(struct oipc_rtp_cfg){
-            .codec = codec ? OIPC_RTP_H265 : OIPC_RTP_H264,
-            .on_access_unit = on_au,
-            .on_ctx = &sink,
-            .reorder_depth = 64,
-        });
+        uint8_t **pkt_bufs = NULL;
+        uint16_t *pkt_lens = NULL;
+        if (n_in) {
+            pkt_bufs = calloc(n_in, sizeof *pkt_bufs);
+            pkt_lens = calloc(n_in, sizeof *pkt_lens);
+            if (!pkt_bufs || !pkt_lens) {
+                free(pkt_bufs);
+                free(pkt_lens);
+                fclose(f);
+                return -1;
+            }
+        }
         for (uint32_t i = 0; i < n_in; i++) {
             uint8_t lh[2];
             if (fread(lh, 1, 2, f) != 2) {
-                oipc_rtp_destroy(r);
+                for (uint32_t j = 0; j < i; j++) {
+                    free(pkt_bufs[j]);
+                }
+                free(pkt_bufs);
+                free(pkt_lens);
                 fclose(f);
                 return -1;
             }
@@ -416,20 +425,52 @@ static int run_vectors(const char *path)
             uint8_t *pkt = malloc(plen);
             if (!pkt || fread(pkt, 1, plen, f) != plen) {
                 free(pkt);
-                oipc_rtp_destroy(r);
+                for (uint32_t j = 0; j < i; j++) {
+                    free(pkt_bufs[j]);
+                }
+                free(pkt_bufs);
+                free(pkt_lens);
                 fclose(f);
                 return -1;
             }
-            oipc_rtp_input(r, pkt, plen);
-            free(pkt);
+            pkt_bufs[i] = pkt;
+            pkt_lens[i] = plen;
         }
         uint32_t ignore_aus;
         if (read_u32(f, &ignore_aus) != 0) {
-            oipc_rtp_destroy(r);
+            for (uint32_t i = 0; i < n_in; i++) {
+                free(pkt_bufs[i]);
+            }
+            free(pkt_bufs);
+            free(pkt_lens);
             fclose(f);
             return -1;
         }
+        au_sink sink = {0};
         sink.ignore_before = ignore_aus;
+        struct oipc_rtp *r = oipc_rtp_create(&(struct oipc_rtp_cfg){
+            .codec = codec ? OIPC_RTP_H265 : OIPC_RTP_H264,
+            .on_access_unit = on_au,
+            .on_ctx = &sink,
+            .reorder_depth = 64,
+        });
+        if (!r) {
+            for (uint32_t i = 0; i < n_in; i++) {
+                free(pkt_bufs[i]);
+            }
+            free(pkt_bufs);
+            free(pkt_lens);
+            fclose(f);
+            return -1;
+        }
+        for (uint32_t i = 0; i < n_in; i++) {
+            oipc_rtp_input(r, pkt_bufs[i], pkt_lens[i]);
+        }
+        for (uint32_t i = 0; i < n_in; i++) {
+            free(pkt_bufs[i]);
+        }
+        free(pkt_bufs);
+        free(pkt_lens);
         uint8_t expect_out;
         if (fread(&expect_out, 1, 1, f) != 1) {
             oipc_rtp_destroy(r);
