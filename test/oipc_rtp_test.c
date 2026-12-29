@@ -952,6 +952,7 @@ static int run_vectors(const char *path)
         for (uint32_t i = 0; i < n_in; i++) {
             oipc_rtp_input(r, pkt_bufs[i], pkt_lens[i]);
         }
+        oipc_rtp_flush(r);
         for (uint32_t i = 0; i < n_in; i++) {
             free(pkt_bufs[i]);
         }

@@ -605,9 +605,13 @@ static void finish_frame(struct oipc_rtp *r)
     if (!r->frame_active) {
         return;
     }
+    int saw_marker = r->frame_marker_seen;
     int damaged = r->frame_gap || r->fu_active;
     emit_au(r, r->frame_keyframe, damaged);
     clear_frame(r);
+    if (saw_marker) {
+        r->ts_span_gap = 0;
+    }
 }
 
 static void note_seq_gap(struct oipc_rtp *r)
@@ -866,26 +870,35 @@ void oipc_rtp_reset(struct oipc_rtp *rtp)
     rtp->ts_span_gap = 0;
 }
 
+static void reorder_flush(struct oipc_rtp *r)
+{
+    for (;;) {
+        if (r->reorder_count == 0u) {
+            return;
+        }
+        reorder_drain(r);
+        if (r->reorder_count == 0u) {
+            return;
+        }
+        uint16_t oldest = reorder_oldest_seq(r);
+        if (!seq_less(r->next_seq, oldest)) {
+            return;
+        }
+        reorder_skip_to(r, oldest);
+    }
+}
+
 void oipc_rtp_flush(struct oipc_rtp *rtp)
 {
     if (!rtp) {
         return;
     }
-    if (rtp->reorder_count > 0u) {
-        rtp->frame_gap = 1;
-        uint16_t max_seq = rtp_seq(rtp->reorder[0].data);
-        for (unsigned i = 1; i < rtp->reorder_count; i++) {
-            uint16_t s = rtp_seq(rtp->reorder[i].data);
-            if (seq_less(max_seq, s)) {
-                max_seq = s;
-            }
+    int had_reorder = rtp->reorder_count > 0u;
+    reorder_flush(rtp);
+    if (rtp->frame_active) {
+        if (had_reorder && (!rtp->frame_marker_seen || rtp->frame_gap || rtp->fu_active)) {
+            rtp->frame_gap = 1;
         }
-        rtp->reorder_count = 0;
-        if (seq_less(rtp->next_seq, max_seq)) {
-            rtp->next_seq = seq_after(max_seq);
-        }
-    }
-    if (rtp->frame_active && !rtp->frame_marker_seen) {
         finish_frame(rtp);
     }
 }
