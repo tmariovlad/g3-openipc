@@ -103,10 +103,6 @@ static int open_listen_socket(int port)
     if (fd < 0) {
         return -1;
     }
-    {
-        int one = 1;
-        (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    }
     memset(&addr, 0, sizeof addr);
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)port);
@@ -290,9 +286,17 @@ int oipc_view_main_entry(int argc, char **argv)
 
     while ((opt = getopt(argc, argv, "p:c:h")) != -1) {
         switch (opt) {
-        case 'p':
-            port = atoi(optarg);
+        case 'p': {
+            char *end = NULL;
+            long x = strtol(optarg, &end, 10);
+
+            if (end == optarg || *end != '\0' || x <= 0 || x > 65535) {
+                usage(argv[0]);
+                return 2;
+            }
+            port = (int)x;
             break;
+        }
         case 'c': {
             enum oipc_rtp_codec c = parse_codec(optarg);
             if ((int)c < 0) {

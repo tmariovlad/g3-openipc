@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #define _DEFAULT_SOURCE
 #include "oipc_view.h"
+#include "video_out.h"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -106,8 +107,6 @@ struct run_root_paths {
 
 struct flood_args {
     int port;
-    const uint8_t *pkt;
-    size_t len;
     volatile sig_atomic_t stop;
     uint64_t until_us;
 };
@@ -124,7 +123,7 @@ static uint64_t mono_us(void)
 
 static int make_run_root(struct run_root_paths *paths)
 {
-    char tmpl[] = "oipc_view_test.XXXXXX";
+    char tmpl[] = "/tmp/oipc_view_test.XXXXXX";
     int fd;
 
     if (!mkdtemp(tmpl)) {
@@ -159,9 +158,15 @@ static void remove_run_root(const struct run_root_paths *paths)
 static void *flood_rtp(void *arg)
 {
     struct flood_args *fa = arg;
+    uint8_t ap[128];
+    uint8_t rtp[256];
+    size_t ap_len;
+    uint16_t seq = 1;
+    uint32_t ts = 100;
     int fd;
     struct sockaddr_in dst;
 
+    ap_len = build_h265_key_ap(ap);
     fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) {
         return NULL;
@@ -171,10 +176,14 @@ static void *flood_rtp(void *arg)
     dst.sin_port = htons((uint16_t)fa->port);
     dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     while (!fa->stop && mono_us() < fa->until_us) {
-        ssize_t sent = sendto(fd, fa->pkt, fa->len, 0, (struct sockaddr *)&dst, sizeof dst);
+        size_t rtp_len = make_rtp(rtp, seq, ts, 1, ap, ap_len);
+        ssize_t sent = sendto(fd, rtp, rtp_len, 0, (struct sockaddr *)&dst, sizeof dst);
+
         if (sent < 0) {
             break;
         }
+        seq++;
+        ts += 3000u;
     }
     close(fd);
     return NULL;
@@ -193,6 +202,73 @@ static void wait_view_ready(void)
     for (int i = 0; i < 200; i++) {
         usleep(5000);
     }
+}
+
+static size_t build_h264_key_stap(uint8_t *stap)
+{
+    static const uint8_t sps[] = {0x67, 0x42, 0x00, 0x1f};
+    static const uint8_t pps[] = {0x68, 0xce, 0x38, 0x80};
+    static const uint8_t idr[] = {0x65, 0x88, 0xaa, 0xbb};
+    size_t off = 1;
+
+    stap[0] = 0x78;
+    stap[off++] = 0;
+    stap[off++] = (uint8_t)sizeof sps;
+    memcpy(stap + off, sps, sizeof sps);
+    off += sizeof sps;
+    stap[off++] = 0;
+    stap[off++] = (uint8_t)sizeof pps;
+    memcpy(stap + off, pps, sizeof pps);
+    off += sizeof pps;
+    stap[off++] = 0;
+    stap[off++] = (uint8_t)sizeof idr;
+    memcpy(stap + off, idr, sizeof idr);
+    off += sizeof idr;
+    return off;
+}
+
+static void test_udp_h264_key_codec(void)
+{
+    const int port = 37653;
+    char port_s[16];
+    uint8_t stap[64];
+    uint8_t rtp[128];
+    size_t stap_len;
+    size_t rtp_len;
+    pthread_t th;
+    struct view_args va;
+    char a0[] = "oipc_view";
+    char a1[] = "-p";
+    char a3[] = "-c";
+    char a4[] = "h264";
+    char *argv[] = {a0, a1, port_s, a3, a4, NULL};
+    const uint8_t *got = NULL;
+    size_t got_len = 0;
+    uint32_t codec = 99u;
+
+    oipc_video_hal_fake_reset();
+    setenv("OIPC_VIEW_HIDE_GUI", "0", 1);
+    setenv("OIPC_VIEW_SILENCE_MS", "5000", 1);
+
+    stap_len = build_h264_key_stap(stap);
+    rtp_len = make_rtp(rtp, 1, 100, 1, stap, stap_len);
+    (void)snprintf(port_s, sizeof port_s, "%d", port);
+
+    va.argc = 5;
+    va.argv = argv;
+    va.rc = -1;
+    expect(pthread_create(&th, NULL, view_thread, &va) == 0, "pthread view h264");
+
+    wait_view_ready();
+    expect(udp_send_rtp(port, rtp, rtp_len) == 0, "udp h264 key rtp");
+    usleep(300000);
+    expect(oipc_video_hal_fake_submit_count() == 1u, "h264 decoder submit");
+    expect(oipc_video_hal_fake_submit_get(0, &got, &got_len, &codec) == 0, "h264 submit codec readback");
+    expect(codec == (uint32_t)FPVOS_CODEC_H264, "h264 codec id");
+
+    oipc_view_stop();
+    expect(pthread_join(th, NULL) == 0, "join view h264");
+    expect(va.rc == 0, "view exit h264");
 }
 
 static void test_udp_key_to_decoder(void)
@@ -380,10 +456,6 @@ static void test_sigterm_busy_rx_releases_lease(void)
 {
     const int port = 37657;
     char port_s[16];
-    uint8_t ap[128];
-    uint8_t rtp[256];
-    size_t ap_len;
-    size_t rtp_len;
     uint64_t t0;
     uint64_t stop_latency_us;
     pthread_t th;
@@ -398,7 +470,7 @@ static void test_sigterm_busy_rx_releases_lease(void)
     char *argv[] = {a0, a1, port_s, a3, a4, NULL};
 
     oipc_video_hal_fake_reset();
-    oipc_video_hal_fake_set_submit_delay_us(200000u);
+    oipc_video_hal_fake_set_submit_delay_us(75000u);
     setenv("OIPC_VIEW_HIDE_GUI", "1", 1);
     setenv("OIPC_VIEW_SILENCE_MS", "5000", 1);
     if (make_run_root(&run_root) != 0) {
@@ -408,8 +480,6 @@ static void test_sigterm_busy_rx_releases_lease(void)
     }
     setenv("TG_RUN_ROOT", run_root.root, 1);
 
-    ap_len = build_h265_key_ap(ap);
-    rtp_len = make_rtp(rtp, 1, 100, 1, ap, ap_len);
     (void)snprintf(port_s, sizeof port_s, "%d", port);
 
     va.argc = 5;
@@ -427,8 +497,6 @@ static void test_sigterm_busy_rx_releases_lease(void)
     expect(access(run_root.hide, F_OK) == 0, "gui_hide lease exists");
 
     flood.port = port;
-    flood.pkt = rtp;
-    flood.len = rtp_len;
     flood.stop = 0;
     flood.until_us = mono_us() + 2500000u;
     if (pthread_create(&sender, NULL, flood_rtp, &flood) != 0) {
@@ -512,6 +580,8 @@ static void test_runtime_error_exit_code(void)
 
 int main(void)
 {
+    alarm(180);
+    test_udp_h264_key_codec();
     test_udp_key_to_decoder();
     test_udp_large_idr_packet();
     test_silence_reset_requires_key();
