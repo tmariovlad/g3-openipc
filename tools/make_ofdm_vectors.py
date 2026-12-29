@@ -32,6 +32,10 @@ RATE_10M = 10_000_000
 RESAMPLE_UP = 192
 RESAMPLE_DOWN = 125
 RESAMPLE_TAPS = 24
+# Match service/onboard/ofdm_types.h onboard burst capture limits.
+OFDM_MAX_PSDU_BYTES = 2048
+OFDM_MAX_BURST_10M = 18_000
+OFDM_MAX_BURST_RAW = 26_624
 # 10 -> 15.36 MS/s interpolation source is Nyquist-limited at 5.00 MHz.
 # Keep a transition band below 5 MHz for image rejection in this direction.
 RESAMPLE_CUTOFF_HZ = 4_750_000.0
@@ -286,10 +290,21 @@ def build_lstf_lltf() -> tuple[np.ndarray, np.ndarray]:
     return lstf, lltf
 
 
+def ht_burst_samples_10m(psdu_len: int, mcs: int) -> int:
+    ndbps = HT_NDBPS[mcs]
+    n_syms = math.ceil((16 + psdu_len * 8 + 6) / float(ndbps))
+    return LSTF_LEN + LLTF_LEN + (5 + n_syms) * OFDM_SYM_SAMPLES
+
+
+def resampled_burst_samples_1536(n10: int) -> int:
+    return math.ceil(n10 * RESAMPLE_UP / float(RESAMPLE_DOWN))
+
+
 def build_upsample_poly192() -> np.ndarray:
     # Windowed-sinc interpolation for 10.00 -> 15.36 MS/s (192/125), designed from source Nyquist.
     fc = RESAMPLE_CUTOFF_HZ / float(RATE_10M)
-    center = (RESAMPLE_TAPS - 1) * 0.5
+    # Integer centre tap (11 for 24 taps) so output n aligns with input time n*125/192 samples.
+    center = (RESAMPLE_TAPS - 1) // 2
     tbl = np.zeros((RESAMPLE_UP, RESAMPLE_TAPS), dtype=np.float64)
     for phase in range(RESAMPLE_UP):
         frac = phase / float(RESAMPLE_UP)
@@ -308,7 +323,6 @@ _UPSAMPLE_POLY = build_upsample_poly192()
 
 
 def resample_10_to_1536(sig: np.ndarray) -> np.ndarray:
-    # Align padding with the polyphase centre at (TAPS-1)/2 (11.5 for 24 taps).
     pad_l = (RESAMPLE_TAPS - 1) // 2
     pad_r = RESAMPLE_TAPS - 1 - pad_l
     padded = np.concatenate((np.zeros(pad_l, dtype=np.complex128), sig, np.zeros(pad_r, dtype=np.complex128)))
@@ -601,13 +615,29 @@ def process_wfb_dir(
                 continue
             air = pkt[WRXFWD_SIZE:]
             psdu = build_psdu(air, cid, seq)
-            if len(psdu) > 2048:
+            if len(psdu) > OFDM_MAX_PSDU_BYTES:
                 skipped_meta.append(
                     {
                         "case": case_name,
                         "packet_index": pkt_idx,
                         "reason": "psdu_exceeds_onboard_limit",
                         "psdu_len": len(psdu),
+                    }
+                )
+                seq += 16
+                continue
+            n10 = ht_burst_samples_10m(len(psdu), mcs)
+            n15 = resampled_burst_samples_1536(n10)
+            if n10 > OFDM_MAX_BURST_10M or n15 > OFDM_MAX_BURST_RAW:
+                skipped_meta.append(
+                    {
+                        "case": case_name,
+                        "packet_index": pkt_idx,
+                        "reason": "burst_exceeds_onboard_buffer",
+                        "burst_samples_10m": n10,
+                        "burst_samples_15m": n15,
+                        "psdu_len": len(psdu),
+                        "mcs": mcs,
                     }
                 )
                 seq += 16
@@ -930,10 +960,46 @@ def _check_pilot_sequence_anchor() -> None:
         raise AssertionError("pilot polarity anchor mismatch")
 
 
+def _check_puncture_r34_anchor() -> None:
+    # K=7 R=1/2 impulse ([1] + six tail zeros) then IEEE 802.11 R=3/4 puncturing.
+    coded = bcc_encode_r12([1] + [0] * 6)
+    expect_coded = [1, 1, 0, 1, 1, 1, 1, 1, 0, 0, 1, 0, 1, 1]
+    if coded != expect_coded:
+        raise AssertionError("BCC R=1/2 impulse anchor mismatch")
+    if puncture_r34(coded) != [1, 1, 0, 1, 1, 1, 0, 0]:
+        raise AssertionError("R=3/4 puncture anchor mismatch")
+
+
+def _check_resampler_group_delay() -> None:
+    for n_in in (0, 10, 37):
+        sig = np.zeros(256, dtype=np.complex128)
+        sig[n_in] = 1.0 + 0.0j
+        out = resample_10_to_1536(sig)
+        peak = int(np.argmax(np.abs(out)))
+        expect = int(round(n_in * RESAMPLE_UP / float(RESAMPLE_DOWN)))
+        if abs(peak - expect) > 1:
+            raise AssertionError(
+                f"resampler delay: impulse at {n_in} peaks at {peak}, expected ~{expect}"
+            )
+
+
+def _install_test_timeout(seconds: int = 300) -> None:
+    import signal
+
+    def _on_alarm(_signum, _frame) -> None:
+        raise TimeoutError(f"self-test exceeded {seconds}s")
+
+    signal.signal(signal.SIGALRM, _on_alarm)
+    signal.alarm(seconds)
+
+
 def run_self_tests() -> None:
+    _install_test_timeout()
     _scrambler_known_sequence()
     _check_stf_lltf_properties()
     _check_pilot_sequence_anchor()
+    _check_puncture_r34_anchor()
+    _check_resampler_group_delay()
     bits = [0, 1, 1, 0, 1, 0]
     scr = scramble_bits(bits, seed=0x5D)
     if scramble_bits(scr, seed=0x5D) != bits:

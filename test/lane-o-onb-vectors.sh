@@ -7,9 +7,15 @@ exec 2>&1
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+TEST_TIMEOUT_SEC=300
+
+run_py() {
+  timeout "${TEST_TIMEOUT_SEC}" python3 -u "$@"
+}
+
 # PHY anchors from 802.11, pilot/scrambler/interleaver checks, and WFB_DIR -> FIQ1
 # pipeline checks including --snr-db, --cfo-hz, and --fmt 4.
-python3 -u tools/make_ofdm_vectors.py --self-test
-python3 -u test/ofdm_vector_check.py
+run_py tools/make_ofdm_vectors.py --self-test
+run_py test/ofdm_vector_check.py
 
 echo "lane-o-onb-vectors passed"

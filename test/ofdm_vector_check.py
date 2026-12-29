@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import math
+import signal
 import struct
 import sys
 import zlib
@@ -42,7 +43,7 @@ def _check_interleaver_inv(m, perm: np.ndarray) -> None:
         raise AssertionError("interleaver round-trip failed")
 
 
-# IEEE 802.11 interleaver destination indices (Table 17-14 / 17-15); literals, not the tool formula.
+# HT interleaver destination indices worked out from IEEE 802.11 equations (17.3.5.6); not the tool formula.
 _INT_48_ANCHORS = {0: 0, 1: 3, 16: 1, 31: 46, 47: 47}
 _INT_104_ANCHORS = {0: 0, 1: 8, 13: 1, 52: 4, 103: 103}
 _INT_208_ANCHORS = {0: 0, 1: 17, 13: 1, 26: 2, 52: 4, 207: 207}
@@ -56,6 +57,22 @@ _EXPECT_DATA_IDX_52 = [
     36, 37, 38, 39, 40, 41, 42, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 58, 59, 60, 61, 62, 63,
     1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25, 26, 27, 28,
 ]
+# IEEE 802.11 L-LTF / HT-LTF frequency chips (Table 17-7 / HT training), indexed by k (- to +), DC omitted.
+_EXPECT_LLTF_CHIP = [
+    1, 1, -1, -1, 1, 1, -1, 1, -1, 1, 1, 1, 1, 1, 1, -1, -1, 1, 1, -1, 1, -1, 1, 1, 1, 1, 1, -1, -1,
+    1, 1, -1, 1, -1, 1, -1, -1, -1, -1, -1, 1, 1, -1, -1, 1, -1, 1, -1, 1, 1, 1, 1,
+]
+_EXPECT_HTLTF_CHIP = [
+    1, 1, 1, 1, -1, -1, 1, 1, -1, 1, -1, 1, 1, 1, 1, 1, 1, -1, -1, 1, 1, -1, 1, -1, 1, 1, 1, 1, 1,
+    -1, -1, 1, 1, -1, 1, -1, 1, -1, -1, -1, -1, -1, 1, 1, -1, -1, 1, -1, 1, -1, 1, 1, 1, 1, -1, -1,
+]
+_SQRT2_INV = 1.0 / math.sqrt(2.0)
+_EXPECT_QPSK_WAVE = (
+    (36, -_SQRT2_INV, -_SQRT2_INV),
+    (37, -_SQRT2_INV, _SQRT2_INV),
+    (38, _SQRT2_INV, -_SQRT2_INV),
+    (39, -_SQRT2_INV, _SQRT2_INV),
+)
 
 
 def _iq8_to_complex(body: bytes) -> np.ndarray:
@@ -85,8 +102,14 @@ def test_phy_tables(m) -> None:
         assert int(m.INT_208[k]) == v, f"INT_208[{k}]"
     assert list(int(x) for x in m.DATA_IDX_48) == _EXPECT_DATA_IDX_48
     assert list(int(x) for x in m.DATA_IDX_52) == _EXPECT_DATA_IDX_52
-    assert float(m.LLTF_FREQ[38]) == 1.0 and float(m.LLTF_FREQ[40]) == -1.0
-    assert float(m.HTLTF_FREQ[36]) == 1.0 and float(m.HTLTF_FREQ[28]) == -1.0
+
+    def _ltf_chip_table(freq: np.ndarray, k_lo: int, k_hi: int, expect: list[int]) -> None:
+        ks = [k for k in range(k_lo, k_hi + 1) if k != 0]
+        got = [int(freq[m._fft_bin(k)]) for k in ks]
+        assert got == expect, "LTF chip sequence mismatch"
+
+    _ltf_chip_table(m.LLTF_FREQ, -26, 26, _EXPECT_LLTF_CHIP)
+    _ltf_chip_table(m.HTLTF_FREQ, -28, 28, _EXPECT_HTLTF_CHIP)
     sq10 = 1.0 / math.sqrt(10.0)
     for bits, re, im in (
         ((0, 0, 0, 0), -3 * sq10, -3 * sq10),
@@ -108,6 +131,7 @@ def test_phy_tables(m) -> None:
     ]
     # Impulse response for K=7 convolutional encoder with generators 0x6d / 0x4f.
     assert m.bcc_encode_r12([1] + [0] * 6) == [1, 1, 0, 1, 1, 1, 1, 1, 0, 0, 1, 0, 1, 1]
+    assert m.puncture_r34([1, 1, 0, 1, 1, 1, 1, 1, 0, 0, 1, 0, 1, 1]) == [1, 1, 0, 1, 1, 1, 0, 0]
     assert m.crc32_ieee80211(b"123456789") == 0xCBF43926
 
 
@@ -140,10 +164,24 @@ def test_waveform_oracle(m) -> None:
     assert abs(lstf[1].real - (-0.1324437)) < 1e-5
     assert abs(lltf[0].real - (-0.15625)) < 1e-6 and abs(lltf[0].imag) < 1e-12
     assert abs(lltf[32].real - 0.15625) < 1e-6
+    assert abs(lltf[33].real - (-0.00512125)) < 1e-5 and abs(lltf[33].imag - (-0.12032513)) < 1e-5
     assert abs(lltf[96].real - 0.15625) < 1e-6
     for i in range(1, 10):
         assert np.allclose(lstf[0:16], lstf[i * 16 : (i + 1) * 16], atol=1e-10)
     assert np.allclose(lltf[32:96], lltf[96:160], atol=1e-10)
+    sig_qpsk = m.modulate_ht10_psdu(psdu, 2, scrambler_seed=0x5D)
+    h_ht = m._channel_from_htltf(sig_qpsk)
+    y0 = m._equalize_symbol(sig_qpsk[m._preamble_data_start() : m._preamble_data_start() + m.OFDM_SYM_SAMPLES], h_ht)
+    for fft_bin, re_e, im_e in _EXPECT_QPSK_WAVE:
+        z = y0[fft_bin]
+        assert abs(z.real - re_e) < 1e-5 and abs(z.imag - im_e) < 1e-5
+    base = m.LSTF_LEN + m.LLTF_LEN
+    h_ll = m._channel_from_lltf(sig_qpsk)
+    for sym_n in (1, 2):
+        y = m._equalize_symbol(sig_qpsk[base + sym_n * m.OFDM_SYM_SAMPLES : base + (sym_n + 1) * m.OFDM_SYM_SAMPLES], h_ll)
+        for idx in m.DATA_IDX_48:
+            assert abs(y[idx].real) < 0.05 * (abs(y[idx].imag) + 1.0), f"HT-SIG sym{sym_n} bin{idx} not on imag axis"
+
     for mcs in (1, 2, 3, 4):
         sig = m.modulate_ht10_psdu(psdu, mcs, scrambler_seed=0x5D)
         assert len(sig) == m.LSTF_LEN + m.LLTF_LEN + (5 + math.ceil((16 + len(psdu) * 8 + 6) / m.HT_NDBPS[mcs])) * m.OFDM_SYM_SAMPLES
@@ -179,6 +217,16 @@ def test_waveform_oracle(m) -> None:
     iq_rms = float(np.sqrt(np.mean(raw.astype(np.float64) ** 2)))
     assert iq_rms > 5.0, "int8 IQ RMS too small after upsample (signal level)"
     assert float(np.max(np.abs(raw))) > 20.0
+
+
+def test_resampler_timing(m) -> None:
+    for n_in in (0, 10, 37):
+        sig = np.zeros(256, dtype=np.complex128)
+        sig[n_in] = 1.0
+        out = m.resample_10_to_1536(sig)
+        peak = int(np.argmax(np.abs(out)))
+        expect = int(round(n_in * m.RESAMPLE_UP / float(m.RESAMPLE_DOWN)))
+        assert abs(peak - expect) <= 1, f"impulse@{n_in} peak {peak} vs {expect}"
 
 
 def write_minimal_wfb_case(case_dir: Path) -> None:
@@ -394,11 +442,21 @@ class argparse_namespace:
         self.__dict__.update(kw)
 
 
+def _install_test_timeout(seconds: int = 300) -> None:
+    def _on_alarm(_signum, _frame) -> None:
+        raise TimeoutError(f"ofdm_vector_check exceeded {seconds}s")
+
+    signal.signal(signal.SIGALRM, _on_alarm)
+    signal.alarm(seconds)
+
+
 def main(argv: list[str]) -> int:
+    _install_test_timeout()
     m = _load_tool()
     test_phy_tables(m)
     test_wfb_mac(m)
     test_waveform_oracle(m)
+    test_resampler_timing(m)
     import tempfile
 
     with tempfile.TemporaryDirectory() as td:

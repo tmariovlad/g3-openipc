@@ -31,11 +31,13 @@ OUT_DIR/
 ```
 
 `skipped_packets` lists datagrams that were not modulated (unknown type, truncated
-length field, declared lengths that run past EOF, or assembled PSDU longer than
-`OFDM_MAX_PSDU_BYTES` (2048) which `service/onboard` cannot decode). WFB captures
-such as `k8_n12_s1448` / `k4_n8_s3993` exceed that limit and are skipped with
-`psdu_exceeds_onboard_limit`. Session and data packets within the limit produce
-FIQ1 files.
+length field, declared lengths that run past EOF, assembled PSDU longer than
+`OFDM_MAX_PSDU_BYTES` (2048), or HT burst sample length over onboard capture
+limits `OFDM_MAX_BURST_10M` / `OFDM_MAX_BURST_RAW`). Oversize PSDUs (e.g.
+`k4_n8_s3993` data packets) are skipped with `psdu_exceeds_onboard_limit`. Large
+but in-limit PSDUs whose modulated burst still exceeds the onboard buffers (e.g.
+`k8_n12_s1448` at MCS 1) are skipped with `burst_exceeds_onboard_buffer`.
+Within both limits, session and data packets produce FIQ1 files.
 
 ## `capture.fiq1` (FIQ1)
 
@@ -65,9 +67,9 @@ Nyquist/image rejection). Optional AWGN (`--snr-db`) and carrier offset
 (`--cfo-hz`) are applied after upsampling. Default `--amp-scale` is `100`.
 
 `--snr-db` is the ratio of total signal power to noise power across the full
-15.36 MS/s sample rate (both I and Q). Because the HT burst occupies roughly
-5 MHz of that bandwidth, SNR referenced only to the occupied spectrum is about
-2.4 dB higher than `--snr-db` for the same noise variance.
+15.36 MS/s sample rate (both I and Q). Because the HT signal occupies about
+8.75 MHz (56 subcarriers × 156.25 kHz), SNR referenced only to that occupied
+bandwidth is about 2.4 dB higher than `--snr-db` for the same noise variance.
 
 ## 802.11 MAC header (wfb-ng)
 
