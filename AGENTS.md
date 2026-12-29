@@ -9,6 +9,9 @@
    power and stop when the amplifier temperature is unknown or does not change:
    with radio firmware of our own nothing measures it.
 3. Never commit keys, vendor firmware, DJI dumps, device serials or decompiled code.
+   Register addresses and code words needed to run on firmware 01.00.1600 are
+   allowed when their origin is written next to them; firmware binaries, dumps
+   and decompiled code are still not.
 4. This repository is public: no host names, IP addresses other than loopback,
    local paths, user names or credentials in files or commit messages.
 5. Keep GPL-2.0 code (devourer) in its own program; never link it with AGPL or
