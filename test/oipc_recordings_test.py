@@ -232,10 +232,11 @@ def test_level_report(tmp: Path) -> None:
 
 def test_iqp(tmp: Path, bench: str | None) -> None:
     count, size = 6, 700
-    for width, fmt, name, rate, n in ((20, 12, "IQ88_30M", 30_720_000, 15864), (10, 12, "IQ88_30M", 30_720_000, 15864),
-                                      (20, 9, "IQ66_27M", 27_000_000, 10580)):
+    # the first is the goggles on 5806 MHz with a sender on 5805
+    for width, fmt, name, rate, n, khz in ((20, 12, "IQ88_30M", 30_720_000, 15864, -1000), (10, 12, "IQ88_30M", 30_720_000, 15864, 17),
+                                           (20, 9, "IQ66_27M", 27_000_000, 10580, 17)):
         label = f"IQ recorder {name}, {width} MHz"
-        x = on_air(ht_packets(count, 2, size), width, rate, offset_hz=17e3)
+        x = on_air(ht_packets(count, 2, size), width, rate, offset_hz=khz * 1e3)
         # samples lost in the first pause, before any packet; frames with different shifts
         pause = x[: rate // 10_000]
         x = np.concatenate([np.resize(pause, 2 * n + 20), x, np.resize(pause, n)])
@@ -246,8 +247,8 @@ def test_iqp(tmp: Path, bench: str | None) -> None:
         (d / "IQ_0007.iqp").write_bytes(stream[:cut])
         (d / "IQ_0007_2.iqp").write_bytes(stream[cut:])
         sidecar(d / "IQ_0007.json", name, rate, ["IQ_0007.iqp", "IQ_0007_2.iqp"])
-        text = run("convert", d / "IQ_0007.iqp", d / "o.fiq1")
-        near(number(r"([+-]\d+) kHz from the centre", text), 17, 3, label + " offset")
+        text = run("convert", d / "IQ_0007.iqp", d / "o.fiq1", *(["--offset-khz", khz] if abs(khz) > 250 else []))
+        near(number(r"([+-]\d+) kHz from the centre", text), khz, 3, label + " offset")
         h = header(d / "o.fiq1")
         out_rate = 15_360_000 if width == 10 else 30_720_000
         assert h[3:7] == (out_rate, FREQ_MHZ, 4 if width == 10 else 5, 1) and h[9] == 11, h
@@ -283,16 +284,18 @@ def test_analyser_names_settings(tmp: Path) -> None:
         ("LDPC", ht_packets(**dec, ldpc=True), 20, 1, [", LDPC,", "broadcast.ldpc 0"], ["stbc 0", GOOD]),
         ("both, 10 MHz", ht_packets(**dec, ldpc=True, stbc=1), 10, 1, ["LDPC, STBC,", "broadcast.ldpc 0", "broadcast.stbc 0"], ["guard interval is short"]),
         ("short GI", ht_packets(**dec, short_gi=True), 20, 1, ["short guard interval", "guard interval is short"], ["ldpc 0", "stbc 0", GOOD]),
-        ("MCS 0", ht_packets(**dec, announce_mcs=0), 20, 1, ["MCS 0 (BPSK 1/2)", "broadcast.mcs_index 2"], [GOOD]),
+        ("MCS 0", ht_packets(5, 2, 300, announce_mcs=0), 20, 1, ["MCS 0 (BPSK 1/2)", "broadcast.mcs_index 2"], [GOOD]),
         ("MCS 5", ht_packets(**dec, announce_mcs=5), 10, 1, ["MCS 5 (64-QAM 2/3)", "broadcast.mcs_index 2"], [GOOD]),
         ("MCS 9", ht_packets(**dec, announce_mcs=9), 20, 1, ["MCS 9 (QPSK 1/2, two streams)", "broadcast.mcs_index 2"], [GOOD]),
         ("40 MHz", ht_packets(**dec, bw40=True), 20, 1, ["40 MHz, HT", "wireless.width 20"], [GOOD]),
         ("5 MHz", ht_packets(**dec), 5, 1, ["5 MHz, HT, MCS 2", "narrower"], [GOOD]),
-        ("long packets", ht_packets(3, 4, 3000), 20, 1, ["3000 bytes", "wireless.mlink 1500"], [GOOD]),
+        ("long packets", ht_packets(3, 4, 4500), 20, 1, ["4500 bytes", "wireless.mlink 1500"], [GOOD]),
         ("too long for MCS 1", ht_packets(3, 1, 1500), 20, 1, ["1500 bytes", "broadcast.mcs_index 2"], [GOOD, "mlink"]),
         ("legacy", [legacy_packet(0xB, 200, 40, rng) for _ in range(4)], 20, 1, ["20 MHz, legacy 802.11a, 6 Mb/s, 200 bytes", "no HT"], [GOOD]),
         ("legacy, 10 MHz", [legacy_packet(0xE, 300, 40, rng) for _ in range(4)], 10, 1, ["10 MHz, legacy 802.11a, 9 Mb/s, 300 bytes", "no HT"], [GOOD]),
     ]
+    if iq_recording.fits(1500, 1):                          # the buffers of the decoder have grown
+        cases = [c for c in cases if c[0] != "too long for MCS 1"]
     for number_of_case, (label, bursts, width, code, there, absent) in enumerate(cases):
         # a mode the decoder has learnt since is still named, but no longer a reason
         learnt = [key for key in LEARN.get(label, {}) if LEARN[label][key] in support[key]]

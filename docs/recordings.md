@@ -115,7 +115,8 @@ python3 tools/iq_recording.py convert channel161.iq channel161.fiq1
 It finds the channel width by itself. Add these when they are needed:
 
 - `--offset-khz 500` when `Centre` said `+500 kHz`: write the number as it was shown, with its sign. A recording of the
-  goggles on R5 should show about -1000 kHz for channel 161, because its centre is 1 MHz higher;
+  goggles on R5 should show about -1000 kHz for channel 161, because its centre is 1 MHz higher. That is calculated, not
+  measured: the radio may add 500 kHz of its own. Use the number that is shown;
 - `--start 1 --seconds 2` to take only a part of a long recording.
 
 ## 5. Decode it

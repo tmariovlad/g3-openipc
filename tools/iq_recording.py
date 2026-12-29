@@ -565,12 +565,18 @@ def wrong_settings(g: Group) -> list[str]:
     return out
 
 
+def decoder_limit(name: str) -> int:
+    """A buffer size of the decoder, from its own source"""
+    text = (Path(__file__).resolve().parent.parent / "service" / "onboard" / "ofdm_types.h").read_text(encoding="utf-8")
+    return int(re.search(rf"^#define\s+{name}\s+(\d+)", text, re.M).group(1))
+
+
 def fits(length: int, mcs: int) -> bool:
     """The decoder's buffers for one packet; at 20 MHz it has as many samples as at 10 MHz"""
     symbols = 5 + math.ceil((16 + 8 * length + 6) / HT_BITS_PER_SYMBOL[mcs])
     n = phy.LSTF_LEN + phy.LLTF_LEN + symbols * phy.OFDM_SYM_SAMPLES
-    return (length <= phy.OFDM_MAX_PSDU_BYTES and n <= phy.OFDM_MAX_BURST_10M
-            and phy.resampled_burst_samples_1536(n) <= phy.OFDM_MAX_BURST_RAW)
+    return (length <= decoder_limit("OFDM_MAX_PSDU_BYTES") and n <= decoder_limit("OFDM_MAX_BURST_10M")
+            and phy.resampled_burst_samples_1536(n) <= decoder_limit("OFDM_MAX_BURST_RAW"))
 
 
 def decibel(power: float) -> float:
