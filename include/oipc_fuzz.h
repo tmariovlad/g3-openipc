@@ -59,6 +59,7 @@ typedef struct {
     unsigned h264_single;
     unsigned h264_stap;
     unsigned h264_fu;
+    unsigned h265_single;
     unsigned h265_ap;
     unsigned h265_fu;
     unsigned reorder_hold;

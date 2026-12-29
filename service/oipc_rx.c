@@ -139,6 +139,7 @@ static void emit_fec_fragment(oipc_rx *rx, int ring_idx, int fragment_idx)
     if (packet_size > OIPC_MAX_PAYLOAD_SIZE) {
         return;
     }
+    /* Drop undersized fragments: upstream forwarded packet_size bytes anyway. */
     if ((size_t)oipc_wpacket_hdr_wire_size() + (size_t)packet_size > avail) {
         return;
     }
@@ -705,6 +706,7 @@ static int open_rx_socket(int port)
     }
     memset(&saddr, 0, sizeof(saddr));
     saddr.sin_family = AF_INET;
+    /* Loopback only: forwarder datagrams must not be accepted from other hosts. */
     saddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     saddr.sin_port = htons((uint16_t)port);
     if (bind(fd, (struct sockaddr *)&saddr, sizeof(saddr)) < 0) {

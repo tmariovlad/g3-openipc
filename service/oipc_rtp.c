@@ -504,7 +504,7 @@ static int depayload_h265(struct oipc_rtp *r, const uint8_t *pay, size_t pay_len
     *key_out = 0;
 
     if (nal_type >= 0 && nal_type <= 47) {
-        RTP_HIT(h265_ap);
+        RTP_HIT(h265_single);
         if (h265_is_key_nal(nal_type)) {
             *key_out = 1;
         }
