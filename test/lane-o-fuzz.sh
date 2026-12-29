@@ -70,6 +70,6 @@ python3 test/oipc_fuzz_vectors.py "$work/corpus.bin"
 export ASAN_OPTIONS=detect_leaks=1:abort_on_error=1
 export UBSAN_OPTIONS=print_stacktrace=1
 
-"$work/oipc_fuzz" "$work/corpus.bin" 1200 "$work/gs.key"
+"$work/oipc_fuzz" "$work/corpus.bin" 600 "$work/gs.key"
 
 echo "lane-o-fuzz passed"

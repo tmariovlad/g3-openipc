@@ -55,6 +55,7 @@ static const uint8_t k_annexb[OIPC_ANNEXB_LEN] = {0, 0, 0, 1};
 
 static uint32_t g_rng;
 static unsigned g_au_sink;
+static const char *g_au_case = "unset";
 
 struct au_capture {
     uint8_t buf[AU_CAP_MAX][AU_CAP_BYTES];
@@ -72,10 +73,25 @@ static void au_cap_reset(void)
 
 static void au_cap_expect(int idx, const uint8_t *exp, size_t exp_len, int key)
 {
-    assert(idx < g_au_cap.n);
-    assert(g_au_cap.keyframe[idx] == key);
-    assert(g_au_cap.len[idx] == exp_len);
-    assert(memcmp(g_au_cap.buf[idx], exp, exp_len) == 0);
+    if (!(idx < g_au_cap.n)) {
+        fprintf(stderr, "au mismatch in %s: missing index %d (have %d)\n", g_au_case, idx,
+                g_au_cap.n);
+        assert(0);
+    }
+    if (g_au_cap.keyframe[idx] != key) {
+        fprintf(stderr, "au mismatch in %s: keyframe idx=%d got=%d exp=%d\n", g_au_case, idx,
+                g_au_cap.keyframe[idx], key);
+        assert(0);
+    }
+    if (g_au_cap.len[idx] != exp_len) {
+        fprintf(stderr, "au mismatch in %s: len idx=%d got=%zu exp=%zu\n", g_au_case, idx,
+                g_au_cap.len[idx], exp_len);
+        assert(0);
+    }
+    if (memcmp(g_au_cap.buf[idx], exp, exp_len) != 0) {
+        fprintf(stderr, "au mismatch in %s: payload idx=%d len=%zu\n", g_au_case, idx, exp_len);
+        assert(0);
+    }
 }
 
 static size_t annexb_append(uint8_t *out, size_t off, const uint8_t *nal, size_t nal_len)
@@ -90,6 +106,8 @@ struct fuzz_rx_ctx {
     uint64_t next_block;
     uint64_t epoch;
     unsigned char session_key[OIPC_CRYPTO_AEAD_CHACHA20POLY1305_KEYBYTES];
+    uint8_t fec_k;
+    uint8_t fec_n;
     unsigned rounds;
 };
 
@@ -413,10 +431,16 @@ static void rx_feed(oipc_rx *rx, const uint8_t *pkt, size_t len)
 {
     oipc_wrxfwd fwd;
     struct sockaddr_in sender;
+    uint8_t *exact;
 
     memset(&fwd, 0, sizeof fwd);
     memset(&sender, 0, sizeof sender);
-    oipc_rx_process_packet(rx, pkt, len, &fwd, &sender);
+    exact = exact_buf(len);
+    if (len) {
+        memcpy(exact, pkt, len);
+    }
+    oipc_rx_process_packet(rx, exact, len, &fwd, &sender);
+    free(exact);
 }
 
 static void scenario_rx_valid(const char *keypath, uint32_t channel_id,
@@ -527,6 +551,217 @@ static void scenario_rx_fec_loss(const char *keypath, uint32_t channel_id,
     }
 }
 
+static void scenario_rx_fec_mixed_payload(const char *keypath, uint32_t channel_id,
+                                          const unsigned char *pk_rx, const unsigned char *sk_tx,
+                                          const unsigned char *sk_rx, const unsigned char *pk_tx,
+                                          const unsigned char *session_key)
+{
+    static const uint16_t sizes[RX_FEC_K] = {17u, 31u, 43u, 21u, 53u, 27u, 39u, 35u};
+    const int drop_frag = 5;
+    const int out_port = 15604;
+    fec_t *fec = NULL;
+    uint8_t *blocks[RX_FEC_N];
+    int parity_pick = -1;
+    size_t max_raw = oipc_wpacket_hdr_wire_size();
+    size_t block_sz;
+    int rcv = -1;
+    oipc_rx *rx = NULL;
+    uint8_t pkt[OIPC_FUZZ_MAX_PKT];
+    struct sockaddr_in bind_addr;
+
+    for (int i = 0; i < RX_FEC_K; i++) {
+        size_t raw = oipc_wpacket_hdr_wire_size() + (size_t)sizes[i];
+
+        if (raw > max_raw) {
+            max_raw = raw;
+        }
+    }
+    block_sz = ZFEX_ROUND_UP_SIMD(max_raw);
+    assert(write_keypair_file(keypath, sk_rx, pk_tx) == 0);
+    assert(fec_new((uint16_t)RX_FEC_K, (uint16_t)RX_FEC_N, &fec) == ZFEX_SC_OK);
+
+    for (int i = 0; i < RX_FEC_N; i++) {
+        assert(posix_memalign((void **)&blocks[i], ZFEX_SIMD_ALIGNMENT, block_sz) == 0);
+        memset(blocks[i], 0, block_sz);
+        if (i < RX_FEC_K) {
+            size_t off = oipc_wpacket_hdr_wire_size();
+
+            blocks[i][0] = 0;
+            blocks[i][1] = (uint8_t)(sizes[i] >> 8);
+            blocks[i][2] = (uint8_t)sizes[i];
+            for (uint16_t j = 0; j < sizes[i]; j++) {
+                blocks[i][off + (size_t)j] = (uint8_t)((i * 37 + j) & 0xff);
+            }
+        }
+    }
+    assert(fec_encode_simd(fec, (const gf *const *)blocks, (gf *const *)blocks + RX_FEC_K,
+                           block_sz) == ZFEX_SC_OK);
+    for (int i = RX_FEC_K; i < RX_FEC_N; i++) {
+        oipc_wpacket_hdr wph;
+
+        assert(oipc_wpacket_hdr_decode(blocks[i], block_sz, &wph) == OIPC_WIRE_OK);
+        if (oipc_wpacket_hdr_wire_size() + (size_t)wph.packet_size > block_sz) {
+            parity_pick = i;
+            break;
+        }
+    }
+    assert(parity_pick >= RX_FEC_K);
+
+    rcv = socket(AF_INET, SOCK_DGRAM, 0);
+    assert(rcv >= 0);
+    udp_sock_recv_timeout(rcv);
+    memset(&bind_addr, 0, sizeof bind_addr);
+    bind_addr.sin_family = AF_INET;
+    bind_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind_addr.sin_port = htons((uint16_t)out_port);
+    assert(bind(rcv, (struct sockaddr *)&bind_addr, sizeof bind_addr) == 0);
+    udp_drain(rcv);
+
+    rx = oipc_rx_create(keypath, 0, channel_id, "127.0.0.1", out_port);
+    assert(rx);
+    oipc_rx_set_block_timeout(rx, 0);
+
+    size_t slen =
+        pack_session(pkt, pk_rx, sk_tx, 1, channel_id, session_key, RX_FEC_K, RX_FEC_N,
+                     OIPC_WFB_FEC_VDM_RS);
+    rx_feed(rx, pkt, slen);
+    for (int i = 0; i < RX_FEC_K; i++) {
+        if (i == drop_frag) {
+            continue;
+        }
+        size_t dlen = pack_data_plain(pkt, session_key, 2, (uint8_t)i, blocks[i], block_sz);
+
+        rx_feed(rx, pkt, dlen);
+    }
+    {
+        size_t dlen =
+            pack_data_plain(pkt, session_key, 2, (uint8_t)parity_pick, blocks[parity_pick], block_sz);
+
+        rx_feed(rx, pkt, dlen);
+    }
+    oipc_rx_flush(rx);
+
+    for (int i = 0; i < RX_FEC_K; i++) {
+        uint8_t paybuf[512];
+        ssize_t got = udp_recv_expect(rcv, paybuf, sizeof paybuf);
+
+        assert(got == (ssize_t)sizes[i]);
+        for (ssize_t j = 0; j < got; j++) {
+            assert(paybuf[j] == (uint8_t)((i * 37 + (int)j) & 0xff));
+        }
+    }
+    {
+        uint8_t paybuf[512];
+        ssize_t extra = recv(rcv, paybuf, sizeof paybuf, MSG_DONTWAIT);
+
+        assert(extra < 0 && errno == EAGAIN);
+    }
+
+    oipc_rx_destroy(rx);
+    close(rcv);
+    fec_free(fec);
+    for (int i = 0; i < RX_FEC_N; i++) {
+        free(blocks[i]);
+    }
+}
+
+static void scenario_rx_recovered_oversize_drop(const char *keypath, uint32_t channel_id,
+                                                const unsigned char *pk_rx,
+                                                const unsigned char *sk_tx,
+                                                const unsigned char *sk_rx,
+                                                const unsigned char *pk_tx,
+                                                const unsigned char *session_key)
+{
+    const int drop_frag = 2;
+    const int out_port = 15605;
+    fec_t *fec = NULL;
+    uint8_t *blocks[RX_FEC_N];
+    size_t raw_sz = oipc_wpacket_hdr_wire_size() + 48u;
+    size_t block_sz = ZFEX_ROUND_UP_SIMD(raw_sz);
+    int rcv;
+    oipc_rx *rx;
+    uint8_t pkt[OIPC_FUZZ_MAX_PKT];
+    struct sockaddr_in bind_addr;
+
+    assert(write_keypair_file(keypath, sk_rx, pk_tx) == 0);
+    assert(fec_new((uint16_t)RX_FEC_K, (uint16_t)RX_FEC_N, &fec) == ZFEX_SC_OK);
+
+    for (int i = 0; i < RX_FEC_N; i++) {
+        assert(posix_memalign((void **)&blocks[i], ZFEX_SIMD_ALIGNMENT, block_sz) == 0);
+        memset(blocks[i], 0, block_sz);
+        blocks[i][0] = 0;
+        blocks[i][1] = 0;
+        blocks[i][2] = 48;
+        memset(blocks[i] + oipc_wpacket_hdr_wire_size(), (uint8_t)(0xd0 + i),
+               raw_sz - oipc_wpacket_hdr_wire_size());
+    }
+    /* Crafted missing data fragment claims an oversized payload after FEC recovery. */
+    blocks[drop_frag][1] = 0x07;
+    blocks[drop_frag][2] = 0xd0;
+    assert(fec_encode_simd(fec, (const gf *const *)blocks, (gf *const *)blocks + RX_FEC_K,
+                           block_sz) == ZFEX_SC_OK);
+
+    rcv = socket(AF_INET, SOCK_DGRAM, 0);
+    assert(rcv >= 0);
+    udp_sock_recv_timeout(rcv);
+    memset(&bind_addr, 0, sizeof bind_addr);
+    bind_addr.sin_family = AF_INET;
+    bind_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind_addr.sin_port = htons((uint16_t)out_port);
+    assert(bind(rcv, (struct sockaddr *)&bind_addr, sizeof bind_addr) == 0);
+    udp_drain(rcv);
+
+    rx = oipc_rx_create(keypath, 0, channel_id, "127.0.0.1", out_port);
+    assert(rx);
+    oipc_rx_set_block_timeout(rx, 0);
+
+    size_t slen =
+        pack_session(pkt, pk_rx, sk_tx, 1, channel_id, session_key, RX_FEC_K, RX_FEC_N,
+                     OIPC_WFB_FEC_VDM_RS);
+    rx_feed(rx, pkt, slen);
+
+    for (int i = 0; i < RX_FEC_K; i++) {
+        if (i == drop_frag) {
+            continue;
+        }
+        size_t dlen = pack_data_plain(pkt, session_key, 3, (uint8_t)i, blocks[i], raw_sz);
+
+        rx_feed(rx, pkt, dlen);
+    }
+    {
+        size_t dlen = pack_data_plain(pkt, session_key, 3, (uint8_t)RX_FEC_K, blocks[RX_FEC_K], raw_sz);
+
+        rx_feed(rx, pkt, dlen);
+    }
+    oipc_rx_flush(rx);
+
+    for (int i = 0; i < RX_FEC_K; i++) {
+        uint8_t paybuf[256];
+
+        if (i == drop_frag) {
+            continue;
+        }
+        ssize_t got = udp_recv_expect(rcv, paybuf, sizeof paybuf);
+        assert(got == 48);
+        for (ssize_t j = 0; j < got; j++) {
+            assert(paybuf[j] == (uint8_t)(0xd0 + i));
+        }
+    }
+    {
+        uint8_t paybuf[256];
+        ssize_t extra = recv(rcv, paybuf, sizeof paybuf, MSG_DONTWAIT);
+
+        assert(extra < 0 && errno == EAGAIN);
+    }
+
+    oipc_rx_destroy(rx);
+    close(rcv);
+    fec_free(fec);
+    for (int i = 0; i < RX_FEC_N; i++) {
+        free(blocks[i]);
+    }
+}
+
 static void regression_rx_short_packet_size(const char *keypath, uint32_t channel_id,
                                             const unsigned char *pk_rx, const unsigned char *sk_tx,
                                             const unsigned char *sk_rx, const unsigned char *pk_tx,
@@ -577,51 +812,159 @@ static void regression_rx_short_packet_size(const char *keypath, uint32_t channe
 }
 
 static void feed_data_block(oipc_rx *rx, uint8_t *pkt, const unsigned char *session_key,
-                            uint64_t block_idx)
+                            uint64_t block_idx, uint8_t fec_k)
 {
     uint8_t pay[64];
 
-    for (int i = 0; i < RX_FEC_K; i++) {
+    for (uint8_t i = 0; i < fec_k; i++) {
         memset(pay, (uint8_t)(block_idx + (uint64_t)i), sizeof pay);
-        size_t dlen = pack_data(pkt, session_key, block_idx, (uint8_t)i, pay, 32u, 0, 0);
+        size_t dlen = pack_data(pkt, session_key, block_idx, i, pay, 32u, 0, 0);
         rx_feed(rx, pkt, dlen);
     }
 }
 
 static void feed_fec_loss_block(oipc_rx *rx, uint8_t *pkt, const unsigned char *session_key,
-                                uint64_t block_idx, int drop_frag)
+                                uint64_t block_idx, uint8_t fec_k, uint8_t fec_n, int drop_frag)
 {
     fec_t *fec = NULL;
-    uint8_t *blocks[RX_FEC_N];
+    uint8_t *blocks[256];
     size_t raw_sz = oipc_wpacket_hdr_wire_size() + 48u;
     size_t block_sz = ZFEX_ROUND_UP_SIMD(raw_sz);
 
-    assert(fec_new((uint16_t)RX_FEC_K, (uint16_t)RX_FEC_N, &fec) == ZFEX_SC_OK);
-    for (int i = 0; i < RX_FEC_N; i++) {
+    assert(fec_k > 0u && fec_n >= fec_k);
+    assert(drop_frag >= 0 && drop_frag < (int)fec_k);
+    assert(fec_new((uint16_t)fec_k, (uint16_t)fec_n, &fec) == ZFEX_SC_OK);
+    for (uint8_t i = 0; i < fec_n; i++) {
         assert(posix_memalign((void **)&blocks[i], ZFEX_SIMD_ALIGNMENT, block_sz) == 0);
         memset(blocks[i], 0, block_sz);
         blocks[i][2] = 48;
         memset(blocks[i] + oipc_wpacket_hdr_wire_size(), (uint8_t)(0xc0 + i),
                raw_sz - oipc_wpacket_hdr_wire_size());
     }
-    assert(fec_encode_simd(fec, (const gf *const *)blocks, (gf *const *)blocks + RX_FEC_K,
+    assert(fec_encode_simd(fec, (const gf *const *)blocks, (gf *const *)blocks + fec_k,
                            block_sz) == ZFEX_SC_OK);
 
-    for (int i = 0; i < RX_FEC_K; i++) {
+    for (uint8_t i = 0; i < fec_k; i++) {
         if (i == drop_frag) {
             continue;
         }
-        size_t dlen =
-            pack_data_plain(pkt, session_key, block_idx, (uint8_t)i, blocks[i], raw_sz);
+        size_t dlen = pack_data_plain(pkt, session_key, block_idx, i, blocks[i], raw_sz);
         rx_feed(rx, pkt, dlen);
     }
-    size_t dlen = pack_data_plain(pkt, session_key, block_idx, (uint8_t)RX_FEC_K, blocks[RX_FEC_K],
-                                  raw_sz);
-    rx_feed(rx, pkt, dlen);
+    for (uint8_t i = fec_k; i < fec_n; i++) {
+        size_t dlen = pack_data_plain(pkt, session_key, block_idx, i, blocks[i], raw_sz);
+
+        rx_feed(rx, pkt, dlen);
+    }
 
     fec_free(fec);
-    for (int i = 0; i < RX_FEC_N; i++) {
+    for (uint8_t i = 0; i < fec_n; i++) {
         free(blocks[i]);
+    }
+}
+
+static void script_rx_fuzz_deep_paths(oipc_rx *rx, struct fuzz_rx_ctx *ctx, uint8_t *pkt,
+                                      const unsigned char *pk_rx, const unsigned char *sk_tx,
+                                      uint32_t channel_id)
+{
+    const uint64_t rx_max_block_idx = (UINT64_C(1) << 55) - UINT64_C(1);
+    uint8_t pay[64];
+
+    for (unsigned i = 0; i < 46u; i++) {
+        memset(pay, (uint8_t)(0x30u + i), sizeof pay);
+        size_t dlen = pack_data(pkt, ctx->session_key, ctx->next_block++, 1, pay, 16u, 0, 0);
+
+        rx_feed(rx, pkt, dlen);
+    }
+
+    ctx->next_block += 80u;
+    memset(pay, 0x55, sizeof pay);
+    {
+        size_t dlen = pack_data(pkt, ctx->session_key, ctx->next_block, 1, pay, 24u, 0, 0);
+
+        rx_feed(rx, pkt, dlen);
+    }
+    if (ctx->next_block > 50u) {
+        size_t dlen = pack_data(pkt, ctx->session_key, ctx->next_block - 50u, 0, pay, 20u, 0, 0);
+
+        rx_feed(rx, pkt, dlen);
+    }
+
+    {
+        uint64_t block = ctx->next_block + 1u;
+
+        for (int i = (int)ctx->fec_k - 1; i >= 0; i--) {
+            memset(pay, (uint8_t)(0x60 + i), sizeof pay);
+            size_t dlen = pack_data(pkt, ctx->session_key, block, (uint8_t)i, pay, 18u, 0, 0);
+
+            rx_feed(rx, pkt, dlen);
+        }
+        ctx->next_block = block + 1u;
+    }
+
+    feed_fec_loss_block(rx, pkt, ctx->session_key, ctx->next_block, ctx->fec_k, ctx->fec_n,
+                        (int)(ctx->fec_k / 2u));
+    ctx->next_block++;
+
+    memset(pay, 0x99, sizeof pay);
+    {
+        size_t dlen = pack_data(pkt, ctx->session_key, ctx->next_block++, 2, pay, 22u, 0, 0);
+
+        rx_feed(rx, pkt, dlen);
+    }
+    usleep(6000);
+    oipc_rx_flush(rx);
+
+    {
+        size_t dlen = pack_data(pkt, ctx->session_key, ctx->next_block, 3, pay, 20u, 0, 0);
+
+        rx_feed(rx, pkt, dlen);
+    }
+
+    {
+        size_t slen = pack_session(pkt, pk_rx, sk_tx, ctx->epoch, channel_id + 1u, ctx->session_key,
+                                   ctx->fec_k, ctx->fec_n, OIPC_WFB_FEC_VDM_RS);
+        rx_feed(rx, pkt, slen);
+    }
+    if (ctx->epoch > 1u) {
+        size_t slen = pack_session(pkt, pk_rx, sk_tx, ctx->epoch - 1u, channel_id, ctx->session_key,
+                                   ctx->fec_k, ctx->fec_n, OIPC_WFB_FEC_VDM_RS);
+        rx_feed(rx, pkt, slen);
+    }
+    {
+        size_t slen = pack_session(pkt, pk_rx, sk_tx, ctx->epoch, channel_id, ctx->session_key, 9, 8,
+                                   OIPC_WFB_FEC_VDM_RS);
+        rx_feed(rx, pkt, slen);
+    }
+    {
+        size_t slen = pack_session(pkt, pk_rx, sk_tx, ctx->epoch, channel_id, ctx->session_key,
+                                   ctx->fec_k, ctx->fec_n, 0xffu);
+        rx_feed(rx, pkt, slen);
+    }
+
+    ctx->epoch++;
+    seed_session_key(ctx->session_key, rnd32() ^ 0xa55aa55au ^ (uint32_t)ctx->epoch);
+    ctx->fec_k = 6;
+    ctx->fec_n = 10;
+    {
+        size_t slen = pack_session(pkt, pk_rx, sk_tx, ctx->epoch, channel_id, ctx->session_key,
+                                   ctx->fec_k, ctx->fec_n, OIPC_WFB_FEC_VDM_RS);
+        rx_feed(rx, pkt, slen);
+    }
+    feed_data_block(rx, pkt, ctx->session_key, ctx->next_block++, ctx->fec_k);
+
+    {
+        size_t dlen = pack_data(pkt, ctx->session_key, ctx->next_block, (uint8_t)(ctx->fec_n + 2u),
+                                pay, 16u, 0, 0);
+        rx_feed(rx, pkt, dlen);
+    }
+    {
+        size_t dlen = pack_data(pkt, ctx->session_key, rx_max_block_idx - 2u, 0, pay, 16u, 0, 0);
+        rx_feed(rx, pkt, dlen);
+    }
+    {
+        size_t dlen = pack_data(pkt, ctx->session_key, UINT64_C(1) << 55, 0, pay, 16u, 0, 0);
+        rx_feed(rx, pkt, dlen);
     }
 }
 
@@ -629,112 +972,86 @@ static void fuzz_rx_round(oipc_rx *rx, struct fuzz_rx_ctx *ctx, uint8_t *pkt,
                           const unsigned char *pk_rx, const unsigned char *sk_tx,
                           uint32_t channel_id)
 {
-    const unsigned char *session_key = ctx->session_key;
+    uint8_t pay[256];
+    uint64_t block_idx = ctx->next_block + (uint64_t)rnd(48u);
+    uint8_t frag;
+    uint16_t pay_len;
+    size_t dlen;
 
-    if (rnd(32u) == 0u) {
-        size_t slen = pack_session(pkt, pk_rx, sk_tx, ctx->epoch, channel_id + 1u, session_key,
-                                   RX_FEC_K, RX_FEC_N, OIPC_WFB_FEC_VDM_RS);
-        rx_feed(rx, pkt, slen);
+    if (rnd(3u) == 0u) {
+        ctx->next_block++;
     }
-    if (rnd(48u) == 0u && ctx->epoch > 1u) {
-        size_t slen =
-            pack_session(pkt, pk_rx, sk_tx, ctx->epoch - 1u, channel_id, session_key, RX_FEC_K,
-                         RX_FEC_N, OIPC_WFB_FEC_VDM_RS);
-        rx_feed(rx, pkt, slen);
+    if (rnd(7u) == 0u && block_idx > 32u) {
+        block_idx -= (uint64_t)(16u + rnd(16u));
     }
-    if (rnd(32u) == 0u) {
-        size_t slen = pack_session(pkt, pk_rx, sk_tx, ctx->epoch, channel_id, session_key, 9, 8,
-                                   OIPC_WFB_FEC_VDM_RS);
-        rx_feed(rx, pkt, slen);
+
+    pay_len = (uint16_t)(12u + rnd(80u));
+    fill_bytes(pay, pay_len);
+    if (rnd(9u) == 0u) {
+        frag = (uint8_t)(ctx->fec_n + 1u + rnd((uint32_t)(255u - ctx->fec_n)));
+    } else {
+        frag = (uint8_t)rnd((uint32_t)ctx->fec_n);
     }
-    if (rnd(32u) == 0u) {
-        size_t slen = pack_session(pkt, pk_rx, sk_tx, ctx->epoch, channel_id, session_key,
-                                   RX_FEC_K, RX_FEC_N, 0xffu);
-        rx_feed(rx, pkt, slen);
+
+    dlen = pack_data(pkt, ctx->session_key, block_idx, frag, pay, pay_len, 0, 0);
+    if (rnd(10u) == 0u && dlen > oipc_wblock_hdr_wire_size() + 1u) {
+        pkt[oipc_wblock_hdr_wire_size() + (size_t)rnd((uint32_t)(dlen - oipc_wblock_hdr_wire_size()))] ^=
+            (uint8_t)(1u + rnd(255u));
     }
-    if (rnd(48u) == 0u) {
-        ctx->epoch++;
-        seed_session_key(ctx->session_key, rnd32() ^ ctx->rounds);
-        size_t slen = pack_session(pkt, pk_rx, sk_tx, ctx->epoch, channel_id, ctx->session_key,
-                                   RX_FEC_K, RX_FEC_N, OIPC_WFB_FEC_VDM_RS);
-        rx_feed(rx, pkt, slen);
-        for (int i = 0; i < 4; i++) {
-            uint8_t pay[16];
-            memset(pay, 0xaa, sizeof pay);
-            size_t dlen = pack_data(pkt, ctx->session_key, ctx->next_block, (uint8_t)i, pay, 16u, 0,
-                                    0);
-            rx_feed(rx, pkt, dlen);
-        }
-    }
+    rx_feed(rx, pkt, dlen);
     if (rnd(12u) == 0u) {
-        uint8_t pay[32];
-        fill_bytes(pay, sizeof pay);
-        uint8_t frag = (uint8_t)(RX_FEC_N + rnd(40u));
-        size_t dlen = pack_data(pkt, session_key, ctx->next_block, frag, pay, 16u, 0, 0);
         rx_feed(rx, pkt, dlen);
     }
-    if (rnd(64u) == 0u) {
-        int fk = 4 + (int)rnd(4u);
-        size_t slen = pack_session(pkt, pk_rx, sk_tx, ctx->epoch, channel_id, session_key, fk,
-                                   RX_FEC_N, OIPC_WFB_FEC_VDM_RS);
-        rx_feed(rx, pkt, slen);
-    }
-    if (rnd(64u) == 0u) {
-        uint8_t pay[32];
-        fill_bytes(pay, sizeof pay);
-        uint64_t big = UINT64_C(1) << 56;
-        size_t dlen = pack_data(pkt, session_key, big, 0, pay, 16u, 0, 0);
-        rx_feed(rx, pkt, dlen);
-    }
-    if (rnd(20u) == 0u && ctx->next_block > 30u) {
-        uint8_t pay[32];
-        fill_bytes(pay, sizeof pay);
-        uint64_t stale = ctx->next_block - (uint64_t)(10u + rnd(20u));
-        size_t dlen = pack_data(pkt, session_key, stale, 0, pay, 16u, 0, 0);
-        rx_feed(rx, pkt, dlen);
-    }
-    if (rnd(8u) == 0u) {
-        uint8_t pay[256];
-        fill_bytes(pay, sizeof pay);
-        uint16_t ps = (uint16_t)(1u + rnd((uint32_t)sizeof pay));
-        uint16_t claim = (uint16_t)(ps + 800u + rnd(800u));
-        size_t dlen =
-            pack_data(pkt, session_key, ctx->next_block, 0, pay, ps, 0, claim);
-        rx_feed(rx, pkt, dlen);
-    }
-    if (rnd(16u) == 0u) {
-        feed_data_block(rx, pkt, session_key, ctx->next_block);
-        ctx->next_block++;
-    }
-    if ((ctx->rounds % 128u) == 127u) {
-        feed_fec_loss_block(rx, pkt, session_key, ctx->next_block, (int)rnd(8u));
-        ctx->next_block++;
-    }
+
     if (rnd(20u) == 0u) {
-        uint8_t pay[48];
-        uint8_t fi = (uint8_t)rnd((uint32_t)RX_FEC_K);
-        fill_bytes(pay, sizeof pay);
-        size_t dlen = pack_data(pkt, session_key, ctx->next_block, fi, pay, 24u, 0, 0);
-        rx_feed(rx, pkt, dlen);
-        rx_feed(rx, pkt, dlen);
+        feed_data_block(rx, pkt, ctx->session_key, block_idx, ctx->fec_k);
     }
-    if (rnd(36u) == 0u) {
-        uint8_t pay[20];
-        fill_bytes(pay, sizeof pay);
-        size_t dlen = pack_data(pkt, session_key, ctx->next_block, 0, pay, 16u, 0, 0);
-        if (dlen > oipc_wblock_hdr_wire_size() + 4u) {
-            pkt[oipc_wblock_hdr_wire_size() + (size_t)rnd((uint32_t)(dlen - oipc_wblock_hdr_wire_size()))] ^=
-                (uint8_t)(1u + rnd(255u));
-        }
+    if ((ctx->rounds % 96u) == 31u) {
+        feed_fec_loss_block(rx, pkt, ctx->session_key, block_idx + 1u, ctx->fec_k, ctx->fec_n,
+                            (int)rnd((uint32_t)ctx->fec_k));
+    }
+    if (rnd(24u) == 0u) {
+        uint16_t claim = (uint16_t)(pay_len + 700u + rnd(700u));
+
+        dlen = pack_data(pkt, ctx->session_key, block_idx, 0, pay, pay_len, 0, claim);
         rx_feed(rx, pkt, dlen);
     }
     if (rnd(48u) == 0u) {
         size_t n = 16u + (size_t)rnd(80u);
+
         fill_bytes(pkt, n);
         pkt[0] = OIPC_WFB_PACKET_DATA;
         rx_feed(rx, pkt, n);
     }
-    if ((ctx->rounds & 0x3fu) == 0u) {
+    if (rnd(64u) == 0u) {
+        ctx->epoch++;
+        seed_session_key(ctx->session_key, rnd32() ^ (uint32_t)ctx->rounds ^ 0xabcdef01u);
+        ctx->fec_k = (uint8_t)(4u + rnd(5u));
+        ctx->fec_n = (uint8_t)(ctx->fec_k + 1u + rnd(4u));
+        {
+            size_t slen = pack_session(pkt, pk_rx, sk_tx, ctx->epoch, channel_id, ctx->session_key,
+                                       ctx->fec_k, ctx->fec_n, OIPC_WFB_FEC_VDM_RS);
+            rx_feed(rx, pkt, slen);
+        }
+        feed_data_block(rx, pkt, ctx->session_key, block_idx + 2u, ctx->fec_k);
+    }
+    if (rnd(40u) == 0u) {
+        size_t slen = pack_session(pkt, pk_rx, sk_tx, ctx->epoch, channel_id + 1u, ctx->session_key,
+                                   ctx->fec_k, ctx->fec_n, OIPC_WFB_FEC_VDM_RS);
+        rx_feed(rx, pkt, slen);
+    }
+    if (rnd(40u) == 0u && ctx->epoch > 1u) {
+        size_t slen = pack_session(pkt, pk_rx, sk_tx, ctx->epoch - 1u, channel_id, ctx->session_key,
+                                   ctx->fec_k, ctx->fec_n, OIPC_WFB_FEC_VDM_RS);
+        rx_feed(rx, pkt, slen);
+    }
+    if (rnd(64u) == 0u) {
+        size_t slen = pack_session(pkt, pk_rx, sk_tx, ctx->epoch, channel_id, ctx->session_key,
+                                   ctx->fec_k, ctx->fec_n, 0xffu);
+        rx_feed(rx, pkt, slen);
+    }
+
+    if ((ctx->rounds & 0x0fu) == 0u) {
         oipc_rx_flush(rx);
     }
     ctx->rounds++;
@@ -749,7 +1066,12 @@ static void assert_fuzz_rx_phase(const oipc_rx_fuzz_hit *before)
     assert(x->data_bad_frag > before->data_bad_frag);
     assert(x->data_emit > before->data_emit);
     assert(x->data_dup_frag > before->data_dup_frag);
+    assert(x->data_ring_gap > before->data_ring_gap);
+    assert(x->data_ring_overflow > before->data_ring_overflow);
+    assert(x->data_ring_evict > before->data_ring_evict);
+    assert(x->flush_timeout > before->flush_timeout);
     assert(x->flush_ring > before->flush_ring);
+    assert(x->session_fec_init >= before->session_fec_init + 2u);
 }
 
 struct rtp_fuzz_ctx {
@@ -811,6 +1133,7 @@ static void scenario_rtp_h264_idr(struct oipc_rtp *rtp)
     uint8_t exp[32];
     size_t el;
 
+    g_au_case = "rtp_h264_idr";
     au_cap_reset();
     size_t n = rtp_pack(pkt, 1, 1000, 1, idr, sizeof idr);
     assert(oipc_rtp_input(rtp, pkt, n) == 0);
@@ -822,6 +1145,7 @@ static void scenario_rtp_h264_idr(struct oipc_rtp *rtp)
 
 static void scenario_rtp_h264_stap(struct oipc_rtp *rtp)
 {
+    g_au_case = "rtp_h264_stap";
     oipc_rtp_reset(rtp);
     static const uint8_t sps[] = {0x67, 0x42, 0x00, 0x1f};
     static const uint8_t pps[] = {0x68, 0xce, 0x38, 0x80};
@@ -868,6 +1192,7 @@ static void scenario_rtp_h264_fu(struct oipc_rtp *rtp)
     static const uint8_t nal[] = {0x65, 0x88, 0xaa, 0xbb, 0xcc};
     size_t el;
 
+    g_au_case = "rtp_h264_fu";
     au_cap_reset();
     oipc_rtp_reset(rtp);
     size_t n0 = rtp_pack(pkt0, 1, 2000, 0, pay0, sizeof pay0);
@@ -887,6 +1212,7 @@ static void scenario_rtp_h265_idr(struct oipc_rtp *h265)
     uint8_t exp[32];
     size_t el;
 
+    g_au_case = "rtp_h265_idr";
     au_cap_reset();
     oipc_rtp_reset(h265);
     size_t n = rtp_pack(pkt, 1, 3000, 1, idr, sizeof idr);
@@ -905,6 +1231,7 @@ static void scenario_rtp_h265_single(struct oipc_rtp *h265)
     uint8_t exp[32];
     size_t el;
 
+    g_au_case = "rtp_h265_single";
     oipc_rtp_reset(h265);
     size_t n_boot = rtp_pack(pkt, 1, 3049, 1, idr_boot, sizeof idr_boot);
     assert(oipc_rtp_input(h265, pkt, n_boot) == 0);
@@ -929,6 +1256,7 @@ static void scenario_rtp_h265_ap(struct oipc_rtp *h265)
     uint8_t exp[64];
     size_t el = 0;
 
+    g_au_case = "rtp_h265_ap";
     oipc_rtp_reset(h265);
     size_t n_boot = rtp_pack(pkt, 1, 3055, 1, idr_boot, sizeof idr_boot);
     assert(oipc_rtp_input(h265, pkt, n_boot) == 0);
@@ -963,6 +1291,7 @@ static void scenario_rtp_h265_fu(struct oipc_rtp *h265)
     static const uint8_t nal[] = {0x26, 0x01, 0xaa, 0xbb, 0xcc};
     size_t el;
 
+    g_au_case = "rtp_h265_fu";
     au_cap_reset();
     oipc_rtp_reset(h265);
     size_t n0 = rtp_pack(pkt0, 1, 3100, 0, pay0, sizeof pay0);
@@ -978,7 +1307,9 @@ static void scenario_rtp_h265_fu(struct oipc_rtp *h265)
 static void scenario_rtp_reorder(struct oipc_rtp *rtp)
 {
     static const uint8_t idr[] = {0x65, 0x88, 0xaa};
-    const uint8_t p[] = {0x41, 0x9a, 0x01};
+    const uint8_t p_seq2[] = {0x41, 0x9a, 0x12};
+    const uint8_t p_seq3[] = {0x41, 0x9a, 0x23};
+    const uint8_t p_seq4[] = {0x41, 0x9a, 0x34};
     uint8_t pkt_key[64];
     uint8_t pkt1[64];
     uint8_t pkt2[64];
@@ -988,24 +1319,84 @@ static void scenario_rtp_reorder(struct oipc_rtp *rtp)
     size_t el_key;
     size_t el_p = 0;
 
+    g_au_case = "rtp_reorder";
     au_cap_reset();
     oipc_rtp_reset(rtp);
     size_t nk = rtp_pack(pkt_key, 1, 4000, 1, idr, sizeof idr);
     assert(oipc_rtp_input(rtp, pkt_key, nk) == 0);
-    size_t n1 = rtp_pack(pkt1, 2, 4010, 0, p, sizeof p);
-    size_t n2 = rtp_pack(pkt2, 4, 4010, 1, p, sizeof p);
-    size_t n0 = rtp_pack(pkt0, 3, 4010, 0, p, sizeof p);
+    size_t n1 = rtp_pack(pkt1, 2, 4010, 0, p_seq2, sizeof p_seq2);
+    size_t n2 = rtp_pack(pkt2, 4, 4010, 1, p_seq4, sizeof p_seq4);
+    size_t n0 = rtp_pack(pkt0, 3, 4010, 0, p_seq3, sizeof p_seq3);
     assert(oipc_rtp_input(rtp, pkt1, n1) == 0);
     assert(oipc_rtp_input(rtp, pkt2, n2) == 0);
     assert(oipc_rtp_input(rtp, pkt0, n0) == 0);
     oipc_rtp_flush(rtp);
     el_key = annexb_append(exp_key, 0, idr, sizeof idr);
-    el_p = annexb_append(exp_p, el_p, p, sizeof p);
-    el_p = annexb_append(exp_p, el_p, p, sizeof p);
-    el_p = annexb_append(exp_p, el_p, p, sizeof p);
+    el_p = annexb_append(exp_p, el_p, p_seq2, sizeof p_seq2);
+    el_p = annexb_append(exp_p, el_p, p_seq3, sizeof p_seq3);
+    el_p = annexb_append(exp_p, el_p, p_seq4, sizeof p_seq4);
     assert(g_au_cap.n == 2);
     au_cap_expect(0, exp_key, el_key, 1);
     au_cap_expect(1, exp_p, el_p, 0);
+}
+
+static void scenario_rtp_reset_keeps_ps(struct oipc_rtp *rtp)
+{
+    static const uint8_t sps[] = {0x67, 0x42, 0x00, 0x1f};
+    static const uint8_t pps[] = {0x68, 0xce, 0x38, 0x80};
+    static const uint8_t idr[] = {0x65, 0x88, 0xaa, 0xbb};
+    uint8_t stap[64];
+    uint8_t pkt[128];
+    uint8_t exp[128];
+    size_t off = 1;
+    size_t el = 0;
+
+    g_au_case = "rtp_reset_keeps_ps";
+    oipc_rtp_reset(rtp);
+    stap[0] = 0x78;
+    stap[off++] = 0;
+    stap[off++] = (uint8_t)sizeof sps;
+    memcpy(stap + off, sps, sizeof sps);
+    off += sizeof sps;
+    stap[off++] = 0;
+    stap[off++] = (uint8_t)sizeof pps;
+    memcpy(stap + off, pps, sizeof pps);
+    off += sizeof pps;
+    stap[off++] = 0;
+    stap[off++] = (uint8_t)sizeof idr;
+    memcpy(stap + off, idr, sizeof idr);
+    off += sizeof idr;
+    {
+        size_t n = rtp_pack(pkt, 11, 5000, 1, stap, off);
+
+        assert(oipc_rtp_input(rtp, pkt, n) == 0);
+    }
+    oipc_rtp_reset(rtp);
+
+    au_cap_reset();
+    {
+        size_t n = rtp_pack(pkt, 12, 5010, 1, idr, sizeof idr);
+
+        assert(oipc_rtp_input(rtp, pkt, n) == 0);
+    }
+    oipc_rtp_flush(rtp);
+    el = annexb_append(exp, el, sps, sizeof sps);
+    el = annexb_append(exp, el, pps, sizeof pps);
+    el = annexb_append(exp, el, idr, sizeof idr);
+    assert(g_au_cap.n == 1);
+    au_cap_expect(0, exp, el, 1);
+}
+
+static struct oipc_rtp *rtp_new(enum oipc_rtp_codec codec)
+{
+    struct oipc_rtp *rtp = oipc_rtp_create(&(struct oipc_rtp_cfg){
+        .codec = codec,
+        .on_access_unit = on_au,
+        .reorder_depth = 64,
+    });
+
+    assert(rtp);
+    return rtp;
 }
 
 static int run_corpus(const char *path)
@@ -1117,9 +1508,13 @@ static void assert_hits(void)
     NEED_X(session_ok);
     NEED_X(session_fec_init);
     NEED_X(data_ring);
+    NEED_X(data_ring_gap);
+    NEED_X(data_ring_overflow);
+    NEED_X(data_ring_evict);
     NEED_X(data_emit);
     NEED_X(data_block_done);
     NEED_X(data_fec_apply);
+    NEED_X(flush_timeout);
 
     NEED_T(input_malformed);
     NEED_T(input_ok);
@@ -1143,7 +1538,7 @@ static void assert_hits(void)
 
 static void run_scripted(const char *keypath, const unsigned char *pk_rx,
                          const unsigned char *sk_tx, const unsigned char *sk_rx,
-                         const unsigned char *pk_tx, struct oipc_rtp *h264, struct oipc_rtp *h265)
+                         const unsigned char *pk_tx)
 {
     unsigned char session_key[OIPC_CRYPTO_AEAD_CHACHA20POLY1305_KEYBYTES];
     const uint32_t rx_ch_valid = oipc_channel_id(0x12u, 0x34u);
@@ -1154,17 +1549,43 @@ static void run_scripted(const char *keypath, const unsigned char *pk_rx,
     fuzz_wire_valid_frame();
     scenario_rx_valid(keypath, rx_ch_valid, pk_rx, sk_tx, sk_rx, pk_tx, session_key);
     scenario_rx_fec_loss(keypath, rx_ch_valid, pk_rx, sk_tx, sk_rx, pk_tx, session_key);
+    scenario_rx_fec_mixed_payload(keypath, rx_ch_valid, pk_rx, sk_tx, sk_rx, pk_tx, session_key);
+    scenario_rx_recovered_oversize_drop(keypath, rx_ch_valid, pk_rx, sk_tx, sk_rx, pk_tx, session_key);
     regression_rx_short_packet_size(keypath, rx_ch_reg, pk_rx, sk_tx, sk_rx, pk_tx, session_key);
 
-    scenario_rtp_h264_idr(h264);
-    scenario_rtp_h264_stap(h264);
-    scenario_rtp_h264_fu(h264);
-    scenario_rtp_h265_idr(h265);
-    scenario_rtp_h265_single(h265);
-    scenario_rtp_h265_ap(h265);
-    scenario_rtp_h265_fu(h265);
-    scenario_rtp_reorder(h264);
-    oipc_rtp_reset(h264);
+    {
+        struct oipc_rtp *h264 = rtp_new(OIPC_RTP_H264);
+
+        scenario_rtp_h264_idr(h264);
+        scenario_rtp_h264_stap(h264);
+        oipc_rtp_destroy(h264);
+
+        h264 = rtp_new(OIPC_RTP_H264);
+        scenario_rtp_h264_fu(h264);
+        scenario_rtp_reorder(h264);
+        scenario_rtp_reset_keeps_ps(h264);
+        oipc_rtp_destroy(h264);
+    }
+    {
+        struct oipc_rtp *h265 = rtp_new(OIPC_RTP_H265);
+        scenario_rtp_h265_idr(h265);
+        oipc_rtp_destroy(h265);
+    }
+    {
+        struct oipc_rtp *h265 = rtp_new(OIPC_RTP_H265);
+        scenario_rtp_h265_single(h265);
+        oipc_rtp_destroy(h265);
+    }
+    {
+        struct oipc_rtp *h265 = rtp_new(OIPC_RTP_H265);
+        scenario_rtp_h265_ap(h265);
+        oipc_rtp_destroy(h265);
+    }
+    {
+        struct oipc_rtp *h265 = rtp_new(OIPC_RTP_H265);
+        scenario_rtp_h265_fu(h265);
+        oipc_rtp_destroy(h265);
+    }
 }
 
 static void run_fuzz_seed(uint32_t seed, unsigned rounds, const char *keypath, uint32_t rx_ch_fuzz,
@@ -1181,24 +1602,29 @@ static void run_fuzz_seed(uint32_t seed, unsigned rounds, const char *keypath, u
     assert(write_keypair_file(keypath, sk_rx, pk_tx) == 0);
     oipc_rx *rx_fuzz = oipc_rx_create(keypath, 0, rx_ch_fuzz, "127.0.0.1", 15603);
     assert(rx_fuzz);
-    oipc_rx_set_block_timeout(rx_fuzz, 0);
+    oipc_rx_set_block_timeout(rx_fuzz, 3);
 
     uint8_t fuzz_pkt[OIPC_FUZZ_MAX_PKT];
+    uint8_t oversize_pkt[OIPC_FUZZ_MAX_PKT + 64u];
     struct fuzz_rx_ctx fuzz_ctx;
     memset(&fuzz_ctx, 0, sizeof fuzz_ctx);
     fuzz_ctx.next_block = 100 + (uint64_t)(seed & 0xffu);
     fuzz_ctx.epoch = 1;
+    fuzz_ctx.fec_k = RX_FEC_K;
+    fuzz_ctx.fec_n = RX_FEC_N;
     memcpy(fuzz_ctx.session_key, session_key, sizeof fuzz_ctx.session_key);
 
     rx_feed(rx_fuzz, fuzz_pkt, 0);
-    rx_feed(rx_fuzz, fuzz_pkt, (size_t)OIPC_FUZZ_MAX_PKT + 64u);
+    memset(oversize_pkt, 0x5a, sizeof oversize_pkt);
+    rx_feed(rx_fuzz, oversize_pkt, sizeof oversize_pkt);
     fuzz_pkt[0] = OIPC_WFB_PACKET_SESSION;
     fill_bytes(fuzz_pkt + 1, 80);
     rx_feed(rx_fuzz, fuzz_pkt, 90);
     size_t fuzz_slen =
         pack_session(fuzz_pkt, pk_rx, sk_tx, fuzz_ctx.epoch, rx_ch_fuzz, fuzz_ctx.session_key,
-                     RX_FEC_K, RX_FEC_N, OIPC_WFB_FEC_VDM_RS);
+                     fuzz_ctx.fec_k, fuzz_ctx.fec_n, OIPC_WFB_FEC_VDM_RS);
     rx_feed(rx_fuzz, fuzz_pkt, fuzz_slen);
+    script_rx_fuzz_deep_paths(rx_fuzz, &fuzz_ctx, fuzz_pkt, pk_rx, sk_tx, rx_ch_fuzz);
 
     oipc_rtp_reset(h264);
     oipc_rtp_reset(h265);
@@ -1263,7 +1689,7 @@ int main(int argc, char **argv)
 
     g_au_sink = 0;
     oipc_fuzz_hit_reset();
-    run_scripted(keypath, pk_rx, sk_tx, sk_rx, pk_tx, h264, h265);
+    run_scripted(keypath, pk_rx, sk_tx, sk_rx, pk_tx);
 
     static const uint32_t seeds[SEEDS] = {0x9e3779b9u, 0xc0ffee00u, 0x243f6a88u};
     for (int s = 0; s < SEEDS; s++) {

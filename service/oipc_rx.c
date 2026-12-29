@@ -318,6 +318,7 @@ static int rx_ring_push(oipc_rx *rx)
         oipc_rx_ring_item *front = &rx->rx_ring[rx->rx_ring_front];
         int f_idx;
 
+        RX_HIT(data_ring_evict);
         for (f_idx = front->fragment_to_send_idx; f_idx < rx->fec_k; f_idx++) {
             if (front->fragment_map[f_idx]) {
                 emit_fec_fragment(rx, rx->rx_ring_front, f_idx);
@@ -356,8 +357,12 @@ static int get_block_ring_idx(oipc_rx *rx, uint64_t block_idx)
         uint64_t ts = time_ms();
         int n;
 
+        if (gap > 1u) {
+            RX_HIT(data_ring_gap);
+        }
         if (gap > (uint64_t)OIPC_RX_RING_SIZE) {
             /* fragments lost past ring */
+            RX_HIT(data_ring_overflow);
         }
         rx->last_known_block = block_idx;
         for (n = 0; n < new_blocks; n++) {
@@ -427,14 +432,24 @@ static void process_data_packet(oipc_rx *rx, const uint8_t *buf, size_t size, co
         return;
     }
 
-    if (decrypted_len < oipc_wpacket_hdr_wire_size() || decrypted_len > OIPC_MAX_FEC_PAYLOAD) {
+    if (decrypted_len == 0 || decrypted_len > OIPC_MAX_FEC_PAYLOAD) {
         RX_HIT(data_bad_plain);
         return;
     }
 
-    {
+    block_idx = block_hdr.data_nonce >> 8;
+    fragment_idx = (uint8_t)(block_hdr.data_nonce & 0xffu);
+    if (block_idx > OIPC_MAX_BLOCK_IDX || fragment_idx >= (uint8_t)rx->fec_n) {
+        RX_HIT(data_bad_frag);
+        return;
+    }
+    if (fragment_idx < (uint8_t)rx->fec_k) {
         oipc_wpacket_hdr wph;
 
+        if (decrypted_len < oipc_wpacket_hdr_wire_size()) {
+            RX_HIT(data_bad_plain);
+            return;
+        }
         st = oipc_wpacket_hdr_decode(decrypted, (size_t)decrypted_len, &wph);
         if (st != OIPC_WIRE_OK) {
             RX_HIT(data_bad_plain);
@@ -446,13 +461,6 @@ static void process_data_packet(oipc_rx *rx, const uint8_t *buf, size_t size, co
             RX_HIT(data_bad_plain);
             return;
         }
-    }
-
-    block_idx = block_hdr.data_nonce >> 8;
-    fragment_idx = (uint8_t)(block_hdr.data_nonce & 0xffu);
-    if (block_idx > OIPC_MAX_BLOCK_IDX || fragment_idx >= (uint8_t)rx->fec_n) {
-        RX_HIT(data_bad_frag);
-        return;
     }
 
     ring_idx = get_block_ring_idx(rx, block_idx);

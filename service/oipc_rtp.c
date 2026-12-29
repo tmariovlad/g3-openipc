@@ -1005,7 +1005,6 @@ void oipc_rtp_reset(struct oipc_rtp *rtp)
     rtp->fu_active = 0;
     rtp->pending_gap = 0;
     rtp->ts_span_gap = 0;
-    memset(rtp->ps_slot_len, 0, sizeof rtp->ps_slot_len);
     restart_probe_clear(rtp);
 }
 

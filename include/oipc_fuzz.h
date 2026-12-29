@@ -41,6 +41,9 @@ typedef struct {
     unsigned data_bad_frag;
     unsigned data_dup_frag;
     unsigned data_ring;
+    unsigned data_ring_gap;
+    unsigned data_ring_overflow;
+    unsigned data_ring_evict;
     unsigned data_emit;
     unsigned data_fec_apply;
     unsigned data_block_done;
