@@ -10,6 +10,10 @@
 5. Keep GPL-2.0 code (devourer) in its own program; never link it with AGPL or
    GPL-3.0 code.
 6. Never weaken or delete a test to make a run pass.
+7. Never copy code from Falcon-FPV, including the `third_party/falcon-link`
+   directory inside Tinkerglass-Mod-Falcon: it is GPL-2.0.
+8. Never commit firmware. devourer and its firmware are fetched at build time.
+9. Never push a `v*` tag or add the `tinkerglass-mod` repository topic.
 
 ## Layout
 
@@ -17,6 +21,8 @@
 |---|---|
 | `mod.json` | Schema 3 tinkerglass manifest |
 | `service/` | Programs that run on the goggles |
+| `usb/` | USB adapter radio source, GPL-2.0-or-later, separate program |
+| `tools/` | Test vector generator and the goggles USB probe |
 | `test/` | Host tests; `host-tests.sh` runs every `test/lane-*.sh` |
 | `third_party/wfb-ng/` | Part of wfb-ng at commit 1e7f0bd, unmodified, GPL-3.0 |
 
