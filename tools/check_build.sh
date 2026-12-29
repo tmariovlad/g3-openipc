@@ -70,17 +70,11 @@ assert "oipc_usb" not in bins, (
 )
 assert "oipc_onboard" not in bins, "oipc_onboard must not be declared until service/oipc_onboard.c is on main"
 
-if "oipc_usb" in bins:
-    for src in bins["oipc_usb"]["src"]:
-        if "*" in src:
-            continue
-        assert src.startswith("usb/"), f"oipc_usb source must be under usb/: {src}"
-else:
-    mod_dir = os.path.dirname(mod_path)
-    for rel in ("usb/oipc_usb.cpp", "usb/oipc_usb_devourer.cpp"):
-        assert os.path.isfile(os.path.join(mod_dir, rel)), (
-            rel + " must exist while oipc_usb is undeclared in build.bins"
-        )
+mod_dir = os.path.dirname(mod_path)
+for rel in ("usb/oipc_usb.cpp", "usb/oipc_usb_devourer.cpp"):
+    assert os.path.isfile(os.path.join(mod_dir, rel)), (
+        rel + " must exist while oipc_usb is undeclared in build.bins"
+    )
 
 desc = mod.get("description", "")
 assert re.search(

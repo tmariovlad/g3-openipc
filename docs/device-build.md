@@ -1,7 +1,10 @@
 # Device build (tinkerglass NDK)
 
-This mod’s `mod.json` declares every runtime binary. Host tests prove the C sources and manifest;
-goggles binaries need the Android NDK via `./tg dev pack` (tinkerglass SDK pinned in CI).
+This mod’s `mod.json` declares the C NDK programs (`openipc_info`, `oipc_session`, `oipc_rx`,
+`oipc_view`). `oipc_usb` (USB adapter source under `usb/`) and any future onboard source are
+deliberately not in `build.bins` until the builder supports them (below). Host tests compile, link,
+and exercise the C stack and manifest on the build host; goggles binaries need the Android NDK via
+`./tg dev pack` (tinkerglass SDK pinned in CI).
 
 ## What tinkerglass eb2565f9 can do today
 

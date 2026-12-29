@@ -34,16 +34,10 @@ def main() -> int:
         "oipc_usb must stay out of build.bins until tinkerglass supports C++/fetch (see docs/device-build.md)"
     )
 
-    if "oipc_usb" in bins:
-        for src in bins["oipc_usb"]["src"]:
-            if "*" in src:
-                continue
-            assert src.startswith("usb/"), f"oipc_usb source must live under usb/: {src}"
-    else:
-        for rel in ("usb/oipc_usb.cpp", "usb/oipc_usb_devourer.cpp"):
-            assert os.path.isfile(os.path.join(root, rel)), (
-                f"{rel} must exist while oipc_usb is undeclared in build.bins"
-            )
+    for rel in ("usb/oipc_usb.cpp", "usb/oipc_usb_devourer.cpp"):
+        assert os.path.isfile(os.path.join(root, rel)), (
+            f"{rel} must exist while oipc_usb is undeclared in build.bins"
+        )
 
     wf = os.path.join(root, ".github/workflows/ci.yml")
     if os.path.isfile(wf):
