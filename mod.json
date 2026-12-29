@@ -9,7 +9,7 @@
   "name": "OpenIPC",
   "version": "0.1.0",
   "summary": "Receive OpenIPC (wfb-ng) video on DJI Goggles 3 with a USB Wi-Fi adapter.",
-  "description": "Work in progress. Skeleton only: it receives nothing yet. The plan is a receive only wfb-ng link with an RTL8812EU adapter on the goggles' USB port.",
+  "description": "Work in progress. Host tests compile the C binaries in build.bins; the C++ USB program (oipc_usb) is host-tested only against stubs and is not built for the goggles. oipc_usb is not in build.bins because stock tinkerglass cannot produce it yet. The onboard radio code is ported in service/onboard/ and tested on the host only; there is no oipc_onboard program yet. When both exist, they will feed one wfb-ng decryptor (oipc_rx) and RTP player (oipc_view).",
   "authors": [
     {
       "name": "wdunn001",
@@ -26,6 +26,19 @@
     "alpha receive path skeleton; openipc_info reports version, oipc_session supervises radio and rx"
   ],
   "build": {
+    "fetch": {
+      "devourer": {
+        "url": "https://github.com/OpenIPC/devourer",
+        "commit": "8bb97044b9d59fd167ec3f3cd0c84fd76f72b816",
+        "license": "GPL-2.0-only"
+      },
+      "libusb": {
+        "url": "https://github.com/libusb/libusb",
+        "commit": "d52e355daa09f17ce64819122cb067b8a2ee0d4b",
+        "tag": "v1.0.27",
+        "license": "LGPL-2.1-or-later"
+      }
+    },
     "bins": {
       "openipc_info": {
         "src": ["service/openipc_info.c"],
@@ -34,6 +47,37 @@
       "oipc_session": {
         "src": ["service/oipc_session.c", "service/oipc_settings.c", "service/oipc_wire.c"],
         "include": ["include"]
+      },
+      "oipc_rx": {
+        "src": [
+          "service/oipc_rx.c",
+          "service/oipc_crypto.c",
+          "service/oipc_randombytes_stub.c",
+          "service/oipc_wire.c",
+          "third_party/wfb-ng/src/zfex.c",
+          "third_party/tweetnacl/tweetnacl.c"
+        ],
+        "include": ["include", "third_party/wfb-ng/src", "third_party/tweetnacl"],
+        "cflags": [
+          "-Wno-sign-compare",
+          "-DZFEX_UNROLL_ADDMUL_SIMD=8",
+          "-DZFEX_USE_INTEL_SSSE3",
+          "-DZFEX_USE_ARM_NEON",
+          "-DZFEX_INLINE_ADDMUL",
+          "-DZFEX_INLINE_ADDMUL_SIMD"
+        ]
+      },
+      "oipc_view": {
+        "src": [
+          "service/oipc_view.c",
+          "service/oipc_video.c",
+          "service/oipc_rtp.c",
+          "service/video_out.c",
+          "service/panel_out.c",
+          "service/fpvos_enlarge.c"
+        ],
+        "include": ["include"],
+        "libs": ["dl", "m"]
       }
     }
   },
