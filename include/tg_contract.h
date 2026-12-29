@@ -1,0 +1,14 @@
+/*
+ * Minimal tinkerglass run-path constants for video_out gui_hide lease.
+ * Full contract is generated in the tinkerglass device SDK (tg_contract.h).
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+#ifndef TG_CONTRACT_H
+#define TG_CONTRACT_H
+
+#define TG_PATH_RUN "/data/tinkerglass/run"
+#define TG_FILE_GUI_HIDE "display/gui_hide"
+#define TG_FILE_GUI_HIDDEN "display/gui_hidden"
+
+#endif
