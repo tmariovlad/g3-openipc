@@ -20,12 +20,15 @@
   "maturity": "alpha",
   "default": false,
   "capabilities": [
-    "none yet: the only program prints the mod version"
+    "alpha receive path skeleton; openipc_info reports version, oipc_session supervises radio and rx"
   ],
   "build": {
     "bins": {
       "openipc_info": {
         "src": ["service/openipc_info.c"]
+      },
+      "oipc_session": {
+        "src": ["service/oipc_session.c", "service/oipc_wire.c"]
       }
     }
   }
