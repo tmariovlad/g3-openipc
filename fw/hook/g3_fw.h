@@ -38,7 +38,6 @@
 #define TG_TUNE_STOCK                { 0x00040a00u, 0x08560001u, 0x00000005u, 0x00040a00u, 0x00050856u }
 
 /* ---- L1C code: two branches of the search that end its listening, and the call that halves the receivers at 20 MHz ---- */
-#define TG_SEARCH_HOLD               1
 #define TG_SEARCH_BR                 0x7302a690u
 #define TG_SEARCH_STOCK              0xe027e146u
 #define TG_SEARCH_HOLD_WORD          0xe11ae11bu   /* both to the search's own "keep listening" exit */
@@ -46,9 +45,7 @@
 #define TG_SEARCH_RX_COUNT_STOCK     0xfe1ff7fbu   /* bl limit */
 #define TG_SEARCH_RX_COUNT_ALL       0xbf004608u   /* mov r0, r1; nop */
 
-/* ---- The receivers: the calibration L1C keeps for each of the four, and their millisecond counter and power meter ---- */
-#define TG_CAL_MODE_G2               0x7120ec30u
-#define TG_CAL_RESULT_G2             0x73194b30u
+/* ---- The four receivers: a millisecond counter that runs while one is on, and its power meter; 0x1000 apart ---- */
 #define TG_RXDFE_TICKS_BASE          0x520410b8u
 #define TG_RXDFE_POWER_BASE          0x52041038u
 
@@ -65,12 +62,7 @@
  *    - Door 2: stock L1C @ 0x71015d44 (`bic #8` 0x0008f020 -> `orr #8` 0x0008f040) sets RXDFE
  *      descriptor +0x18 bit 3 to bypass the +/-9.5 MHz LTE Channel FIR (+38.8 dB at +/-11.72 MHz)
  *      while preserving the /8 Half-Band Decimators.
- * 2. Native RXDFE hardware 27.000 MS/s fractional resampler:
- *    - stock L1C @ 0x71015dbc holds the bw=5 target sample rate literal (stock 30720000 Hz, bracketed
- *      by 61440000 at 0x71015db8 and 15360000 at 0x71015dc0). Writing 27000000 makes L1C program
- *      RXDFE_STEP = 0x2497b425 (247 MHz / 8 / 27 MHz * 2^29) for exact 27.000 MS/s straight out of
- *      hardware at 0% CP/AP resampling cost.
- * 3. Hardware RXDFE +500 kHz NCO:
+ * 2. Hardware RXDFE +500 kHz NCO:
  *    - stock L1C @ 0x71016862..0x71016869 computes desc[+0x74] (NCO step). Replacing the 8-byte
  *      bl; bl with `movw r0, #lo; movt r0, #hi` shifts Sparrow2's X.5 MHz Band 4 LO grid onto
  *      exact integer-MHz channels (f_NCO = f_ADC = 247.000 MHz -> +500 kHz = 0x0084a9fa). */
@@ -82,9 +74,6 @@
 #define L1C_CHFIR_ADDR        0x71015d44u
 #define L1C_CHFIR_ON          0x0008f020u  /* bic.w r0, r0, #8 */
 #define L1C_CHFIR_BYPASS      0x0008f040u  /* orr.w r0, r0, #8 */
-#define L1C_RESAMP_BW5_ADDR   0x71015dbcu
-#define L1C_RESAMP_BW5_STOCK  30720000u
-#define L1C_RESAMP_BW5_27M    27000000u
 #define L1C_NCO_PATCH_ADDR    0x71016862u
 #define AFE_PLL_FBDIV_REG     0x48058120u  /* stock 0x25 -> N=38 -> f_ADC = 52*38/8 = 247.000 MHz */
 #define L1C_LPF_ANCHOR0_ADDR     0x710129bcu
@@ -94,8 +83,6 @@
 #define L1C_LPF_SKIP_HI          0xf8b1u
 #define L1C_LPF_SKIP_ON          0x2000u
 #define L1C_LPF_SKIP_OFF         0x2001u
-#define L1C_RESAMP_ANCHOR0_ADDR  0x71015db8u
-#define L1C_RESAMP_ANCHOR1_ADDR  0x71015dc0u
 #define L1C_NCO_ANCHOR0_ADDR     0x7101685cu
 #define L1C_NCO_ANCHOR0          0x4628221fu
 #define L1C_NCO_ANCHOR1_ADDR     0x7101686au
@@ -104,19 +91,12 @@
 #define L1C_NCO_ANCHOR2          0x67a06c70u
 #define L1C_NCO_STOCK            { 0xf02fu, 0xff2bu, 0xf02fu, 0xfbd1u }   /* the two calls */
 
-/* ---- Never written: the transmit front end, and the registers that release the other cores from reset ---- */
-#define G3_TX_FIRST           0x52080000u
-#define G3_TX_END             0x520a0000u
-#define G3_CORE_REL_FIRST     0x50013150u
-#define G3_CORE_REL_END       0x50013160u
-
-/* ---- Where the capture engine's registers may lie ---- */
-#define G3_DUMP_FIRST         0x50000000u
-#define G3_DUMP_LAST          0x53000000u
-
 /* ---- Never written for a request (write_rule.h): everything the transmitter and its power amplifiers hang on ----
  * Origin: fw/ant4w/hook/l1c/rfic.c of the project above, and dsp/m7/l1c/ and docs/tx_power_and_cal.md of
  * https://github.com/bkleiner/tinkerglass-mod-fpvos at commit 544bb5f. */
+/* The registers that release the other cores from reset */
+#define G3_CORE_REL_FIRST     0x50013150u
+#define G3_CORE_REL_END       0x50013160u
 /* The pads: whether the amplifiers' pins (0x400050d0..0x400051dc) are the radio's at all */
 #define G3_PADS_FIRST         0x40005000u
 #define G3_PADS_END           0x40006000u
@@ -156,8 +136,6 @@
 #define G3_L1C_RASR           0x13080027u   /* 1 MiB, the same */
 #define G3_RING_WIN_BASE      0x73200000u
 #define TG_RING_MPU_RASR      0x130b8729u   /* 2 MiB, write-back, without its parts 0, 1, 2 and 7: 0x732c0000..0x733bffff */
-#define G3_OUT_WIN_BASE       0x61180000u
-#define G3_OUT_WIN_RASR       0x13029f25u   /* 512 KiB, write-through, only its parts 5 and 6 */
 
 /* ---- The USB driver's pool of transfer buffers, and unused boot loader RAM for bigger ones ---- */
 #define USB_POOL        0x61021bb8u
@@ -168,6 +146,5 @@
 #define USB_BIG_BASE    0x61100000u     /* 0x61100000..0x6117ffff: zero and untouched under load */
 #define USB_BIG_CAP     0x8000u
 #define USB_NODE_FIRST  0x61000000u     /* the driver's nodes lie from here up to USB_BIG_BASE */
-#define HOOK_FAST_NOTE  0x6117fff4u     /* the word behind them where the hook notes its own fast buffer */
 
 #endif /* OIPC_G3_FW_H */

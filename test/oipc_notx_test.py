@@ -24,10 +24,9 @@ BANNED = re.compile(
     r"\bwrite_shm\b|CMD_WRITE_SHM|CMD_WRSHM|CMD_TX_|"
     r"\b(?:pcap_inject|pcap_sendpacket|send_packet|AF_PACKET|PF_PACKET)\b", re.I)
 
-# First and last address, and what is there. The transmitter's block starts at 0x52080000; that address alone is let through
-# because it is also the lower bound of a rule that refuses writes to the block.
+# First and last address, and what is there.
 REGISTERS = (
-    (0x52080001, 0x5209ffff, "digital transmit front end"),
+    (0x52080000, 0x5209ffff, "digital transmit front end"),
     (0x480580a0, 0x480580af, "clock gates of the transmit DACs"),
     (0x48059400, 0x480597ff, "transmit DACs"),
     (0x5200c814, 0x5200c814, "amplifier switches"),

@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+/* The hook as it is, on a simulated radio (radio_sim.h): requests in, answers and the registers looked at. */
+#include "radio_sim.h"
+
+uint32_t __bss_end;             /* named by the hook's start function, which is not called here */
+#include "hook.c"
+
+static int bad;
+static const char *now;
+#define CHECK(c, ...) do { if (!(c)) { printf("FAIL %s, line %d: %s: ", now, __LINE__, #c); printf(__VA_ARGS__); printf("\n"); bad++; } } while (0)
+
+static uint8_t  rq_buf[8192];
+static uint32_t rq_len[32], rq_n, rq_at;
+
+static void radio(const char *what)
+{
+    now = what;
+    sim_start(2284u);
+    rq_n = rq_at = 0u;
+    /* the hook's own memory, as its start function clears it */
+    g_usb_wide = 0u; g_pk_rf_cfg = 0u; g_pk_armed = 0u; g_pk_ant = 0u; g_pk_peak = 0u; g_pk_rd = 0u; g_pk_shift = 0u; g_pk_seq = 0u;
+    g_rx_on = g_rx_asked = g_win_old = 0u;
+    memset(&g_win, 0, sizeof(g_win)); memset(&g_pk_gw, 0, sizeof(g_pk_gw)); memset(&g_pk_pwr, 0, sizeof(g_pk_pwr));
+}
+
+static void ask(uint32_t cmd, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, const uint32_t *more, uint32_t words)
+{
+    const uint32_t h[6] = { ODJI_MAGIC, cmd, a0, a1, a2, a3 };
+    memcpy(rq_buf + rq_at, h, sizeof(h));
+    if (words) memcpy(rq_buf + rq_at + sizeof(h), more, words * 4u);
+    rq_len[rq_n++] = (uint32_t)sizeof(h) + words * 4u;
+    rq_at += (uint32_t)sizeof(h) + words * 4u;
+}
+
+static void run(void)
+{
+    sim.req = rq_buf; sim.req_len = rq_len; sim.req_n = rq_n; sim.req_i = 0u;
+    sim.out_len = 0u;
+    if (!setjmp(sim.done)) odji_sdr_task(NULL);
+    rq_n = rq_at = 0u;
+}
+
+/* the answer at *at, and past it with its payload */
+static struct odji_rsp answer(size_t *at, uint32_t cmd)
+{
+    struct odji_rsp r = { 0u, 0u, 0u, 0u };
+    CHECK(*at + sizeof(r) <= sim.out_len, "no answer");
+    if (*at + sizeof(r) > sim.out_len) return r;
+    memcpy(&r, sim.out + *at, sizeof(r));
+    CHECK(r.magic == ODJI_MAGIC && r.cmd == cmd, "magic %08x command %u", (unsigned)r.magic, (unsigned)r.cmd);
+    *at += sizeof(r) + r.len;
+    return r;
+}
+
+static uint32_t word(size_t at) { uint32_t v = 0u; if (at + 4u <= sim.out_len) memcpy(&v, sim.out + at, 4); return v; }
+
+/* No register was even looked at that the rule refuses, but for those a receiver needs: the capture engine's, the power
+ * meters, the converter clock, and the two of a ping. (Reading is harmless; this shows that nothing else is near.) */
+static void registers_ok(void)
+{
+    for (uint32_t i = 0; i < sim.regs; i++) {
+        const uint32_t a = sim.reg_addr[i];
+        const int known = (a >= sim.base && a <= sim.base + 0x5cu) || a == AFE_PLL_FBDIV_REG || a == G3_PING_REG0 || a == G3_PING_REG1 ||
+                          ((a & 0xffff0fffu) == (TG_RXDFE_TICKS_BASE & 0xffff0fffu)) || ((a & 0xffff0fffu) == (TG_RXDFE_POWER_BASE & 0xffff0fffu));
+        CHECK(known || !is_write_forbidden(a), "register 0x%08x", (unsigned)a);
+    }
+    CHECK(*sim_reg(AFE_PLL_FBDIV_REG) == 0x25u, "the converter clock was changed");
+}
+
+/* Follow a stream: every sample against the one the radio made at that time. Returns the samples it said were missing. */
+static uint64_t next_k;
+static uint32_t stream(size_t at, const struct odji_rsp *r, uint32_t frames, struct iqp_stats *st)
+{
+    const uint32_t n = r->status & 0xffffu, bytes = (r->len - (uint32_t)sizeof(*st)) / frames;
+    uint32_t missing = 0u, wrong = 0u, paused = 0u;
+    CHECK(((r->status >> 16) & 0xffu) == IQP_FMT_IQ88_30M, "status %08x", (unsigned)r->status);
+    CHECK(n * 2u + 16u == bytes && bytes % 1024u == 0u, "%u samples in %u bytes", (unsigned)n, (unsigned)bytes);
+    CHECK(at + r->len == sim.out_len || at + r->len < sim.out_len, "cut short");
+    if (at + r->len > sim.out_len) return 0u;
+    for (uint32_t f = 0; f < frames; f++) {
+        struct iqp_frame_hdr h;
+        const uint8_t *const p = sim.out + at + (size_t)f * bytes;
+        memcpy(&h, p, sizeof(h));
+        CHECK(h.magic == IQP_MAGIC && (h.fmt & 0x7fu) == IQP_FMT_IQ88_30M && h.n <= n && h.shift <= 8u, "frame %u", (unsigned)f);
+        next_k += h.lost; missing += h.lost;
+        if (h.fmt & IQP_FMT_PAUSE) paused++;
+        for (uint32_t k = 0; k < h.n && k < n; k++, next_k++) {
+            const uint32_t w = sim_sample(next_k), v = iqp_b88_sat(w, h.shift);
+            if (v != ((uint32_t)p[16u + 2u * k] | (uint32_t)p[17u + 2u * k] << 8)) wrong++;
+        }
+    }
+    CHECK(wrong == 0u, "%u samples are not the radio's", (unsigned)wrong);
+    memcpy(st, sim.out + at + (size_t)frames * bytes, sizeof(*st));
+    CHECK(st->magic == IQP_STATS_MAGIC && st->frames == frames, "trailer: magic %08x frames %u", (unsigned)st->magic, (unsigned)st->frames);
+    CHECK(st->lost + st->paused == missing && (st->paused != 0u) == (paused != 0u), "trailer: lost %u paused %u, frames say %u",
+          (unsigned)st->lost, (unsigned)st->paused, (unsigned)missing);
+    for (unsigned i = 0; i < 6; i++) CHECK(st->unused[i] == 0u, "trailer, word %u", i);
+    return missing;
+}
+
+#define F20 0x30200529u
+
+static void ping_and_memory(void)
+{
+    radio("ping");
+    ask(CMD_PING, 0, 0, 0, 0, NULL, 0);
+    ask(99u, 0, 0, 0, 0, NULL, 0);
+    ask(37u, 0, 0, 0, 0, NULL, 0);          /* the signal processor's requests of the original are unknown here */
+    *sim_ram(0x73001000u) = 0x12345678u;
+    ask(CMD_READ_MEM, 0x73001000u, 4u, 0, 0, NULL, 0);
+    run();
+    size_t at = 0;
+    struct odji_rsp r = answer(&at, CMD_PING);
+    CHECK(r.status == OIPC_HOOK_PROTO && r.len == 32u, "status %08x", (unsigned)r.status);
+    CHECK(word(16u + 24u) == 0x50020000u && word(16u + 28u) == 1u, "base %08x, wide %u", (unsigned)word(40u), (unsigned)word(44u));
+    CHECK(answer(&at, 99u).status == 0xdead0001u, "unknown");
+    CHECK(answer(&at, 37u).status == 0xdead0001u, "unknown");
+    r = answer(&at, CMD_READ_MEM);
+    CHECK(r.status == 0u && r.len == 4u && word(at - 4u) == 0x12345678u, "read");
+    registers_ok();
+}
+
+static void writes(void)
+{
+    radio("batch write");
+    static const uint32_t no[] = { 0x5200c814u, 0x5200c817u, 0x52000800u, 0x5200d000u, 0x52009000u, 0x52080000u, 0x480580a0u, 0x400050d0u, 0x50013150u };
+    enum { N = sizeof(no) / sizeof(no[0]) };
+    static uint32_t kv[2 * 65];
+    kv[0] = 0x71277468u; kv[1] = 0x11u;
+    kv[2] = 0x7127746fu; kv[3] = 0x22u;
+    for (unsigned i = 0; i < N; i++) { kv[2 * i + 4] = no[i]; kv[2 * i + 5] = 0xffffffffu; }
+    for (unsigned i = N + 2; i < 65; i++) { kv[2 * i] = 0x73001000u + 4u * i; kv[2 * i + 1] = i; }
+    ask(CMD_W32_BATCH, N + 2u, 0, 0, 0, kv, 2u * (N + 2u));
+    ask(CMD_W32_BATCH, 3u, 0, 0, 0, kv, 4u);         /* announces more than it brings: nothing is written */
+    ask(CMD_W32_BATCH, 64u, 0, 0, 0, kv, 128u);
+    ask(CMD_W32_BATCH, 65u, 0, 0, 0, kv, 130u);
+    run();
+    size_t at = 0;
+    CHECK(answer(&at, CMD_W32_BATCH).status == 2u, "only the two that are allowed");
+    CHECK(answer(&at, CMD_W32_BATCH).status == 0u, "short");
+    CHECK(answer(&at, CMD_W32_BATCH).status == 64u - N, "the most a request may bring");
+    CHECK(answer(&at, CMD_W32_BATCH).status == 0u, "one more");
+    CHECK(*sim_ram(0x71277468u) == 0x11u && *sim_ram(0x7127746cu) == 0x22u, "written");
+    for (unsigned i = 0; i < N; i++) CHECK(!sim_touched(no[i] & ~3u), "0x%08x", (unsigned)no[i]);
+}
+
+/* the pointer to the capture engine lies in memory a batch write reaches: aimed at the amplifiers it is not followed */
+static void pointer(void)
+{
+    static const uint32_t to[] = { 0x5200c000u, 0x5200d000u, 0x52080000u, 0x48059000u, 0x50013000u, 0x40005000u, 0x50020010u, 0u };
+    for (unsigned i = 0; i < sizeof(to) / sizeof(to[0]); i++) {
+        radio("capture engine's address");
+        const uint32_t kv[2] = { TG_RADIO_L1C_DUMP_BASE_PTR, to[i] };
+        ask(CMD_W32_BATCH, 1u, 0, 0, 0, kv, 2u);
+        ask(CMD_PING, 0, 0, 0, 0, NULL, 0);
+        ask(CMD_IQ_STREAM_PACKED, 2u, 4u, 0u, F20, NULL, 0);
+        run();
+        size_t at = 0;
+        CHECK(answer(&at, CMD_W32_BATCH).status == 1u, "write");
+        const size_t p = at;
+        (void)answer(&at, CMD_PING);
+        CHECK(word(p + 40u) == 0x50020000u, "0x%08x was followed", (unsigned)to[i]);
+        const struct odji_rsp r = answer(&at, CMD_IQ_STREAM_PACKED);
+        CHECK(r.len == 2u * 31744u + 96u, "no stream");
+        registers_ok();
+    }
+    radio("the other window");
+    sim.base = 0x52040000u; *sim_ram(TG_RADIO_L1C_DUMP_BASE_PTR) = sim.base;
+    ask(CMD_IQ_STREAM_PACKED, 4u, 4u, 0u, F20, NULL, 0);
+    run();
+    size_t at = 0; struct iqp_stats st; next_k = 0u;
+    const struct odji_rsp r = answer(&at, CMD_IQ_STREAM_PACKED);
+    (void)stream(sizeof(r), &r, 4u, &st);
+}
+
+static void plain_stream(void)
+{
+    radio("stream");
+    ask(CMD_IQ_STREAM_PACKED, 64u, 2u, 15864u, F20, NULL, 0);
+    run();
+    size_t at = 0; struct iqp_stats st;
+    const struct odji_rsp r = answer(&at, CMD_IQ_STREAM_PACKED);
+    CHECK(r.status == (15864u | 12u << 16) && r.len == 64u * 31744u + 96u && at == sim.out_len, "status %08x len %u", (unsigned)r.status, (unsigned)r.len);
+    next_k = 0u;
+    CHECK(stream(sizeof(r), &r, 64u, &st) == 0u, "samples lost");
+    CHECK(st.samples == 64u * 15864u && st.pauses == 0u && (st.ccr >> 16 & 1u) == 1u, "samples %u ccr %08x", (unsigned)st.samples, (unsigned)st.ccr);
+    CHECK(st.ant_pwr[0] == 1000u && st.ant_pwr[3] == 1003u, "meters");
+    CHECK(sim.held_ms > 25u, "the search was held for %u ms", (unsigned)sim.held_ms);
+
+    /* what it left behind: engine off, search running, cache off */
+    CHECK(*sim_ram(TG_RADIO_L1C_RXDFE_DUMP_CTL) == 0u && *sim_reg(sim.base + 0x38u) == 1u, "the engine is on");
+    CHECK(*sim_ram(TG_SEARCH_BR) == TG_SEARCH_STOCK, "the search is held");
+    CHECK((*sim_reg(0xe000ed14u) >> 16 & 1u) == 0u && *sim_reg(MPU_RASR) == 0u, "the cache is on");
+    CHECK(*sim_ram(TG_TUNE_CUR_NF) == (5u << 16 | 2284u), "20 MHz: %08x", (unsigned)*sim_ram(TG_TUNE_CUR_NF));
+    CHECK(*sim_ram(L1C_CHFIR_ADDR) == L1C_CHFIR_BYPASS && *(uint16_t *)sim_ram(L1C_NCO_PATCH_ADDR) != 0xf02fu, "the filters and the oscillator");
+    registers_ok();
+
+    now = "restore";
+    ask(CMD_RESTORE_DIGITAL, 0, 0, 0, 0, NULL, 0);
+    run();
+    static const uint32_t tune[5] = TG_TUNE_STOCK;
+    static const uint16_t nco[4] = L1C_NCO_STOCK;
+    CHECK(*sim_ram(TG_TUNE_SCAN_BW) == tune[0] && *sim_ram(TG_TUNE_SLOT_A) == tune[1] && *sim_ram(TG_TUNE_SLOT_BW) == tune[2] &&
+          *sim_ram(TG_TUNE_SLOT_B) == tune[3] && *sim_ram(TG_TUNE_SLOT_B_BW) == tune[4], "the search's words");
+    CHECK(*sim_ram(L1C_CHFIR_ADDR) == L1C_CHFIR_ON && *sim_ram(L1C_LPF_MULT_ADDR) == L1C_LPF_MULT_STOCK &&
+          (*sim_ram(L1C_LPF_SKIP_ADDR) & 0xffffu) == L1C_LPF_SKIP_ON && !memcmp(sim_ram(L1C_NCO_PATCH_ADDR), nco, 8), "the filters and the oscillator");
+    CHECK(*sim_ram(TG_SEARCH_RX_COUNT) == TG_SEARCH_RX_COUNT_STOCK && *sim_ram(TG_SEARCH_BR) == TG_SEARCH_STOCK, "L1C's code");
+}
+
+/* Chunks without a gap: the ring stays armed between two requests */
+static void chunks(void)
+{
+    radio("chunks");
+    const uint32_t keep = F20 | IQP_F_KEEP, on = keep | IQP_F_CONTINUE;
+    ask(CMD_IQ_STREAM_PACKED, 8u, 4u, 0u, keep, NULL, 0);
+    ask(CMD_IQ_STREAM_PACKED, 8u, 4u, 0u, on, NULL, 0);
+    ask(CMD_IQ_STREAM_PACKED, 8u, 8u, 0u, on, NULL, 0);                 /* another antenna: a fresh start */
+    ask(CMD_IQ_STREAM_PACKED, 8u, 8u, 0u, on & ~IQP_F_WIDE_RF, NULL, 0); /* other filters: a fresh start */
+    run();
+    size_t at = 0; struct iqp_stats st; struct odji_rsp r; size_t p;
+    r = answer(&at, CMD_IQ_STREAM_PACKED); next_k = 0u;
+    CHECK(stream(16u, &r, 8u, &st) == 0u, "lost");
+    p = at; r = answer(&at, CMD_IQ_STREAM_PACKED);
+    CHECK(r.status >> 24 == 1u, "not carried on");
+    CHECK(stream(p + 16u, &r, 8u, &st) == 0u, "lost between the chunks");
+    p = at; r = answer(&at, CMD_IQ_STREAM_PACKED);
+    CHECK(r.status >> 24 == 0u, "another antenna was not heard"); next_k = 0u;
+    (void)stream(p + 16u, &r, 8u, &st);
+    p = at; r = answer(&at, CMD_IQ_STREAM_PACKED);
+    CHECK(r.status >> 24 == 0u && sim.arms == 3u, "armed %u times", (unsigned)sim.arms); next_k = 0u;
+    (void)stream(p + 16u, &r, 8u, &st);
+    CHECK((*sim_ram(TG_RADIO_L1C_RXDFE_DUMP_CTL)) == (0x101u | 8u << 16), "the antenna's bit: %08x", (unsigned)*sim_ram(TG_RADIO_L1C_RXDFE_DUMP_CTL));
+    registers_ok();
+}
+
+static void trouble(void)
+{
+    struct iqp_stats st; size_t at; struct odji_rsp r;
+
+    radio("the receiver stops for 6 ms");
+    sim.pause_from = 7u; sim.pause_ms = 6u;
+    ask(CMD_IQ_STREAM_PACKED, 64u, 4u, 0u, F20, NULL, 0);
+    run();
+    at = 0; r = answer(&at, CMD_IQ_STREAM_PACKED); next_k = 0u;
+    CHECK(stream(16u, &r, 64u, &st) == 6u * 30720u && st.paused == 6u * 30720u && st.pauses == 1u, "paused %u in %u", (unsigned)st.paused, (unsigned)st.pauses);
+
+    radio("USB stands for 5 ms");
+    sim.stall_at = 20u; sim.stall_ms = 5u;
+    ask(CMD_IQ_STREAM_PACKED, 64u, 4u, 0u, F20, NULL, 0);
+    run();
+    at = 0; r = answer(&at, CMD_IQ_STREAM_PACKED);
+    CHECK(r.len == 64u * 31744u + 96u && at == sim.out_len, "the stream ended early");
+    memcpy(&st, sim.out + at - sizeof(st), sizeof(st));
+    CHECK(st.lost > 0u && st.frames == 64u, "an overrun without a word: lost %u", (unsigned)st.lost);
+
+    radio("small frames");
+    ask(CMD_IQ_STREAM_PACKED, 40u, 4u, 2000u, F20, NULL, 0);
+    run();
+    at = 0; r = answer(&at, CMD_IQ_STREAM_PACKED); next_k = 0u;
+    CHECK((r.status & 0xffffu) == 1528u, "%u samples", (unsigned)(r.status & 0xffffu));
+    CHECK(stream(16u, &r, 40u, &st) == 0u, "lost");
+
+    radio("no cache");
+    ask(CMD_IQ_STREAM_PACKED, 8u, 4u, 0u, F20 & ~IQP_F_CACHED, NULL, 0);
+    run();
+    at = 0; r = answer(&at, CMD_IQ_STREAM_PACKED); next_k = 0u;
+    (void)stream(16u, &r, 8u, &st);
+    CHECK((st.ccr >> 16 & 1u) == 0u, "the cache was turned on");
+
+    radio("USB no faster than the samples");
+    sim.kbps = 60000u;
+    ask(CMD_IQ_STREAM_PACKED, 256u, 4u, 0u, F20, NULL, 0);
+    run();
+    CHECK(sim.awake_max <= 18u, "%u frames without letting the other tasks run", (unsigned)sim.awake_max);
+
+    radio("USB gone in the middle of a stream that is to be carried on");
+    sim.dies_at = 5u;
+    ask(CMD_IQ_STREAM_PACKED, 8u, 4u, 0u, F20 | IQP_F_KEEP, NULL, 0);
+    run();
+    CHECK(*sim_ram(TG_RADIO_L1C_RXDFE_DUMP_CTL) == 0u && *sim_ram(TG_SEARCH_BR) == TG_SEARCH_STOCK, "left running");
+    CHECK((*sim_reg(0xe000ed14u) >> 16 & 1u) == 0u, "the cache is on");
+
+    radio("USB gone");
+    ask(CMD_IQ_STREAM_PACKED, 8u, 4u, 0u, F20, NULL, 0);
+    sim.usb_dead = 1;
+    run();
+    CHECK(*sim_ram(TG_RADIO_L1C_RXDFE_DUMP_CTL) == 0u && *sim_ram(TG_SEARCH_BR) == TG_SEARCH_STOCK, "left running");
+}
+
+static void refusals(void)
+{
+    static const uint32_t rq[][4] = {
+        { 64u, 4u, 0u, 0x00000428u },           /* 10 MHz, phase bytes */
+        { 64u, 15u, 0u, F20 },                  /* four antennas */
+        { 64u, 4u, 0u, F20 | 0x80u },           /* combined */
+        { 64u, 4u, 0u, F20 & ~1u },             /* 4 + 4 bits */
+        { 200000u, 4u, 0u, F20 } };
+    for (unsigned i = 0; i < sizeof(rq) / sizeof(rq[0]); i++) {
+        radio("a stream it does not have");
+        ask(CMD_IQ_STREAM_PACKED, rq[i][0], rq[i][1], rq[i][2], rq[i][3], NULL, 0);
+        run();
+        size_t at = 0;
+        const struct odji_rsp r = answer(&at, CMD_IQ_STREAM_PACKED);
+        CHECK(r.status == 0u && r.len == 0u && at == sim.out_len, "%u: status %08x len %u", i, (unsigned)r.status, (unsigned)r.len);
+        CHECK(sim.arms == 0u && !sim_touched(sim.base + 0x38u) && *sim_ram(TG_TUNE_SCAN_BW) == (4u << 16 | 2284u), "%u: the radio was touched", i);
+    }
+
+    radio("another firmware's oscillator");
+    *sim_ram(L1C_NCO_ANCHOR0_ADDR) = 0u;
+    const uint32_t before = *sim_ram(L1C_NCO_PATCH_ADDR);
+    ask(CMD_IQ_STREAM_PACKED, 2u, 4u, 0u, F20, NULL, 0);
+    run();
+    size_t at = 0;
+    struct odji_rsp r = answer(&at, CMD_IQ_STREAM_PACKED);
+    CHECK(r.status == 0u && r.len == 0u && sim.arms == 0u, "half a megahertz off without a word");
+    CHECK(*sim_ram(L1C_NCO_PATCH_ADDR) == before && *sim_ram(L1C_CHFIR_ADDR) == L1C_CHFIR_ON, "patched");
+    ask(CMD_IQ_STREAM_PACKED, 2u, 4u, 0u, F20 & ~IQP_F_NCO_500K, NULL, 0);
+    run();
+    at = 0; r = answer(&at, CMD_IQ_STREAM_PACKED);
+    CHECK(r.len == 2u * 31744u + 96u, "without it the stream is there");
+
+    radio("another firmware's filters");
+    *sim_ram(L1C_LPF_ANCHOR0_ADDR) = 0u;
+    ask(CMD_IQ_STREAM_PACKED, 2u, 4u, 0u, F20, NULL, 0);
+    run();
+    at = 0; r = answer(&at, CMD_IQ_STREAM_PACKED);
+    CHECK(r.len == 2u * 31744u + 96u && *sim_ram(L1C_CHFIR_ADDR) == L1C_CHFIR_ON && *sim_ram(L1C_LPF_MULT_ADDR) == L1C_LPF_MULT_STOCK, "patched, or no stream");
+}
+
+static void tunes(void)
+{
+    static const struct { uint32_t nf; int ok; } t[] = {
+        { 0x080fu, 0 }, { 0x0810u, 1 }, { 0x0887u, 1 }, { 0x0888u, 0 }, { 0x08ebu, 0 }, { 0x08ecu, 1 }, { 0x0adfu, 1 }, { 0x0ae0u, 0 } };
+    for (unsigned i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        radio("tune");
+        ask(CMD_TUNE_5G, t[i].nf, 0, 0, 0, NULL, 0);
+        run();
+        size_t at = 0;
+        const struct odji_rsp r = answer(&at, CMD_TUNE_5G);
+        CHECK(r.status == (t[i].ok ? 0u : 0xe0000002u), "%x: %08x", (unsigned)t[i].nf, (unsigned)r.status);
+        CHECK((*sim_ram(TG_TUNE_CUR_NF) & 0xffffu) == (t[i].ok ? t[i].nf : 2284u), "%x: on %x", (unsigned)t[i].nf, (unsigned)*sim_ram(TG_TUNE_CUR_NF));
+        registers_ok();
+    }
+    radio("tune to where the radio does not go");
+    sim.nf_dead = 1;
+    ask(CMD_TUNE_5G, 2300u, 0, 0, 0, NULL, 0);
+    run();
+    size_t at = 0;
+    CHECK(answer(&at, CMD_TUNE_5G).status == 0xe0000003u, "it said yes");
+}
+
+int main(void)
+{
+    ping_and_memory();
+    writes();
+    pointer();
+    plain_stream();
+    chunks();
+    trouble();
+    refusals();
+    tunes();
+    if (bad) { printf("hook_sim_test: %d failed\n", bad); return 1; }
+    printf("hook_sim_test: ok\n");
+    return 0;
+}

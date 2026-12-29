@@ -15,7 +15,6 @@
 
 static inline int is_write_forbidden(uint32_t addr)
 {
-    addr &= ~3u;        /* the word that would be written */
     return (addr >= G3_PADS_FIRST     && addr < G3_PADS_END) ||
            (addr >= G3_AFE_FIRST      && addr < G3_AFE_END) ||
            (addr >= G3_CORE_REL_FIRST && addr < G3_CORE_REL_END) ||
