@@ -51,6 +51,8 @@ int main(int argc, char **argv)
 {
     const char *mode;
     const char *role;
+    const char *ignore_term_role;
+    int ignore_term = 0;
 
     alarm(180);
     if (argc < 1 || argv[0] == NULL) {
@@ -71,6 +73,10 @@ int main(int argc, char **argv)
     mode = getenv("OIPC_SESSION_FAKE_MODE");
     if (mode == NULL) {
         mode = "run";
+    }
+    ignore_term_role = getenv("OIPC_SESSION_FAKE_IGNORE_TERM_ROLE");
+    if (ignore_term_role != NULL && *ignore_term_role != '\0' && strcmp(ignore_term_role, role) == 0) {
+        ignore_term = 1;
     }
 
     (void)log_argv(role, argv);
@@ -104,7 +110,11 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    signal(SIGTERM, on_signal);
+    if (ignore_term) {
+        signal(SIGTERM, SIG_IGN);
+    } else {
+        signal(SIGTERM, on_signal);
+    }
     while (!g_stop) {
         usleep(20000);
     }

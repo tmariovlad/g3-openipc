@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "oipc_crypto.h"
@@ -134,6 +135,14 @@ static int pid_dead(int pid)
     return kill((pid_t)pid, 0) != 0 && errno == ESRCH;
 }
 
+static int64_t now_ms(void)
+{
+    struct timespec ts;
+
+    assert(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+}
+
 static int parse_log_timestamps_ms(const char *log_text, const char *needle, int64_t *out, int max_out)
 {
     const char *p = log_text;
@@ -212,6 +221,7 @@ static void env_common(const char *fake_bin, const char *log_path)
     unsetenv("OIPC_SESSION_FAKE_MODE");
     unsetenv("OIPC_SESSION_FAKE_EXIT");
     unsetenv("OIPC_SESSION_FAKE_EXIT_AFTER_MS");
+    unsetenv("OIPC_SESSION_FAKE_IGNORE_TERM_ROLE");
 }
 
 static void wait_for_child_pid(const char *role, int ms)
@@ -527,10 +537,15 @@ static void test_codec_restart(const char *fake_bin)
     pid_t sup;
     int first_view;
     int second_view;
+    int third_view;
+    int64_t restart_begin;
 
     case_begin("codec");
     path_cat(log_path, sizeof log_path, g_case, "/run/codec.log");
     env_common(fake_bin, log_path);
+    setenv("OIPC_SESSION_BACKOFF_BASE_MS", "6000", 1);
+    setenv("OIPC_SESSION_BACKOFF_MAX_MS", "30000", 1);
+    setenv("OIPC_SESSION_FAKE_IGNORE_TERM_ROLE", "view", 1);
     write_config(g_case, "codec=h265\n");
     setenv("OIPC_SESSION_FAKE_MODE", "run", 1);
     path_cat(usb_root, sizeof usb_root, g_case, "/sys/bus/usb/devices");
@@ -547,9 +562,10 @@ static void test_codec_restart(const char *fake_bin)
         free(view_log);
     }
 
+    restart_begin = now_ms();
     write_config(g_case, "codec=h264\n");
 
-    for (int i = 0; i < 300; i++) {
+    for (int i = 0; i < 120; i++) {
         second_view = read_child_pid("view");
         if (second_view > 0 && second_view != first_view && pid_dead(first_view)) {
             char *view_log = read_all(view_marker);
@@ -559,17 +575,38 @@ static void test_codec_restart(const char *fake_bin)
             }
             free(view_log);
         }
-        if (i == 299) {
+        if (i == 119) {
             assert(0 && "expected oipc_view restart with h264");
         }
-        usleep(30000);
+        usleep(20000);
     }
+    assert(now_ms() - restart_begin < 3000);
+
+    restart_begin = now_ms();
+    write_config(g_case, "codec=h265\n");
+    for (int i = 0; i < 120; i++) {
+        third_view = read_child_pid("view");
+        if (third_view > 0 && third_view != second_view && pid_dead(second_view)) {
+            char *view_log = read_all(view_marker);
+            if (view_log != NULL && strstr(view_log, "-c h265") != NULL) {
+                free(view_log);
+                break;
+            }
+            free(view_log);
+        }
+        if (i == 119) {
+            assert(0 && "expected second oipc_view restart with h265");
+        }
+        usleep(20000);
+    }
+    assert(now_ms() - restart_begin < 3000);
 
     kill(sup, SIGTERM);
     assert(waitpid(sup, NULL, 0) == sup);
     {
         char *sup_log = read_all(log_path);
         assert(sup_log != NULL && strstr(sup_log, "codec changed to h264") != NULL);
+        assert(strstr(sup_log, "codec changed to h265") != NULL);
         assert_no_key_bytes(sup_log);
         free(sup_log);
     }

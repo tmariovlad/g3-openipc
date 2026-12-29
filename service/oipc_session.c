@@ -490,6 +490,18 @@ static void kill_child(pid_t *pid, int sig)
     }
 }
 
+static void log_child_exit(pid_t pid, int st, uint64_t *exit_counter)
+{
+    if (exit_counter != NULL) {
+        (*exit_counter)++;
+    }
+    if (WIFEXITED(st)) {
+        log_msg("child pid=%d exit=%d", (int)pid, WEXITSTATUS(st));
+    } else if (WIFSIGNALED(st)) {
+        log_msg("child pid=%d signal=%d", (int)pid, WTERMSIG(st));
+    }
+}
+
 static int reap_child(pid_t *pid, uint64_t *exit_counter, int *wait_st)
 {
     int st;
@@ -502,19 +514,64 @@ static int reap_child(pid_t *pid, uint64_t *exit_counter, int *wait_st)
     if (r <= 0) {
         return 0;
     }
-    if (exit_counter != NULL) {
-        (*exit_counter)++;
-    }
     if (wait_st != NULL) {
         *wait_st = st;
     }
-    if (WIFEXITED(st)) {
-        log_msg("child pid=%d exit=%d", (int)r, WEXITSTATUS(st));
-    } else if (WIFSIGNALED(st)) {
-        log_msg("child pid=%d signal=%d", (int)r, WTERMSIG(st));
-    }
+    log_child_exit(r, st, exit_counter);
     *pid = 0;
     return 1;
+}
+
+static void stop_child_sync(pid_t *pid, uint64_t *exit_counter, int term_wait_ms)
+{
+    pid_t child;
+    int st = 0;
+    int got_status = 0;
+
+    if (pid == NULL || *pid <= 0) {
+        return;
+    }
+    child = *pid;
+    kill_child(pid, SIGTERM);
+    for (int waited_ms = 0; waited_ms < term_wait_ms; waited_ms += 10) {
+        pid_t r = waitpid(child, &st, WNOHANG);
+
+        if (r == child) {
+            got_status = 1;
+            break;
+        }
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        if (r < 0 && errno == ECHILD) {
+            *pid = 0;
+            return;
+        }
+        usleep(10000);
+    }
+    if (!got_status) {
+        kill_child(pid, SIGKILL);
+        for (;;) {
+            pid_t r = waitpid(child, &st, 0);
+
+            if (r == child) {
+                got_status = 1;
+                break;
+            }
+            if (r < 0 && errno == EINTR) {
+                continue;
+            }
+            if (r < 0 && errno == ECHILD) {
+                *pid = 0;
+                return;
+            }
+            break;
+        }
+    }
+    if (got_status) {
+        log_child_exit(child, st, exit_counter);
+    }
+    *pid = 0;
 }
 
 static uint64_t *radio_exit_counter(oipc_session_counters *ctr, oipc_session_source src)
@@ -804,8 +861,8 @@ static int session_loop(void)
         }
         if (strcmp(ch.codec, last_codec) != 0) {
             log_msg("codec changed to %s", ch.codec);
-            kill_child(&ch.view_pid, SIGTERM);
-            (void)reap_child(&ch.view_pid, &ctr.view_exits, NULL);
+            stop_child_sync(&ch.view_pid, &ctr.view_exits, 500);
+            ch.view_failures = 0;
             ch.view_spawn_ms = 0;
             ch.view_backoff_until_ms = 0;
             (void)snprintf(last_codec, sizeof last_codec, "%s", ch.codec);
