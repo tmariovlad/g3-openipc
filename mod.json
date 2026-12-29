@@ -26,6 +26,9 @@
     "bins": {
       "openipc_info": {
         "src": ["service/openipc_info.c"]
+      },
+      "oipc_session": {
+        "src": ["service/oipc_session.c"]
       }
     }
   }
