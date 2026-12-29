@@ -96,6 +96,18 @@ static void on_signal(int sig)
     g_stop = 1;
 }
 
+static void install_stop_handlers(void)
+{
+    struct sigaction sa;
+
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    (void)sigaction(SIGTERM, &sa, NULL);
+    (void)sigaction(SIGINT, &sa, NULL);
+}
+
 static int64_t mono_ms(void)
 {
     struct timespec ts;
@@ -330,6 +342,13 @@ static int pid_is_session_supervisor(pid_t pid)
 }
 #endif
 
+#ifdef OIPC_SESSION_TEST_BUILD
+int oipc_session_pid_is_supervisor(pid_t pid)
+{
+    return pid_is_session_supervisor(pid);
+}
+#endif
+
 static void release_state_lock(const char *path)
 {
     (void)path;
@@ -427,16 +446,28 @@ static int session_toggle(void)
     {
         int sfd = open(state_path, O_RDWR | O_CLOEXEC);
         int stop_running = 0;
+        pid_t listed_pid = 0;
+
+        if (access(state_path, F_OK) == 0) {
+            listed_pid = read_state_pid(state_path);
+        }
+        if (listed_pid > 0 && pid_running(listed_pid) && pid_is_session_supervisor(listed_pid)) {
+            stop_running = 1;
+            old_pid = listed_pid;
+        }
 
         if (sfd >= 0) {
             if (flock(sfd, LOCK_EX | LOCK_NB) != 0) {
                 if (errno == EWOULDBLOCK) {
                     stop_running = 1;
+                    if (old_pid <= 0) {
+                        old_pid = read_state_pid(state_path);
+                    }
                 } else {
                     close(sfd);
                     sfd = -1;
                 }
-            } else {
+            } else if (!stop_running) {
                 (void)flock(sfd, LOCK_UN);
                 close(sfd);
                 remove_state_file(state_path);
@@ -446,29 +477,46 @@ static int session_toggle(void)
         if (stop_running) {
             int may_kill = 0;
 
-            old_pid = read_state_pid(state_path);
+            if (old_pid <= 0) {
+                old_pid = read_state_pid(state_path);
+            }
             if (pid_running(old_pid)) {
                 may_kill = pid_is_session_supervisor(old_pid);
             }
             if (may_kill) {
+                const int stop_wait_ms = env_ms("OIPC_SESSION_TOGGLE_STOP_MS", 800, 100);
+
                 kill(old_pid, SIGTERM);
-                for (int i = 0; i < 100; i++) {
-                    if (!pid_running(old_pid)) {
+                for (int waited = 0; waited < stop_wait_ms; waited += 10) {
+                    if (waitpid(old_pid, NULL, WNOHANG) == old_pid) {
                         break;
                     }
-                    usleep(50000);
+                    if (!pid_running(old_pid)) {
+                        (void)waitpid(old_pid, NULL, WNOHANG);
+                        break;
+                    }
+                    usleep(10000);
                 }
-                if (pid_running(old_pid)) {
+                if (waitpid(old_pid, NULL, WNOHANG) != old_pid && pid_running(old_pid)) {
                     kill(old_pid, SIGKILL);
+                    for (int waited = 0; waited < 200; waited += 10) {
+                        if (waitpid(old_pid, NULL, WNOHANG) == old_pid) {
+                            break;
+                        }
+                        usleep(10000);
+                    }
                 }
-            }
-            if (sfd >= 0) {
-                close(sfd);
             }
             if (!may_kill) {
+                if (sfd >= 0) {
+                    close(sfd);
+                }
                 return 1;
             }
-            for (int i = 0; i < 200; i++) {
+            if (sfd >= 0) {
+                (void)flock(sfd, LOCK_UN);
+            }
+            for (int i = 0; i < 40; i++) {
                 int tfd = open(state_path, O_RDWR | O_CLOEXEC);
 
                 if (tfd >= 0 && flock(tfd, LOCK_EX | LOCK_NB) == 0) {
@@ -481,6 +529,9 @@ static int session_toggle(void)
                     close(tfd);
                 }
                 usleep(25000);
+            }
+            if (sfd >= 0) {
+                close(sfd);
             }
             return 0;
         }
@@ -539,6 +590,7 @@ static int session_toggle(void)
         (void)prctl(PR_SET_NAME, "oipc_session", 0, 0, 0);
         (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
 #endif
+        install_stop_handlers();
         alarm(7200);
         {
             int nullfd = open("/dev/null", O_RDWR | O_CLOEXEC);
@@ -897,11 +949,12 @@ static uint64_t *radio_exit_counter(oipc_session_counters *ctr, oipc_settings_so
 static void stop_children(oipc_session_children *ch, oipc_session_counters *ctr)
 {
     uint64_t *radio_exits = radio_exit_counter(ctr, ch->radio_source);
+    const int term_loops = g_stop ? 15 : 50;
 
     kill_child(&ch->radio_pid, SIGTERM);
     kill_child(&ch->rx_pid, SIGTERM);
     kill_child(&ch->view_pid, SIGTERM);
-    for (int i = 0; i < 50; i++) {
+    for (int i = 0; i < term_loops; i++) {
         reap_child(&ch->radio_pid, radio_exits, NULL);
         reap_child(&ch->rx_pid, &ctr->rx_exits, NULL);
         reap_child(&ch->view_pid, &ctr->view_exits, NULL);
@@ -1130,8 +1183,7 @@ static int session_loop(void)
     uint32_t last_link_id = OIPC_SETTINGS_LINK_ID_DEFAULT;
     char last_codec[sizeof ch.codec];
 
-    signal(SIGTERM, on_signal);
-    signal(SIGINT, on_signal);
+    install_stop_handlers();
 
     if (mod_data_path(ch.key_path, sizeof ch.key_path, OIPC_SESSION_KEY_NAME) != 0) {
         log_msg("cannot form key path");

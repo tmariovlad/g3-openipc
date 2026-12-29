@@ -449,9 +449,50 @@ static void test_menu_toggle_start_stop(const char *fake_bin)
     assert(pid_dead(rx_pid));
     {
         int st = 0;
+        pid_t r = waitpid(sup, &st, WNOHANG);
 
-        assert(waitpid(sup, &st, 0) == sup);
+        if (r == 0) {
+            assert(waitpid(sup, &st, 0) == sup);
+        } else {
+            assert(r == sup || (r < 0 && errno == ECHILD));
+        }
     }
+}
+
+static void test_menu_supervisor_identity(const char *fake_bin)
+{
+    char log_path[OIPC_TEST_PATH];
+    char usb_root[OIPC_TEST_PATH];
+    pid_t decoy;
+    pid_t sup;
+
+    case_begin("sup_id");
+    path_cat(log_path, sizeof log_path, g_case, "/run/sup.log");
+    env_common(fake_bin, log_path);
+    write_config("channel=36\n");
+    path_cat(usb_root, sizeof usb_root, g_case, "/sys/bus/usb/devices");
+    setup_sysfs(usb_root);
+
+    decoy = fork();
+    assert(decoy >= 0);
+    if (decoy == 0) {
+        alarm(120);
+        for (;;) {
+            pause();
+        }
+    }
+    assert(oipc_session_pid_is_supervisor(decoy) == 0);
+
+    assert(run_toggle() == 0);
+    wait_pid("usb", 8000);
+    sup = read_state_supervisor_pid();
+    assert(sup > 0);
+    assert(oipc_session_pid_is_supervisor(sup) != 0);
+    assert(oipc_session_pid_is_supervisor(decoy) == 0);
+
+    kill(decoy, SIGKILL);
+    assert(waitpid(decoy, NULL, 0) == decoy);
+    assert(run_toggle() == 0);
 }
 
 static void test_menu_stale_pid_not_killed(const char *fake_bin)
@@ -599,6 +640,7 @@ int main(int argc, char **argv)
     test_usb_channel_and_link(argv[1]);
     test_onboard_forces_10mhz(argv[1]);
     test_menu_toggle_start_stop(argv[1]);
+    test_menu_supervisor_identity(argv[1]);
     test_menu_stale_pid_not_killed(argv[1]);
     test_radio_settings_restart(argv[1]);
     test_invalid_channel_default(argv[1]);
