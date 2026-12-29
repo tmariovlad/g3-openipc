@@ -17,6 +17,7 @@ typedef struct {
     unsigned width_mhz;
     uint64_t forwarded;
     uint64_t filtered;
+    uint64_t send_fail;
 } onboard_run_t;
 
 static volatile sig_atomic_t g_stop;
@@ -41,6 +42,8 @@ static void on_frame(const uint8_t *psdu, size_t len, const ofdm_pkt_meta_t *met
         run->forwarded++;
     } else if (rc == 0) {
         run->filtered++;
+    } else {
+        run->send_fail++;
     }
 }
 
@@ -203,8 +206,9 @@ int main(int argc, char **argv)
             falcon_transport_sparrow2_sdr.format_stats(&transport, stats, sizeof(stats)) > 0) {
             fprintf(stderr, "oipc_onboard: transport %s\n", stats);
         }
-        fprintf(stderr, "oipc_onboard: forwarded=%llu filtered=%llu\n",
-                (unsigned long long)run.forwarded, (unsigned long long)run.filtered);
+        fprintf(stderr, "oipc_onboard: forwarded=%llu filtered=%llu send_fail=%llu\n",
+                (unsigned long long)run.forwarded, (unsigned long long)run.filtered,
+                (unsigned long long)run.send_fail);
     }
 
     falcon_transport_sparrow2_sdr.close(&transport);

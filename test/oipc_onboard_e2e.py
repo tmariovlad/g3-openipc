@@ -24,7 +24,6 @@ WFB_PACKET_DATA = 0x1
 FIQ1_HDR_FMT = "<IHHIIBBBBiQQQQ8s"
 FIQ1_HDR_SIZE = 64
 TEST_TIMEOUT = 300
-ONBOARD_AMP_SCALE = 288.0
 ONBOARD_WIFI_CH = 149
 ONBOARD_FREQ_MHZ = 5745
 WFB_CASE_NAME = "k2_n5_s512"
@@ -44,6 +43,33 @@ def parse_onboard_stats(log: str) -> tuple[int, int]:
     forwarded = int(m_fwd.group(1)) if m_fwd else -1
     filtered = int(m_flt.group(1)) if m_flt else -1
     return forwarded, filtered
+
+
+def transport_stats_line(log: str) -> str:
+    for line in log.splitlines():
+        if "transport" in line and "bursts=" in line:
+            return line.strip()
+    m = re.search(r"sdr: ch=\d+.*bursts=\d+", log)
+    return m.group(0).strip() if m else ""
+
+
+def emit_onboard_diagnostics(log: str) -> None:
+    if not log.strip():
+        return
+    transport = transport_stats_line(log)
+    if transport:
+        sys.stderr.write(transport + "\n")
+    for line in log.splitlines():
+        if "forwarded=" in line or "send_fail=" in line:
+            sys.stderr.write(line.strip() + "\n")
+
+
+def fail_e2e(message: str, onb_log: str) -> None:
+    emit_onboard_diagnostics(onb_log)
+    extra = transport_stats_line(onb_log)
+    if extra:
+        raise AssertionError(f"{message}; {extra}")
+    raise AssertionError(message)
 
 
 def expected_payloads_from_meta(meta_path: Path) -> list[bytes]:
@@ -89,6 +115,7 @@ def merge_fiq1(frame_paths: list[Path], out_path: Path) -> None:
         raise ValueError("short fiq1")
     hdr = first[:FIQ1_HDR_SIZE]
     body_parts = [first[FIQ1_HDR_SIZE:]]
+    # FIQ1_HDR_FMT field 10 is total_samples (field 9 is antenna mask); wrong index caused bursts=0 in e2e.
     total_samples = struct.unpack(FIQ1_HDR_FMT, hdr)[10]
     for fp in frame_paths[1:]:
         blob = fp.read_bytes()
@@ -221,11 +248,17 @@ def run_pipeline(
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
         )
-        rc = onb.wait(timeout=TEST_TIMEOUT)
+        try:
+            rc = onb.wait(timeout=TEST_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            stop_proc(onb)
+            err = onb.stderr.read() if onb.stderr else b""
+            onb_log = err.decode(errors="replace")
+            fail_e2e("oipc_onboard wait timed out", onb_log)
         err = onb.stderr.read() if onb.stderr else b""
         onb_log = err.decode(errors="replace")
         if rc != 0:
-            raise AssertionError(f"oipc_onboard exit {rc}: {onb_log}")
+            fail_e2e(f"oipc_onboard exit {rc}", onb_log)
 
         time.sleep(0.35)
     finally:
@@ -256,7 +289,7 @@ def build_case(
         fmt=4,
         snr_db=28.0,
         cfo_hz=0.0,
-        amp_scale=ONBOARD_AMP_SCALE,
+        amp_scale=100.0,
         lead_gap=640,
         trail_gap=320,
         scrambler_seed=0x5D,
@@ -292,7 +325,7 @@ def build_case(
             scrambler_seed=0x5D,
             snr_db=28.0,
             cfo_hz=0.0,
-            amp_scale=ONBOARD_AMP_SCALE,
+            amp_scale=100.0,
             fmt=4,
             lead_gap=640,
             trail_gap=320,
@@ -343,12 +376,7 @@ def main() -> int:
         wrong_key=False,
     )
     if got != expected:
-        if onb_log.strip():
-            sys.stderr.write(onb_log if onb_log.endswith("\n") else onb_log + "\n")
-        raise AssertionError(
-            f"in_order: expected {len(expected)} payloads got {len(got)}"
-            + (f"; transport: {onb_log.strip()}" if onb_log.strip() else "")
-        )
+        fail_e2e(f"in_order: expected {len(expected)} payloads got {len(got)}", onb_log)
     print("ok in_order", flush=True)
 
     iq2, expected2 = build_case(
@@ -371,9 +399,7 @@ def main() -> int:
         wrong_key=False,
     )
     if got2 != expected2:
-        if _onb2.strip():
-            sys.stderr.write(_onb2 if _onb2.endswith("\n") else _onb2 + "\n")
-        raise AssertionError("fec recovery payload mismatch" + (f"; {_onb2.strip()}" if _onb2.strip() else ""))
+        fail_e2e("fec recovery payload mismatch", _onb2)
     print("ok fec_recovery", flush=True)
 
     iq3, expected3 = build_case(
@@ -397,13 +423,11 @@ def main() -> int:
     )
     fwd3, flt3 = parse_onboard_stats(onb3)
     if got3 != expected3:
-        if onb3.strip():
-            sys.stderr.write(onb3 if onb3.endswith("\n") else onb3 + "\n")
-        raise AssertionError("foreign frame changed accepted payloads")
+        fail_e2e("foreign frame changed accepted payloads", onb3)
     if flt3 < 1:
-        raise AssertionError(f"foreign MPDU should be filtered at oipc_onboard (filtered={flt3})")
+        fail_e2e(f"foreign MPDU should be filtered at oipc_onboard (filtered={flt3})", onb3)
     if fwd3 < 5:
-        raise AssertionError(f"k2_n5 FEC block should forward data MPDUs (forwarded={fwd3})")
+        fail_e2e(f"k2_n5 FEC block should forward data MPDUs (forwarded={fwd3})", onb3)
     print("ok foreign_dropped", flush=True)
 
     iq4, _ = build_case(
@@ -427,9 +451,9 @@ def main() -> int:
     )
     fwd4, _flt4 = parse_onboard_stats(onb4)
     if got4:
-        raise AssertionError("wrong key should emit no payloads from oipc_rx")
+        fail_e2e("wrong key should emit no payloads from oipc_rx", onb4)
     if fwd4 < 1:
-        raise AssertionError(f"wrong key: onboard should still forward datagrams (forwarded={fwd4})")
+        fail_e2e(f"wrong key: onboard should still forward datagrams (forwarded={fwd4})", onb4)
     print("ok wrong_key", flush=True)
     print("oipc_onboard_e2e passed", flush=True)
     return 0
