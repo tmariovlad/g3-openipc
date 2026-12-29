@@ -25,9 +25,10 @@
 #define AP_MRC4_LINE_RECS 4u      /* records of a cache line: they cost one miss together */
 #define AP_MRC4_LINES     96u     /* lines looked at in a frame, evenly spread from its start to its end: 5.4 us apart, so that
                                      * two or more lie in the 16 us between a packet and its answer */
-#define AP_MRC4_USED      16u     /* about as many of them, up to twice, make a part's weights */
+#define AP_MRC4_USED      16u     /* about as many of them, up to twice, make a part's weights; half as many when there are more
+                                     * than two parts, for this is what takes the time */
 #define AP_MRC4_SEGS      5u      /* parts of a frame with weights of their own */
-#define AP_MRC4_EDGE      6u      /* a burst begins or ends where the power of two lines is so many times that of the two before */
+#define AP_MRC4_EDGE      4u      /* a burst begins or ends where the power of two lines is so many times that of the two before */
 #define AP_MRC4_NORM      89      /* |w| in Q7: 8 parts of it add up to at most sqrt(8) * 89 = 252, so no sum passes int16 */
 #define AP_MRC4_FIRST     2u      /* the antenna alone before the first weights */
 #define AP_MRC4_SHIFT_MIN 3u
@@ -346,7 +347,8 @@ static __attribute__((noinline, unused)) void ap_mrc4_frame(ap_mrc4_t *m, const 
             c.peak = 0u;
             for (uint32_t i = from[k]; i < end; i++) if (p[i] > top) top = p[i];
             for (uint32_t i = from[k]; i < end; i++) good += p[i] * 2u > top;
-            const uint32_t each = good / AP_MRC4_USED ? good / AP_MRC4_USED : 1u;
+            const uint32_t want = segs > 2u ? AP_MRC4_USED / 2u : AP_MRC4_USED;
+            const uint32_t each = good / want ? good / want : 1u;
             uint32_t skip = 0u;
             for (uint32_t i = from[k]; i < end; i++) {
                 if (p[i] * 2u <= top || skip++ % each != 0u) continue;

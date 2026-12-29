@@ -26,7 +26,7 @@ static void radio(const char *what)
     g_usb_wide = 0u; g_pk_rf_cfg = 0u; g_pk_armed = 0u; g_pk_ant = 0u; g_pk_rd = 0u; g_pk_seq = 0u;
     g_rx_on = g_rx_asked = g_win_old = 0u;
     g_cp_pending = 0u;
-    memset(&g_mrc, 0, sizeof(g_mrc));
+    memset(&g_mrc_slow, 0, sizeof(g_mrc_slow));
     memset(&g_win, 0, sizeof(g_win)); memset(&g_pk_gw, 0, sizeof(g_pk_gw)); memset(&g_pk_pwr, 0, sizeof(g_pk_pwr));
 }
 
@@ -566,6 +566,20 @@ static void four(void)
     registers_ok();
 
     /* the bursts of two transmitters, 0.29 of the time, that begin and end anywhere in a frame */
+    for (int fast = 1; fast >= 0; fast--) {             /* one antenna's whole frame lay in the same buffer before */
+        radio(fast ? "four antennas, from the start on" : "four antennas, from the start on, without fast RAM");
+        sim.no_big_stack = !fast;
+        (void)odji_omc_hook();
+        second_core_on(0u);
+        sim.quiet = 20000u; sim.period = 9001u; sim.on = 2600u;
+        ask(CMD_IQ_STREAM_PACKED, 3u, 4u, 0u, F20, NULL, 0);
+        ask(CMD_IQ_STREAM_PACKED, 40u, 15u, 0u, FOUR, NULL, 0);
+        run();
+        at = 0; (void)answer(&at, CMD_IQ_STREAM_PACKED); p = at; r = answer(&at, CMD_IQ_STREAM_PACKED); next_k = 0u;
+        CHECK((g_pk_fast != NULL) == (fast != 0), "the frame is elsewhere");
+        CHECK(four_stream(p + 16u, &r, 40u, &st) == 0u, "lost");
+    }
+
     radio("four antennas, two transmitters in turn");
     second_core_on(0u);
     sim.quiet = 20000u; sim.period = 9001u; sim.on = 2600u;
@@ -773,7 +787,8 @@ static void log_four(void)
     sim_log_on = 1;
     puts("# What fw/hook/hook.c does to the radio with all four antennas, and what the second core's program does (its own registers\n"
          "# are at 0xe01xxxxx here). Made and renewed as hook_log.txt.");
-    radio("four antennas, carried on once");
+    radio("the start, four antennas, carried on once");
+    (void)odji_omc_hook();
     g_usb_wide = 1u;
     for (uint32_t a = 0; a < 4u; a++) sim_ram(TG_CAL_MODE_G2 + a * 0x1cu)[0] = 3u << 16;
     second_core_on(0u);

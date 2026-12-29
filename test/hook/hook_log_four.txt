@@ -1,7 +1,20 @@
 # What fw/hook/hook.c does to the radio with all four antennas, and what the second core's program does (its own registers
 # are at 0xe01xxxxx here). Made and renewed as hook_log.txt.
 
-== four antennas, carried on once ==
+== the start, four antennas, carried on once ==
+e000ed98 = 0000000c
+e000ed9c = 7300001c
+e000eda0 = 1308002b
+dsb
+isb
+e000ed98 = 0000000f
+e000ed9c = 7100001f
+e000eda0 = 13080027
+e000ed98 = 0000000c
+dsb
+isb
+omc_init, our data cleared
+create odji_sdr, stack 37888, priority 26
 dsb
 e010ef74 = 00000000 to c00007e0, 256 values, sum 15e1c000
 dsb
@@ -168,9 +181,6 @@ e000ef74 = 00000000 to c00007e0, 256 values, sum 5642b000
 dsb
 isb
 dsb
-e000ef68 = 733ac000 to 733afde0, 496 values, sum db308000
-dsb
-isb
 USB 15872 bytes
 second core: job 1, ring 0, samples 7928 to 15864, active 1
 dsb
@@ -204,9 +214,6 @@ e000ef74 = 00000000 to c00007e0, 256 values, sum 5642b000
 dsb
 isb
 dsb
-e000ef68 = 733ac000 to 733afde0, 496 values, sum db308000
-dsb
-isb
 USB 15872 bytes
 second core: job 1, ring 126912, samples 7928 to 15864, active 1
 dsb
@@ -312,9 +319,6 @@ e000ef74 = 00000000 to c00007e0, 256 values, sum 5642b000
 dsb
 isb
 dsb
-e000ef68 = 733ac000 to 733afde0, 496 values, sum db308000
-dsb
-isb
 USB 15872 bytes
 second core: job 1, ring 253824, samples 7928 to 15864, active 1
 dsb
@@ -349,9 +353,6 @@ e000ef74 = 00000000 to c00007e0, 256 values, sum 5642b000
 dsb
 isb
 dsb
-e000ef68 = 733ac000 to 733afde0, 496 values, sum db308000
-dsb
-isb
 USB 15872 bytes
 second core: job 1, ring 380736, samples 7928 to 15864, active 1
 dsb

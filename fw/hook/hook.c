@@ -470,8 +470,16 @@ static uint32_t pk_cycles_per_tick(void)
 #define FOUR_OWN       ((FOUR_OWN_BYTES - (uint32_t)sizeof(struct iqp_frame_hdr)) / 2u)
 #define FOUR_CP_TICKS  40u              /* a part takes the second core a quarter of a ms */
 _Static_assert(PK_RING_LEN == CP_RING_LEN && FOUR_OWN % 2u == 0u, "both cores read one ring, two records at a time");
-static ap_mrc4_t g_mrc;
+static ap_mrc4_t g_mrc_slow;
 static uint32_t  g_cp_pending;          /* a job that was never answered: 0 if there is none */
+
+/* The weights are worked out in place: in the fast RAM after the longest frame, if there is any, for an access to our other
+ * data takes some 30 cycles */
+_Static_assert(OIPC_HOOK_FRAME_BYTES + sizeof(ap_mrc4_t) <= PK_FAST_LEN, "the weights fit behind the frame");
+static ap_mrc4_t *four_state(void)
+{
+    return g_pk_fast ? (ap_mrc4_t *)(void *)(g_pk_fast + OIPC_HOOK_FRAME_BYTES) : &g_mrc_slow;
+}
 
 /* MPU R14: the second core's part of a frame, cached for the reads of the USB driver */
 COLD static void pk_four_window(int on)
@@ -519,6 +527,7 @@ static cp_ctrl_t *cp_page(void) { return (cp_ctrl_t *)(uintptr_t)G3_CP_CTRL; }
 COLD static uint32_t cp_job(uint32_t op, uint32_t rd, uint32_t first, uint32_t n)
 {
     cp_ctrl_t *const c = cp_page();
+    const ap_mrc4_t *const m = four_state();
     if (c->cp_ready != CP_READY_MAGIC || (g_cp_pending && c->done_seq != g_cp_pending)) return 0u;
     uint32_t seq = c->req_seq + 1u;
     if (seq == 0u) seq = 1u;
@@ -526,11 +535,11 @@ COLD static uint32_t cp_job(uint32_t op, uint32_t rd, uint32_t first, uint32_t n
     c->rd = rd;
     c->first = first;
     c->n = n;
-    c->shift = g_mrc.shift;
-    c->segs = g_mrc.segs;
-    for (uint32_t i = 0; i < g_mrc.segs; i++) {
-        c->seg[i].end = g_mrc.seg[i].end;
-        for (uint32_t k = 0; k < 6u; k++) c->seg[i].w[k] = g_mrc.seg[i].w[k];
+    c->shift = m->shift;
+    c->segs = m->segs;
+    for (uint32_t i = 0; op == CP_OP_MRC4 && i < m->segs; i++) {
+        c->seg[i].end = m->seg[i].end;
+        for (uint32_t k = 0; k < 6u; k++) c->seg[i].w[k] = m->seg[i].w[k];
     }
     c->active = 1u;
     c->magic = CP_CTRL_MAGIC;
@@ -562,12 +571,13 @@ static int32_t pk_four(uint32_t *rd, uint32_t n, uint8_t *dst)
 {
     const uint32_t *const ring = (const uint32_t *)(uintptr_t)PK_RING_BASE;
     const uint32_t own = n < FOUR_OWN ? n : FOUR_OWN;
+    ap_mrc4_t *const m = four_state();
     pk_dcache_all(SCB_DCCISW);          /* the ring's lines in the cache are older than what the DMA wrote */
-    ap_mrc4_frame(&g_mrc, ring, PK_RING_LEN, *rd, n);
+    ap_mrc4_frame(m, ring, PK_RING_LEN, *rd, n);
     if (n > own && !cp_job(CP_OP_MRC4, *rd, own, n - own)) return -1;
-    ap_mrc4_iq88_ring(g_mrc.seg, g_mrc.shift, ring, PK_RING_LEN, *rd, 0u, own, dst);
+    ap_mrc4_iq88_ring(m->seg, m->shift, ring, PK_RING_LEN, *rd, 0u, own, dst);
     *rd = (*rd + n * PK_STEP) % PK_RING_LEN;
-    return (int32_t)(g_mrc.peak << OIPC_HOOK_SHIFT);
+    return (int32_t)(m->peak << OIPC_HOOK_SHIFT);
 }
 
 /* The second core's part of a frame, when it is done */
@@ -805,7 +815,7 @@ COLD static void run_iq_stream_packed(void *dev, const struct stream_req *rq)
         const uint32_t rf_changed = (g_pk_rf_cfg != rf_cfg) ? 1u : 0u;
         if (rq->four) {
             pk_cal_align();
-            ap_mrc4_reset(&g_mrc);
+            ap_mrc4_reset(four_state());
         }
         if (!pk_start(base, rq->ant, flags, rf_changed)) {
             l1c_restore_rx_stock();
