@@ -99,8 +99,9 @@ The rule keeps a wrong address away from the transmitter. It is no protection ag
 transmit: the instruction memory of the radio's cores stays writable, because holding DJI's search means changing two
 branches there. DJI's own firmware keeps running beside the hook and controls the amplifiers as before.
 
-Nor does it cover the chip's clocks (`0x40001000`), power (`0x40004000`), GPIO (`0x48028000`-`0x4802afff`) and the resets
-at `0x50013000` other than the row above. A batch write there is carried out, and can stop or restart a part of the radio.
+Nor does it cover the chip's clocks and their gates (`0x40001000`, `0x40004000`), GPIO (`0x48028000`-`0x4802afff`) and the
+resets at `0x50013000` other than the row above. A batch write there is carried out, and may stop a part of the radio. The
+addresses are from `fw/hook/s2/s2_hw.h` and `fw/hook/dsp_offload.h` of OpenOFDM at commit d744b93.
 
 ## Building and testing
 
