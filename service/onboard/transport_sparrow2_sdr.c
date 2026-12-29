@@ -54,7 +54,7 @@
 
 #define SP2_BURST_SLOTS       48u
 #define SP2_OUT_SLOTS         64u
-#define SP2_OUT_MAX_BYTES     2048u
+#define SP2_OUT_MAX_BYTES     OFDM_MAX_PSDU_BYTES
 #define SP2_REORDER_SLOTS     48u
  /* 45 ms max hold: three ARMv8.2 workers complete bursts out of order with a p95 latency
   * of ~13 ms and tails to ~25 ms. A shorter (12 ms) hold released bursts out of order and
@@ -148,14 +148,29 @@ typedef struct {
     uint32_t ts_ms;
 } sp2_out_slot_t;
 
+/* What the longest burst can hold, at 30.72 MS/s: a frame takes 40 us (1228 samples) with one data symbol, and a symbol of
+ * 4 us (3072/25 samples) has 260 data bits at the fastest rate of one spatial stream. Half-clocked frames are the same,
+ * sample for sample. */
+#define SP2_BURST_FRAMES      (OFDM_MAX_BURST_RAW / 1228u + 1u)
+#define SP2_BURST_BYTES       (OFDM_MAX_BURST_RAW * 1625u / 6144u)
+_Static_assert(SP2_BURST_BYTES >= SP2_OUT_MAX_BYTES, "a burst holds the longest frame");
+
+/* The decoded frames of one burst, in the order they were sent */
+typedef struct {
+    size_t   count, used;       /* frames, and bytes in data */
+    struct {
+        size_t len;
+        int    have_meta;
+        ofdm_pkt_meta_t meta;
+    } frame[SP2_BURST_FRAMES];
+    uint8_t  data[SP2_BURST_BYTES];
+} sp2_frames_t;
+
 typedef struct {
     int      ready;
-    int      have_meta;
-    size_t   len;
     uint32_t ts_ms;
     uint64_t seq;
-    ofdm_pkt_meta_t meta;
-    uint8_t  data[SP2_OUT_MAX_BYTES];
+    sp2_frames_t frames;
 } sp2_reorder_slot_t;
 
 typedef struct {
@@ -199,7 +214,8 @@ typedef struct {
     uint64_t reorder_wait_since_ns;
     uint64_t reorder_hold_ns;
     uint64_t reorder_to;        /* reorder window timeouts / forced skips */
-    uint64_t reorder_drop;      /* late bursts dropped rather than emitted out of order */
+    uint64_t reorder_drop;      /* frames of late bursts, dropped rather than emitted out of order */
+    uint64_t frame_drop;        /* frames that did not fit in their burst's slot */
     uint32_t last_out_ts_ms;    /* last emitted capture time (monotonic clamp) */
     int have_out_ts;
     size_t o_head, o_tail, o_count;
@@ -326,17 +342,25 @@ static void sp2_out_push_locked(sp2_ctx_t *s, const uint8_t *data, size_t len, u
     pthread_cond_signal(&s->o_cv);
 }
 
+/* Hands on what a burst gave and frees its slot. */
+static void sp2_emit_locked(sp2_ctx_t *s, sp2_reorder_slot_t *rs)
+{
+    const sp2_frames_t *f = &rs->frames;
+    const uint8_t *data = f->data;
+    for (size_t i = 0; rs->ready && i < f->count; i++) {
+        sp2_out_push_locked(s, data, f->frame[i].len, rs->ts_ms, &f->frame[i].meta, f->frame[i].have_meta);
+        data += f->frame[i].len;
+    }
+    rs->ready = 0;
+}
+
 static void sp2_reorder_flush_locked(sp2_ctx_t *s, uint64_t now_ns)
 {
     for (;;) {
         for (;;) {
             sp2_reorder_slot_t *rs = &s->reorder[s->o_next_seq % SP2_REORDER_SLOTS];
             if (!rs->ready || rs->seq != s->o_next_seq) break;
-            if (rs->len > 0) {
-                sp2_out_push_locked(s, rs->data, rs->len, rs->ts_ms,
-                                    rs->have_meta ? &rs->meta : NULL, rs->have_meta);
-            }
-            rs->ready = 0;
+            sp2_emit_locked(s, rs);
             s->o_next_seq++;
         }
 
@@ -377,13 +401,7 @@ static void sp2_reorder_flush_locked(sp2_ctx_t *s, uint64_t now_ns)
             if (max_seq < s->o_next_seq + SP2_REORDER_SLOTS) {
                 for (uint64_t seq = s->o_next_seq; seq <= max_seq; seq++) {
                     sp2_reorder_slot_t *rs = &s->reorder[seq % SP2_REORDER_SLOTS];
-                    if (rs->ready && rs->seq == seq) {
-                        if (rs->len > 0) {
-                            sp2_out_push_locked(s, rs->data, rs->len, rs->ts_ms,
-                                                rs->have_meta ? &rs->meta : NULL, rs->have_meta);
-                        }
-                        rs->ready = 0;
-                    }
+                    if (rs->seq == seq) sp2_emit_locked(s, rs);
                 }
                 s->o_next_seq = max_seq + 1u;
             } else {
@@ -396,9 +414,7 @@ static void sp2_reorder_flush_locked(sp2_ctx_t *s, uint64_t now_ns)
     }
 }
 
-static void sp2_seq_complete(sp2_ctx_t *s, uint64_t seq, uint64_t enq_ns,
-                             const uint8_t *data, size_t len, uint32_t ts_ms,
-                             const ofdm_pkt_meta_t *meta, int have_meta)
+static void sp2_seq_complete(sp2_ctx_t *s, uint64_t seq, uint64_t enq_ns, const sp2_frames_t *f, uint32_t ts_ms)
 {
     uint64_t now_ns = sp2_now_ns();
     uint32_t lat_us = (uint32_t)((now_ns > enq_ns ? (now_ns - enq_ns) : 0u) / 1000ULL);
@@ -411,10 +427,9 @@ static void sp2_seq_complete(sp2_ctx_t *s, uint64_t seq, uint64_t enq_ns,
     /* If a slow worker lags far behind, advance window so pipeline never stalls. */
     while (seq >= s->o_next_seq + SP2_REORDER_SLOTS) {
         sp2_reorder_slot_t *old = &s->reorder[s->o_next_seq % SP2_REORDER_SLOTS];
-        if (old->ready && old->seq == s->o_next_seq && old->len > 0) {
+        if (old->ready && old->seq == s->o_next_seq && old->frames.count > 0) {
             s->reorder_to++;
-            sp2_out_push_locked(s, old->data, old->len, old->ts_ms,
-                                old->have_meta ? &old->meta : NULL, old->have_meta);
+            sp2_emit_locked(s, old);
         }
         old->ready = 0;
         s->o_next_seq++;
@@ -423,34 +438,27 @@ static void sp2_seq_complete(sp2_ctx_t *s, uint64_t seq, uint64_t enq_ns,
     if (seq < s->o_next_seq) {
         /* Late burst after a timeout: never emit it out of order (that scrambles SBI
          * blocks and wipes video sync). Drop it; the block-id gap is handled downstream. */
-        if (len > 0) s->reorder_drop++;
+        s->reorder_drop += f->count;
         pthread_mutex_unlock(&s->o_mu);
         return;
     }
     sp2_reorder_slot_t *rs = &s->reorder[seq % SP2_REORDER_SLOTS];
-    if (rs->ready && rs->seq != seq && rs->len > 0) {
-        sp2_out_push_locked(s, rs->data, rs->len, rs->ts_ms,
-                            rs->have_meta ? &rs->meta : NULL, rs->have_meta);
-    }
+    if (rs->seq != seq) sp2_emit_locked(s, rs);
     rs->ready = 1;
     rs->seq = seq;
-    rs->len = len;
     rs->ts_ms = ts_ms;
-    rs->have_meta = (have_meta && meta) ? 1 : 0;
-    if (rs->have_meta && meta) rs->meta = *meta;
-    if (len > 0) memcpy(rs->data, data, len);
+    rs->frames.count = f->count;
+    rs->frames.used = f->used;
+    memcpy(rs->frames.frame, f->frame, f->count * sizeof(f->frame[0]));
+    memcpy(rs->frames.data, f->data, f->used);
     sp2_reorder_flush_locked(s, now_ns);
     pthread_mutex_unlock(&s->o_mu);
 }
 
 typedef struct {
     sp2_ctx_t *s;
-    int got_mpdu;
-    int have_meta;
-    size_t pay_len;
     uint32_t ts_ms;
-    ofdm_pkt_meta_t meta;
-    uint8_t pay[SP2_OUT_MAX_BYTES];
+    sp2_frames_t frames;
 } sp2_worker_cb_t;
 
 static void sp2_on_burst_common(sp2_ctx_t *s,
@@ -571,16 +579,20 @@ static void sp2_on_mpdu(const uint8_t *psdu, size_t len,
                         const ofdm_pkt_meta_t *meta, void *user)
 {
     sp2_worker_cb_t *cb = (sp2_worker_cb_t *)user;
-    if (!psdu || len == 0u || len > SP2_OUT_MAX_BYTES) return;
-    if (meta) {
-        cb->meta = *meta;
-        cb->have_meta = 1;
-    } else {
-        cb->have_meta = 0;
+    sp2_frames_t *f = &cb->frames;
+    if (!psdu || len == 0u) return;
+    if (len > SP2_OUT_MAX_BYTES || f->count == SP2_BURST_FRAMES || len > SP2_BURST_BYTES - f->used) {
+        if (__atomic_fetch_add(&cb->s->frame_drop, 1u, __ATOMIC_RELAXED) == 0u) {
+            fprintf(stderr, "oipc_onboard: a burst had more frames than fit, the rest is lost (frame_drop counts them)\n");
+        }
+        return;
     }
-    memcpy(cb->pay, psdu, len);
-    cb->pay_len = len;
-    cb->got_mpdu = 1;
+    f->frame[f->count].len = len;
+    f->frame[f->count].have_meta = meta != NULL;
+    if (meta) f->frame[f->count].meta = *meta;
+    memcpy(f->data + f->used, psdu, len);
+    f->used += len;
+    f->count++;
 }
 
 /* Once per program: which setting of the air unit has to change. Noise passes the 8-bit check of the header now and
@@ -660,8 +672,7 @@ static void *sp2_worker_thread(void *arg)
         ofdm_rx_set_retry_tier(rx, 0);
 #endif
 
-        cb.got_mpdu = 0;
-        cb.pay_len = 0;
+        cb.frames.count = cb.frames.used = 0;
         /* Capture/enqueue time, NOT worker completion time: concurrent workers finish out
          * of order, and completion timestamps went backwards on the wire-ordered queue,
          * making falcon_core restart streams several times per second. */
@@ -740,9 +751,7 @@ static void *sp2_worker_thread(void *arg)
             __atomic_fetch_add(&s->dec_attempts, cur_att - prev_attempts, __ATOMIC_RELAXED);
             prev_attempts = cur_att;
         }
-        sp2_seq_complete(s, local_seq, local_enq_ns,
-                         cb.pay, cb.got_mpdu ? cb.pay_len : 0u, cb.ts_ms,
-                         cb.have_meta ? &cb.meta : NULL, cb.have_meta);
+        sp2_seq_complete(s, local_seq, local_enq_ns, &cb.frames, cb.ts_ms);
     }
 
     const ofdm_stage_stats_t *st = ofdm_rx_stats(rx);
@@ -753,11 +762,7 @@ static void *sp2_worker_thread(void *arg)
         /* Drain any remaining reorder entries on clean shutdown. */
         for (size_t i = 0; i < SP2_REORDER_SLOTS; i++) {
             sp2_reorder_slot_t *rs = &s->reorder[(s->o_next_seq + i) % SP2_REORDER_SLOTS];
-            if (rs->ready && rs->len > 0) {
-                sp2_out_push_locked(s, rs->data, rs->len, rs->ts_ms,
-                                    rs->have_meta ? &rs->meta : NULL, rs->have_meta);
-            }
-            rs->ready = 0;
+            sp2_emit_locked(s, rs);
         }
     }
     pthread_cond_broadcast(&s->o_cv);
@@ -1935,7 +1940,7 @@ static int sparrow2_format_stats(falcon_rx_transport_t *t, char *out, size_t cap
     int n = snprintf(out, cap,
                      "sdr: ch=%d ant=%d gain=%d agc=%d bw=%u bursts=%llu fcs_ok=%llu fcs_bad=%llu "
                      "usb_lost=%llu ring_drop=%llu cpu_pct=%.1f q_max=%u p95_ms=%.1f hdd_pct=%.1f "
-                     "hdd_skip=%llu mrc_retry=%llu mrc_ok=%llu mrc_skip=%llu reorder_to=%llu reorder_drop=%llu clip=%d",
+                     "hdd_skip=%llu mrc_retry=%llu mrc_ok=%llu mrc_skip=%llu reorder_to=%llu reorder_drop=%llu frame_drop=%llu clip=%d",
                      s->channel, ant, __atomic_load_n(&s->live_gain_db, __ATOMIC_RELAXED), s->agc_en,
                      (unsigned)s->bw_code,
                      (unsigned long long)bursts,
@@ -1948,7 +1953,7 @@ static int sparrow2_format_stats(falcon_rx_transport_t *t, char *out, size_t cap
                      (unsigned long long)mrc_r, (unsigned long long)mrc_ok,
                      (unsigned long long)mrc_skip,
                      (unsigned long long)reorder_to, (unsigned long long)reorder_drop,
-                     clip_now);
+                     (unsigned long long)__atomic_load_n(&s->frame_drop, __ATOMIC_RELAXED), clip_now);
     if (n > 0 && (size_t)n < cap && tc > 0) {
         int m = snprintf(out + n, cap - (size_t)n, " temp=%dC", tc);
         if (m > 0) n += m;

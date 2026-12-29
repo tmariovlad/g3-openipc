@@ -6,10 +6,12 @@ from __future__ import annotations
 import os
 import re
 import signal
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -33,6 +35,11 @@ FLAGS_20 = 0x10200529
 SAMPLES_20 = 15864
 GAIN_20 = 20
 OWN_HOOK_BYTES = 6107
+WRXFWD_BYTES = 17
+
+
+class Skipped(Exception):
+    """What the test needs is not in this tree."""
 
 
 def stream_request(frames: int, antennas: int, samples: int, flags: int) -> str:
@@ -67,13 +74,14 @@ class Run:
         self.env = dict(os.environ, FALCON_ANALOG_DIR=str(self.analog), TG_RUN_ROOT=str(run),
                         TG_RUN_DIR=str(run / "openipc"), OIPC_FAKE_RADIO_LOG=str(self.log_path))
         self.env.update({"OIPC_FAKE_RADIO_" + k.upper(): str(v) for k, v in env.items()})
+        self.port = 19010
         self.proc: subprocess.Popen[str] | None = None
         self.err = ""
 
     def start(self) -> "Run":
         self.proc = subprocess.Popen(
             [str(self.bin), "--channel-id", "00000000", "--wifi-channel", "149", "--width", str(self.width),
-             "--udp-port", "19010"], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+             "--udp-port", str(self.port)], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         return self
 
     def log(self) -> list[str]:
@@ -404,6 +412,97 @@ def test_20_shift_changes(binary: Path, tmp: str) -> None:
         assert decoded(run) == PACKETS, f"{shifts}: {run.err}"
 
 
+def forwarded(run: Run) -> list[bytes]:
+    """The payloads that reach the next program over UDP, in the order they arrive."""
+    got: list[bytes] = []
+    done = threading.Event()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+        sock.bind(("127.0.0.1", 0))
+        sock.settimeout(0.2)
+        run.port = sock.getsockname()[1]
+
+        def listen() -> None:
+            while True:
+                try:
+                    got.append(sock.recv(65536)[WRXFWD_BYTES:])
+                except socket.timeout:
+                    if done.is_set():
+                        return
+
+        listener = threading.Thread(target=listen)
+        listener.start()
+        try:
+            decoded(run)
+        finally:
+            done.set()
+            listener.join()
+    return got
+
+
+def decoder_limit(name: str) -> int:
+    text = (Path(__file__).parent.parent / "service/onboard/ofdm_types.h").read_text()
+    return int(re.search(rf"#define {name}\s+(\d+)u", text)[1])
+
+
+def burst_of(binary: Path, tmp: str, lengths: list[int], every: int) -> tuple[Run, list[tuple[int, int, int]]]:
+    """A capture where each packet is found as a burst of such frames. What came out: packet, place in the burst, length."""
+    run = Run(binary, tmp, 20, iq=capture("mcs2.one"), us=1500, frames=" ".join(map(str, lengths)), every=every)
+    return run, [(*struct.unpack_from("<HH", p), len(p) + 28) for p in forwarded(run)]
+
+
+def test_20_burst_of_frames(binary: Path, tmp: str) -> None:
+    """All frames of a burst are handed on, in the order they were sent, up to the longest the decoder takes."""
+    longest = decoder_limit("OFDM_MAX_PSDU_BYTES")
+    for lengths in ([300, 60], [60, longest, 1500]):
+        run, got = burst_of(binary, tmp, lengths, 1)
+        assert got == [(p, k, n) for p in range(PACKETS) for k, n in enumerate(lengths)], (got, run.err)
+        assert run.stat("frame_drop") == 0 and "more frames" not in run.err, run.err
+
+
+def test_20_burst_too_full(binary: Path, tmp: str) -> None:
+    """No burst that the decoder takes has more frames than this, or more bytes. If one does, the rest is counted."""
+    raw = decoder_limit("OFDM_MAX_BURST_RAW")
+    longest = decoder_limit("OFDM_MAX_PSDU_BYTES")
+    most, most_bytes = raw // 1228 + 1, raw * 1625 // 6144
+    many = most_bytes // longest
+    for lengths, kept in (([40] * (most + 5), list(range(most))),
+                          ([longest] * (many + 2) + [32], [*range(many), many + 2]),
+                          ([100, longest + 1, 100], [0, 2])):
+        run, got = burst_of(binary, tmp, lengths, 8)
+        assert got == [(p, k, lengths[k]) for p in range(0, PACKETS, 8) for k in kept], (got, run.err)
+        assert run.stat("frame_drop") == (len(lengths) - len(kept)) * len(range(0, PACKETS, 8)), run.err
+        assert run.err.count("a burst had more frames than fit") == 1, run.err
+
+
+def test_20_joined_frames(binary: Path, tmp: str) -> None:
+    """The same with the real decoder: frames 4 us apart, which reach it as one burst. Needs the transmitter and the
+    decoder that know such bursts."""
+    if not (Path(__file__).parent / "onboard_ht_modes.py").exists():
+        raise Skipped("no test/onboard_ht_modes.py")
+    import numpy as np
+    import onboard_ht_modes as ht
+
+    def frame(seq: int, size: int = 600, mcs: int = 2, broken: bool = False) -> np.ndarray:
+        psdu = bytearray(ht.make_psdu(size, seq))
+        if broken:
+            psdu[40] ^= 1
+        return ht.frame(bytes(psdu), mcs, seed=1 + seq)
+
+    waves = [ht.joined(f, 80) for f in (
+        [frame(0), frame(1)], [frame(2), frame(3), frame(4)], [frame(5, broken=True), frame(6)],
+        [frame(7), frame(8, broken=True), frame(9)], [ht.block_ack(), frame(10)], [frame(11)],
+        [frame(12, 4053, 4), frame(13, 4053, 3), frame(14, 60)])]
+    path = Path(tmp) / "joined.one"
+    ht.receive(np.random.default_rng(5), waves, 1, 30.0).tofile(path)
+    run = Run(binary, tmp, 20, iq=path, us=1500)
+    sizes = {12: 4053, 13: 4053, 14: 60}
+    want = [ht.make_psdu(sizes.get(i, 600), i)[24:-4] for i in range(15) if i not in (5, 8)]
+    got = forwarded(run)
+    assert got == want, ([(want.index(p) if p in want else "?") for p in got], run.err)
+    assert run.stat("bursts") == len(waves), run.err
+
+
 def test_20_switched_off(binary: Path, tmp: str) -> None:
     """The build for a decoder without 20 MHz says so before it touches the radio; 10 MHz is as ever."""
     binary = Path(sys.argv[3])
@@ -435,6 +534,8 @@ def main() -> int:
             try:
                 job.result()
                 print(f"{name}: ok", flush=True)
+            except Skipped as e:
+                print(f"{name}: skipped: {e}", flush=True)
             except AssertionError as e:
                 bad += 1
                 print(f"{name}: FAILED: {e}", flush=True)

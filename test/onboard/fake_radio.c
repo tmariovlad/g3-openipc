@@ -18,11 +18,15 @@
  *                          of the file are the top 8 of the radio's 12 bits, which is a shift of 4; a smaller one sends
  *                          more of the low bits and saturates earlier, a larger one loses bits
  *   OIPC_FAKE_RADIO_LEVEL  one-antenna streams: the peak that a frame's header names (default: the samples' own)
+ *   OIPC_FAKE_RADIO_FRAMES the lengths of the frames, checksum included, that the decoder finds where there is one, e.g.
+ *                          "300 60": a burst of several without a capture of it. The real one decides when it is found
+ *   OIPC_FAKE_RADIO_EVERY  only in every so many packets, by their sequence number; the others vanish (default 1)
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include "iq_cap_safety.h"
+#include "ofdm_types.h"
 #include "oipc_radio_hook.h"
 #include "radio_guard.h"
 
@@ -442,4 +446,49 @@ oipc_heat __wrap_oipc_heat_step(oipc_heat_watch *w, int64_t now_ms)
     (void)now_ms;
     w->c = 45;
     return OIPC_HEAT_OK;
+}
+
+/* ---- the decoder's hand-over ---- */
+
+static struct finder { ofdm_mpdu_cb to; void *user; } g_finders[8];
+static unsigned g_finders_n;
+
+/* Frames of wfb-ng for channel id 0. The payload starts with the packet's sequence number and the place in the burst. */
+static void several(const uint8_t *psdu, size_t len, const ofdm_pkt_meta_t *meta, void *user)
+{
+    static const uint8_t head[22] = { 8, 1, 0, 0, 255, 255, 255, 255, 255, 255, 0x57, 0x42, 0, 0, 0, 0, 0x57, 0x42 };
+    const struct finder *f = (const struct finder *)user;
+    if (len < 24u) abort();
+    const uint16_t seq = (uint16_t)((psdu[22] | psdu[23] << 8) >> 4);
+    if (seq % env_num("OIPC_FAKE_RADIO_EVERY", 1) != 0) return;
+    const char *at = getenv("OIPC_FAKE_RADIO_FRAMES");
+    for (uint16_t k = 0; *at; k++) {
+        static const size_t cap = 8192u;
+        char *end;
+        const size_t n = strtoul(at, &end, 10);
+        if (end == at || n < 32u || n > cap) abort();
+        at = end;
+        uint8_t *one = calloc(1, n); /* of its exact size, so that the sanitizers see a read past its end */
+        if (!one) abort();
+        memcpy(one, head, sizeof(head));
+        memcpy(one + 22, psdu + 22, 2);
+        memcpy(one + 24, &seq, 2);
+        memcpy(one + 26, &k, 2);
+        f->to(one, n, meta, f->user);
+        free(one);
+    }
+}
+
+ofdm_rx_t *__real_ofdm_rx_create(const ofdm_cfg_t *cfg);
+ofdm_rx_t *__wrap_ofdm_rx_create(const ofdm_cfg_t *cfg)
+{
+    const char *frames = getenv("OIPC_FAKE_RADIO_FRAMES");
+    if (!frames || !cfg->on_mpdu) return __real_ofdm_rx_create(cfg);
+    const unsigned i = __atomic_fetch_add(&g_finders_n, 1u, __ATOMIC_RELAXED);
+    if (i >= sizeof(g_finders) / sizeof(g_finders[0])) abort();
+    g_finders[i] = (struct finder){ cfg->on_mpdu, cfg->user };
+    ofdm_cfg_t c = *cfg;
+    c.on_mpdu = several;
+    c.user = &g_finders[i];
+    return __real_ofdm_rx_create(&c);
 }

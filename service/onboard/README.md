@@ -38,6 +38,12 @@ commit `6511e516c225375950d3e0d9d5ceb6f2df4fd497`
   full (real-time path). After decode, bursts that arrive too late for the
   48-slot reorder window or after a hold timeout are discarded; the 64-slot
   output queue drops the oldest entry when full (`o_drops`).
+- **Several frames in a burst.** The decoder may call `on_mpdu` more than once for
+  a burst. All its frames are handed on in the order they were sent, in the
+  burst's place in the reorder window (Falcon kept only the last). A slot is as
+  large as the longest burst can fill, in frames of one symbol and in bytes at
+  the fastest rate; what does not fit is counted (`frame_drop`) and named once
+  on stderr.
 - Frames whose HT-SIG announces STBC, LDPC or a short guard interval are refused and counted
   (`ht_stbc`, `ht_ldpc`, `ht_sgi`); Falcon decoded them to a bad FCS. When there are several and more
   of them than good frames, the transport names the setting once on stderr.

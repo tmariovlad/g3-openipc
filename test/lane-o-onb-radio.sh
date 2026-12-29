@@ -11,7 +11,7 @@ trap 'rm -rf "$work"' EXIT
 
 WRAP=()
 for call in ioctl poll iqcap_radio_open_hooked iqcap_radio_load_unmodified \
-  iqcap_gfsk_quiet iqcap_radio_put_back iqcap_radio_is_back oipc_soc_read oipc_heat_step; do
+  ofdm_rx_create iqcap_gfsk_quiet iqcap_radio_put_back iqcap_radio_is_back oipc_soc_read oipc_heat_step; do
   WRAP+=("-Wl,--wrap=$call")
 done
 
