@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
  * Receive-only devourer backend for RTL8812EU (0bda:a81a). This source expects
- * devourer headers and libraries from the pinned commit, but the current mod
- * manifest does not yet build this binary.
+ * devourer headers and libraries from commit
+ * 8bb97044b9d59fd167ec3f3cd0c84fd76f72b816:
+ * https://github.com/OpenIPC/devourer/tree/8bb97044b9d59fd167ec3f3cd0c84fd76f72b816
+ * The integration targets the 8822E path only.
  */
 #include "oipc_usb_devourer.h"
 
@@ -185,13 +187,12 @@ extern "C" int oipc_usb_devourer_run(const char *usb_device_path, uint32_t chann
         usleep(200000);
     }
 
-    if (rx_failed.load()) {
-        rc = -EIO;
-    }
-
     radio->StopRxLoop();
     if (rx_thread.joinable()) {
         rx_thread.join();
+    }
+    if (rx_failed.load()) {
+        rc = -EIO;
     }
 
     radio.reset();

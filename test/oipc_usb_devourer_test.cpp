@@ -93,5 +93,16 @@ int main()
     assert(stats().libusb_close_calls == 1);
     assert(stats().libusb_exit_calls == 1);
 
+    reset();
+    config().signal_stop_on_install = true;
+    config().init_throws = true;
+    config().init_throws_after_stop = true;
+    assert(oipc_usb_devourer_run(dev, channel_id, 36u, 20u, 5600u) == -EIO);
+    assert(stats().radio_init_calls == 1);
+    assert(stats().radio_stop_calls == 1);
+    assert(stats().fwd_close_calls == 1);
+    assert(stats().libusb_close_calls == 1);
+    assert(stats().libusb_exit_calls == 1);
+
     return 0;
 }

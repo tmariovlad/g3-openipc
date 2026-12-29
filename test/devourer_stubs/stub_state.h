@@ -17,6 +17,7 @@ struct Config {
     bool create_radio = true;
     bool signal_stop_on_install = false;
     bool init_throws = false;
+    bool init_throws_after_stop = false;
     bool init_returns = true;
     bool emit_packet = false;
     bool fwd_open_fails = false;

@@ -19,24 +19,25 @@ enum {
     USB_FWD_HDR_LEN = USB_FWD_OFF_BW + 1,
 };
 
-/* 802.11 data/RTS ToDS MPDU layout used on the wfb-ng air link. */
+/* 802.11 addresses and frame-control bytes used by wfb-ng over the air. */
 enum {
-    WFB80211_MAC_LEN = 24,
-    WFB80211_DA = 4,
-    WFB80211_SA = 10,
-    WFB80211_BSSID = 16,
-    WFB80211_OUI_HI = 10,
-    WFB80211_OUI_LO = 11,
-    WFB80211_SA_ID = 12,
-    WFB80211_BSS_ID = 18,
-    WFB80211_OUI_A = 0x57u,
-    WFB80211_OUI_B = 0x42u,
-    WFB80211_FC_DATA = 0x08u,
-    WFB80211_FC_RTS = 0xb4u,
-    WFB80211_FC1_TODS = 0x01u,
+    USB_WFB_HDR_LEN = 24,
+    USB_WFB_FC0_OFF = 0,
+    USB_WFB_FC1_OFF = 1,
+    USB_WFB_RA_OFF = 4,
+    USB_WFB_TA_OFF = 10,
+    USB_WFB_BSSID_OFF = 16,
+    USB_WFB_CHANNEL_TA_OFF = 12,
+    USB_WFB_CHANNEL_BSSID_OFF = 18,
+    USB_WFB_ADDR_LEN = 6,
+    USB_WFB_PREFIX_A = 0x57u,
+    USB_WFB_PREFIX_B = 0x42u,
+    USB_WFB_FC0_DATA = 0x08u,
+    USB_WFB_FC0_RTS = 0xb4u,
+    USB_WFB_FC1_TODS = 0x01u,
 };
 
-static const uint8_t wfb80211_bcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+static const uint8_t usb_wfb_broadcast[USB_WFB_ADDR_LEN] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
 
 static void put_be16(uint8_t *p, uint16_t v)
 {
@@ -44,16 +45,28 @@ static void put_be16(uint8_t *p, uint16_t v)
     p[1] = (uint8_t)v;
 }
 
+
 static uint32_t rd_be32(const uint8_t *p)
 {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
-static oipc_usb_wfb_mpdu_out drop(unsigned char why)
+static int is_supported_fc(uint8_t fc0, uint8_t fc1)
 {
-    oipc_usb_wfb_mpdu_out out = {.take = 0, .why = why, .bytes = NULL, .nbytes = 0};
+    if (fc1 != USB_WFB_FC1_TODS) {
+        return 0;
+    }
+    return (fc0 == USB_WFB_FC0_DATA || fc0 == USB_WFB_FC0_RTS);
+}
 
-    return out;
+static int is_broadcast_ra(const uint8_t *addr)
+{
+    return memcmp(addr, usb_wfb_broadcast, sizeof(usb_wfb_broadcast)) == 0;
+}
+
+static int has_wfb_prefix(const uint8_t *addr)
+{
+    return addr[0] == USB_WFB_PREFIX_A && addr[1] == USB_WFB_PREFIX_B;
 }
 
 size_t oipc_usb_wrxfwd_wire_size(void)
@@ -76,43 +89,35 @@ size_t oipc_usb_wrxfwd_encode(uint8_t *buf, size_t cap, const oipc_usb_wrxfwd *f
     return USB_FWD_HDR_LEN;
 }
 
-oipc_usb_wfb_mpdu_out oipc_usb_wfb_mpdu(const uint8_t *mpdu, size_t len, uint32_t channel_id)
+const uint8_t *oipc_usb_wfb_payload(const uint8_t *mpdu, size_t len, uint32_t channel_id, size_t *payload_len)
 {
-    uint8_t fc0;
-    uint8_t fc1;
-
-    if (mpdu == NULL) {
-        return drop(OIPC_USB_WFB_DROP_SHORT);
-    }
-    if (len < WFB80211_MAC_LEN) {
-        return drop(OIPC_USB_WFB_DROP_SHORT);
+    if (payload_len != NULL) {
+        *payload_len = 0;
     }
 
-    fc0 = mpdu[0];
-    fc1 = mpdu[1];
-    if (fc1 != WFB80211_FC1_TODS || (fc0 != WFB80211_FC_DATA && fc0 != WFB80211_FC_RTS)) {
-        return drop(OIPC_USB_WFB_DROP_FRAME);
-    }
-    if (memcmp(mpdu + WFB80211_DA, wfb80211_bcast, sizeof(wfb80211_bcast)) != 0) {
-        return drop(OIPC_USB_WFB_DROP_FRAME);
-    }
-    if (mpdu[WFB80211_OUI_HI] != WFB80211_OUI_A || mpdu[WFB80211_OUI_LO] != WFB80211_OUI_B) {
-        return drop(OIPC_USB_WFB_DROP_VENDOR);
-    }
-    if (rd_be32(mpdu + WFB80211_SA_ID) != channel_id) {
-        return drop(OIPC_USB_WFB_DROP_SESSION);
-    }
-    if (rd_be32(mpdu + WFB80211_BSS_ID) != channel_id) {
-        return drop(OIPC_USB_WFB_DROP_SESSION);
-    }
-    if (len <= WFB80211_MAC_LEN) {
-        return drop(OIPC_USB_WFB_DROP_NOTHING);
+    if (mpdu == NULL || len <= USB_WFB_HDR_LEN) {
+        return NULL;
     }
 
-    return (oipc_usb_wfb_mpdu_out){
-        .take = 1,
-        .why = 0,
-        .bytes = mpdu + WFB80211_MAC_LEN,
-        .nbytes = len - WFB80211_MAC_LEN,
-    };
+    if (!is_supported_fc(mpdu[USB_WFB_FC0_OFF], mpdu[USB_WFB_FC1_OFF])) {
+        return NULL;
+    }
+    if (!is_broadcast_ra(mpdu + USB_WFB_RA_OFF)) {
+        return NULL;
+    }
+    if (!has_wfb_prefix(mpdu + USB_WFB_TA_OFF) || !has_wfb_prefix(mpdu + USB_WFB_BSSID_OFF)) {
+        return NULL;
+    }
+    if (rd_be32(mpdu + USB_WFB_CHANNEL_TA_OFF) != channel_id) {
+        return NULL;
+    }
+    if (rd_be32(mpdu + USB_WFB_CHANNEL_BSSID_OFF) != channel_id) {
+        return NULL;
+    }
+
+    if (payload_len != NULL) {
+        *payload_len = len - USB_WFB_HDR_LEN;
+    }
+
+    return mpdu + USB_WFB_HDR_LEN;
 }

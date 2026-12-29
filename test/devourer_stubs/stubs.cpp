@@ -61,6 +61,11 @@ class FakeRadio : public IRadio {
         st.init_width_mhz = (ch.ChannelWidth == CHANNEL_WIDTH_40) ? 40u : ((ch.ChannelWidth == CHANNEL_WIDTH_80) ? 80u : 20u);
 
         if (cfg.init_throws) {
+            if (cfg.init_throws_after_stop) {
+                while (!stop_.load()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            }
             throw std::runtime_error("Init failure");
         }
 
