@@ -48,7 +48,7 @@ A request is six 32-bit words, `0x494a444f`, command, `a0` to `a3`, and data for
 
 | Command | Arguments | Status |
 |---|---|---|
-| 1 ping | | `0x4f490001`; then 8 words: tick, three registers of the capture engine, two of the radio, where DJI's firmware says that engine is, 1 if USB sends in large blocks |
+| 1 ping | | `0x4f490001`; then 9 words: tick, three registers of the capture engine, two of the radio, where DJI's firmware says that engine is, 1 if USB sends in large blocks, the frame buffer's address in fast RAM or 0 |
 | 4 read | address, bytes (1 MiB at most) | 0, then the bytes |
 | 8 batch write | pairs (64 at most), then address and value each | how many were written |
 | 9 tune | channel word (0x0810 to 0x0887, 0x08ec to 0x0adf) | 0, `0xe0000002` not a channel, `0xe0000003` the radio did not follow |
@@ -117,5 +117,6 @@ bash tools/build_hook.sh OUT_DIR  # the image alone; ANDROID_NDK_HOME, or clang 
 - The stream loop as a whole. It was rewritten around the original's waiting and gap measurement, not copied unchanged.
 - Its speed. The core has about 20 cycles for a sample. The packer's inner loop has 45 instructions for four
   samples, OpenOFDM's 47, but it lies elsewhere in memory. The trailer says how many cycles it took and what was lost.
+  A ping tells whether the frame buffer landed in the core's fast RAM; if not, a frame costs more.
 - The packer's saturating instruction: the tests run the C version of it.
 - That the whole firmware gets along without the parts that were cut.

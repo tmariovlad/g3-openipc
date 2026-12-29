@@ -12,6 +12,8 @@
 #define OIPC_HOOK_PROTO          0x4f490001u
 #define OIPC_HOOK_PING_ENGINE    6u          /* the capture engine's address as DJI's firmware has it. The hook uses 0x50020000 */
 #define OIPC_HOOK_PING_USB_WIDE  7u          /* 1: USB sends in large blocks */
+#define OIPC_HOOK_PING_FAST      8u          /* where frames are made: an address 0x200xxxxx is the core's fast RAM. 0: the firmware
+                                              * had no room there, they are made in shared RAM, which costs time */
 
 /* The one stream it sends: [int8 I, int8 Q] a sample, one antenna, a 16-byte header before each frame's samples */
 #define OIPC_HOOK_FMT            12u

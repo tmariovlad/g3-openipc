@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-/* The hook as it is, on a simulated radio (radio_sim.h): requests in, answers and the registers looked at. */
+/*
+ * The hook as it is, on a simulated radio (radio_sim.h): requests in, answers and the registers looked at.
+ * With an argument: no test, but the log of what the hook does to the radio, in its order. test/lane-o-hook.sh compares it
+ * with the stored one, test/hook/hook_log.txt.
+ */
+#include <math.h>
 #include "radio_sim.h"
-
-uint32_t __bss_end;             /* named by the hook's start function, which is not called here */
 #include "hook.c"
 
 static int bad;
@@ -18,6 +21,7 @@ static void radio(const char *what)
     sim_start(2284u);
     rq_n = rq_at = 0u;
     /* the hook's own memory, as its start function clears it */
+    g_task_handle = NULL; g_pk_fast = NULL;
     g_usb_wide = 0u; g_pk_rf_cfg = 0u; g_pk_armed = 0u; g_pk_ant = 0u; g_pk_rd = 0u; g_pk_seq = 0u;
     g_rx_on = g_rx_asked = g_win_old = 0u;
     memset(&g_win, 0, sizeof(g_win)); memset(&g_pk_gw, 0, sizeof(g_pk_gw)); memset(&g_pk_pwr, 0, sizeof(g_pk_pwr));
@@ -32,11 +36,13 @@ static void ask(uint32_t cmd, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3
     rq_at += (uint32_t)sizeof(h) + words * 4u;
 }
 
+/* What was asked for since the last run: by the task that the start function made, if that ran, or by the task alone */
 static void run(void)
 {
     sim.req = rq_buf; sim.req_len = rq_len; sim.req_n = rq_n; sim.req_i = 0u;
     sim.out_len = 0u;
-    if (!setjmp(sim.done)) odji_sdr_task(NULL);
+    if (sim.entry) sim_run_task();
+    else if (!setjmp(sim.done)) odji_sdr_task(NULL);
     rq_n = rq_at = 0u;
 }
 
@@ -100,6 +106,60 @@ static uint32_t stream(size_t at, const struct odji_rsp *r, uint32_t frames, str
 
 #define F20 0x30200529u
 
+/* From the firmware's start list on: our data cleared, DJI's start function called, the task made, a stream from it */
+static void start(void)
+{
+    for (int big = 1; big >= 0; big--) {
+        radio(big ? "start" : "start without room for the big stack");
+        sim.no_big_stack = !big;
+        CHECK(odji_omc_hook() == (int)SIM_INIT_SAYS && sim.inits == 1u, "omc_init called %u times", (unsigned)sim.inits);
+        CHECK(sim_bss[0] == 0x5a5a5a5au && !sim_bss[1] && !sim_bss[2] && !sim_bss[3] && sim_bss[4] == 0x5a5a5a5au,
+              "our data and nothing else is cleared");
+        CHECK(sim.creates == (big ? 1u : 2u) && sim.entry == (big ? odji_sdr_task_big : odji_sdr_task), "%u tasks", (unsigned)sim.creates);
+        CHECK(sim.stack_size >= 0x1000u + (big ? PK_FAST_LEN : 0u), "a stack of %u bytes", (unsigned)sim.stack_size);
+        if (!sim.entry) return;
+        ask(CMD_PING, 0, 0, 0, 0, NULL, 0);
+        ask(CMD_IQ_STREAM_PACKED, 4u, 4u, 0u, F20, NULL, 0);
+        run();
+        const uint32_t fast = word(16u + 4u * OIPC_HOOK_PING_FAST);
+        CHECK(big ? fast >> 20 == 0x200u && fast % 32u == 0u && fast == (uint32_t)(uintptr_t)g_pk_fast : fast == 0u, "the frame is at %08x", (unsigned)fast);
+        size_t at = 0; struct iqp_stats st; next_k = 0u;
+        (void)answer(&at, CMD_PING);
+        const size_t p = at;
+        const struct odji_rsp rs = answer(&at, CMD_IQ_STREAM_PACKED);
+        CHECK(stream(p + 16u, &rs, 4u, &st) == 0u, "lost");
+        const struct iqp_frame_hdr *const fh = big ? (const void *)g_pk_fast : (const void *)sim_ram(PK_OUT_CACHED);
+        CHECK(fh->magic == IQP_MAGIC && fh->seq == 3u, "the last frame was made elsewhere");
+    }
+}
+
+/* The oscillator's step for each clock the converter can have: half a megahertz in 2^32ths of that clock, in the two
+ * instructions that load it. With any other clock nothing is changed and there is no stream. */
+static void oscillator(void)
+{
+    static const uint16_t dji[4] = L1C_NCO_STOCK;
+    for (uint32_t div = 0x1fu; div < 0x28u; div++) {
+        radio("oscillator");
+        *sim_reg(AFE_PLL_FBDIV_REG) = 0xabc000u | div;
+        ask(CMD_IQ_STREAM_PACKED, 1u, 4u, 0u, F20, NULL, 0);
+        run();
+        size_t at = 0;
+        const struct odji_rsp r = answer(&at, CMD_IQ_STREAM_PACKED);
+        const uint16_t *const c = (const uint16_t *)(const void *)sim_ram(L1C_NCO_PATCH_ADDR);
+        if (div != 0x25u && div != 0x21u) {
+            CHECK(r.status == 0u && r.len == 0u && !memcmp(c, dji, 8) && sim.arms == 0u, "divider %x: status %08x", (unsigned)div, (unsigned)r.status);
+            continue;
+        }
+        CHECK(r.len == 31744u + 96u, "divider %x: no stream", (unsigned)div);
+        CHECK((c[0] & 0xfbf0u) == 0xf240u && (c[2] & 0xfbf0u) == 0xf2c0u && !(c[1] & 0x8f00u) && !(c[3] & 0x8f00u), "movw r0; movt r0");
+        uint32_t half[2];
+        for (unsigned i = 0; i < 2; i++)
+            half[i] = (c[2 * i] & 0xfu) << 12 | (c[2 * i] >> 10 & 1u) << 11 | (c[2 * i + 1] >> 12 & 7u) << 8 | (c[2 * i + 1] & 0xffu);
+        const double clock = 52e6 * (div + 1u) / 8.0;
+        CHECK((half[1] << 16 | half[0]) == (uint32_t)lround(500e3 / clock * 4294967296.0), "divider %x: step %04x%04x", (unsigned)div, (unsigned)half[1], (unsigned)half[0]);
+    }
+}
+
 static void ping_and_memory(void)
 {
     radio("ping");
@@ -111,7 +171,7 @@ static void ping_and_memory(void)
     run();
     size_t at = 0;
     struct odji_rsp r = answer(&at, CMD_PING);
-    CHECK(r.status == OIPC_HOOK_PROTO && r.len == 32u, "status %08x", (unsigned)r.status);
+    CHECK(r.status == OIPC_HOOK_PROTO && r.len == 36u && word(16u + 4u * OIPC_HOOK_PING_FAST) == 0u, "status %08x", (unsigned)r.status);
     CHECK(word(16u + 4u * OIPC_HOOK_PING_ENGINE) == 0x50020000u && word(16u + 4u * OIPC_HOOK_PING_USB_WIDE) == 1u, "base %08x, wide %u", (unsigned)word(40u), (unsigned)word(44u));
     CHECK(answer(&at, 99u).status == 0xdead0001u, "unknown");
     CHECK(answer(&at, 37u).status == 0xdead0001u, "unknown");
@@ -384,8 +444,73 @@ static void tunes(void)
     CHECK(answer(&at, CMD_TUNE_5G).status == 0xe0000003u, "it said yes");
 }
 
-int main(void)
+/* ---- The log ---- */
+
+static void show(void)
 {
+    printf("\n== %s ==\n", now);
+    sim_log_print();
+}
+
+static void log_all(void)
+{
+    const uint32_t keep = F20 | IQP_F_KEEP;
+    /* (USB's buffers are in the first part only) */
+    static const uint32_t gain[4] = { 0x71248f40u, 1u, 0x71277468u, 5u };
+    sim_log_on = 1;
+    puts("# What fw/hook/hook.c does to the radio, in its order: registers and L1C's memory (address = what it holds afterwards),\n"
+         "# barriers, delays, calls of the firmware, transfers over USB. Made on the simulated radio by test/hook/hook_sim_test.c, not\n"
+         "# recorded on goggles. The addresses are those of fw/hook/g3_fw.h, which names their origin.\n"
+         "# To renew it: bash test/lane-o-hook.sh --renew-log. Read the difference first: each line is something the radio's hardware\n"
+         "# or DJI's firmware sees, and nothing else in the tests would notice that it went or moved.");
+
+    radio("the start, a ping, a tune, a stream with the frame in fast RAM, DJI's settings again");
+    (void)odji_omc_hook();
+    ask(CMD_PING, 0, 0, 0, 0, NULL, 0);
+    ask(CMD_TUNE_5G, 2300u, 0, 0, 0, NULL, 0);
+    ask(CMD_IQ_STREAM_PACKED, 2u, 4u, 0u, F20, NULL, 0);
+    ask(CMD_RESTORE_DIGITAL, 0, 0, 0, 0, NULL, 0);
+    run();
+    show();
+
+    radio("the start without room for the big stack");
+    sim.no_big_stack = 1;
+    (void)odji_omc_hook();
+    show();
+
+    radio("the frame in shared RAM; carried on after a tune and a gain; other filters; the last stream not to be kept");
+    g_usb_wide = 1u;
+    ask(CMD_IQ_STREAM_PACKED, 2u, 2u, 0u, keep, NULL, 0);
+    ask(CMD_TUNE_5G, 2300u, 0, 0, 0, NULL, 0);
+    ask(CMD_W32_BATCH, 2u, 0, 0, 0, gain, 4u);
+    ask(CMD_IQ_STREAM_PACKED, 2u, 2u, 0u, keep | IQP_F_CONTINUE, NULL, 0);
+    ask(CMD_IQ_STREAM_PACKED, 1u, 2u, 0u, keep & ~IQP_F_WIDE_RF, NULL, 0);
+    ask(CMD_IQ_STREAM_PACKED, 1u, 2u, 0u, F20 & ~IQP_F_WIDE_RF, NULL, 0);
+    run();
+    show();
+
+    radio("without the cache, the search not held but closed, the converter's other clock");
+    g_usb_wide = 1u;
+    *sim_reg(AFE_PLL_FBDIV_REG) = 0x21u;
+    *sim_ram(L1C_SEARCH_STATE_REG) = 2u;
+    ask(CMD_IQ_STREAM_PACKED, 1u, 1u, 0u, F20 & ~(IQP_F_CACHED | IQP_F_HOLD), NULL, 0);
+    run();
+    show();
+
+    radio("a converter clock it does not know");
+    g_usb_wide = 1u;
+    *sim_reg(AFE_PLL_FBDIV_REG) = 0x20u;
+    ask(CMD_IQ_STREAM_PACKED, 1u, 1u, 0u, F20, NULL, 0);
+    run();
+    show();
+}
+
+int main(int argc, char **argv)
+{
+    (void)argv;
+    if (argc > 1) { log_all(); return 0; }
+    start();
+    oscillator();
     ping_and_memory();
     writes();
     pointer();

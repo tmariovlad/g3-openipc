@@ -933,7 +933,7 @@ COLD static void odji_sdr_task(void *arg)
 
         switch (req->cmd) {
         case CMD_PING: {
-            uint32_t info[8];
+            uint32_t info[9];
             info[0] = XTASK_GET_TICK();
             info[1] = REG32(IQ_DUMP_BASE + 0x00u);
             info[2] = REG32(IQ_DUMP_BASE + 0x24u);
@@ -942,6 +942,7 @@ COLD static void odji_sdr_task(void *arg)
             info[5] = REG32(G3_PING_REG1);
             info[OIPC_HOOK_PING_ENGINE] = REG32(L1C_DUMP_BASE_PTR);
             info[OIPC_HOOK_PING_USB_WIDE] = g_usb_wide;
+            info[OIPC_HOOK_PING_FAST] = (uint32_t)(uintptr_t)g_pk_fast;
             send_rsp(opened, CMD_PING, OIPC_HOOK_PROTO, info, sizeof(info));
             break;
         }

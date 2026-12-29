@@ -12,7 +12,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 for t in write_rule_test packer_test hook_sim_test; do
-  cc -std=gnu11 -O2 -Wall -Wextra -Werror -I test/hook -I fw/hook -I include "test/hook/$t.c" -o "$work/$t"
+  cc -std=gnu11 -O2 -Wall -Wextra -Werror -I test/hook -I fw/hook -I include "test/hook/$t.c" -o "$work/$t" -lm
   "$work/$t"
 done
 
