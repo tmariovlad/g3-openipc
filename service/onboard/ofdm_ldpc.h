@@ -49,7 +49,7 @@ typedef struct {
  * max_iter: limit per code word. 0 only checks the hard decisions. st may be NULL.
  * Returns 0 when every code word fulfils its parity checks, 1 when one does not (decoding stops there, the
  * rest of out is zero), -1 when an argument is wrong (out is not touched). Keeps no state, allocates nothing and
- * needs about 12 KiB of stack. */
+ * needs about 20 KiB of stack. */
 int ofdm_ldpc_decode(const ofdm_ldpc_plan_t *plan, const int8_t *llr, uint32_t n_llr,
                      uint8_t *out, uint32_t out_size, unsigned max_iter, ofdm_ldpc_stats_t *st);
 

@@ -95,6 +95,35 @@ Tinkerglass-Mod-Falcon (copied sources)
   are kept beside those sources. Its third_party/falcon-link (GPL-2.0, from
   Falcon-FPV) is not copied.
 
+802.11n LDPC parity check matrices
+  https://github.com/tavildar/LDPC at commit 05ee7f4af36ed5dacf52861315af68b8a17e71e0,
+  LdpcC/WiFiLDPC.h: the shift table of service/onboard/ofdm_ldpc.c.
+  MIT License, Copyright (c) 2026 Saurabh Tavildar
+
+  https://github.com/simgunz/802.11n-ldpc at commit 615b59463386574bf266228ab70f0dddbc8ce227,
+  protoH/: the shift tables of test/oipc_ldpc_ref.py, kept apart to check the others.
+  MIT License, Copyright (c) 2021 Simone Gaiarin
+
+  Both under these terms:
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
 third_party/ceva-sdk
   The CEVA-XC assembler and simulator from https://github.com/wdunn001/g3-walksnail
   dsp/ceva/sdk/, first written for tinkerglass-mod-open-ofdm (git
