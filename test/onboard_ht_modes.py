@@ -107,9 +107,9 @@ def bcc_symbols(length: int, mcs: int, stbc: bool) -> int:
 
 
 def frame(psdu: bytes, mcs: int, *, chains: int = 1, stbc: bool = False, sgi: bool = False, ldpc=None, seed: int = 0x5D,
-          ht_sig=None) -> np.ndarray:
+          ht_sig=None, l_len=None) -> np.ndarray:
     """Samples of each chain, [chains, n], unit power in all. ldpc: function (bits, mcs, stbc) -> coded bits, or None for BCC.
-    ht_sig: {bit: value} to change in HT-SIG, for modes that are only announced."""
+    ht_sig: {bit: value} to change in HT-SIG, for modes that are only announced. l_len: another LENGTH for L-SIG."""
     if stbc:
         chains = 2
     per_tone = BITS[mcs]
@@ -142,7 +142,7 @@ def frame(psdu: bytes, mcs: int, *, chains: int = 1, stbc: bool = False, sgi: bo
     send(lambda c: LLTF, 52, 32, legacy_shift, 160)
     ltfs = 2 if stbc else 1
     air = 36 + 4 * (ltfs - 1) + (4 * -(-n_sym * 9 // 10) if sgi else 4 * n_sym)  # us in a 20 MHz channel
-    l_len = -(-(air - 20) // 4) * 3 - 3
+    l_len = l_len or -(-(air - 20) // 4) * 3 - 3
     lsig = [1, 1, 0, 1, 0] + [(l_len >> i) & 1 for i in range(12)]
     lsig += [sum(lsig) & 1] + [0] * 6
     hsig = [(mcs >> i) & 1 for i in range(7)] + [0] + [(length >> i) & 1 for i in range(16)]
@@ -213,12 +213,12 @@ def joined(frames, gap: int) -> np.ndarray:
     return np.concatenate([x for f in frames for x in (f, quiet)], 1)
 
 
-def make_psdu(length: int, seq: int) -> bytes:
+def make_psdu(length: int, seq: int, good: bool = True) -> bytes:
     """A data MPDU with the payload that ofdm_bench_main.c expects of this sequence number."""
     head = bytes([8, 1, 0, 0]) + b"\xff" * 6 + b"\x57\x42" + bytes(4) + b"\x57\x42" + bytes(4)
     head += struct.pack("<H", (seq << 4) & 0xFFFF)
     body = head + bytes((seq * 17 + j) & 0xFF for j in range(length - 28))
-    return body + struct.pack("<I", zlib.crc32(body))
+    return body + struct.pack("<I", zlib.crc32(body) ^ (0 if good else 1))
 
 
 def receive(rng, frames, antennas: int, snr_db: float, echo: float = 0.0, ppm: float = 0.0,
@@ -276,12 +276,14 @@ def main() -> int:
     ap.add_argument("--ppm", type=float, default=0.0)
     ap.add_argument("--joined", type=int, metavar="GAP", help="all packets in a row, this many samples apart")
     ap.add_argument("--block-ack", type=int, metavar="GAP", help="a legacy frame this many samples before each packet")
+    ap.add_argument("--l-sig-length", type=int)
+    ap.add_argument("--bad-fcs", action="store_true")
     ap.add_argument("--ht-sig", action="append", default=[], metavar="BIT=VALUE", help="change a bit of HT-SIG only")
     ap.add_argument("--seed", type=int, default=5)
     a = ap.parse_args()
     rng = np.random.default_rng(a.seed)
     bits = {int(at): int(v) for at, v in (x.split("=") for x in a.ht_sig)}
-    frames = [frame(make_psdu(a.bytes, i), a.mcs, chains=a.chains, stbc=a.stbc, sgi=a.sgi, ht_sig=bits,
+    frames = [frame(make_psdu(a.bytes, i, not a.bad_fcs), a.mcs, chains=a.chains, stbc=a.stbc, sgi=a.sgi, ht_sig=bits, l_len=a.l_sig_length,
                     seed=1 + int(rng.integers(127))) for i in range(a.packets)]
     if a.block_ack is not None:
         frames = [joined([block_ack(f.shape[0]), f], a.block_ack) for f in frames]

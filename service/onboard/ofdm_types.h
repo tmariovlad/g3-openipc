@@ -62,6 +62,8 @@ typedef struct {
     int32_t        snr_db_x10;    /* rough SNR estimate in tenths of dB */
 } ofdm_pkt_meta_t;
 
+/* Called once for each frame with a good checksum, in the order they were on the air, on the thread that called the decoder;
+ * a burst can hold several. psdu and meta are valid only during the call. */
 typedef void (*ofdm_mpdu_cb)(const uint8_t *psdu, size_t len,
                              const ofdm_pkt_meta_t *meta, void *user);
 typedef void (*ofdm_burst2_cb)(const int8_t *i1, const int8_t *q1,
@@ -82,6 +84,8 @@ typedef struct {
     ofdm_mpdu_cb    on_mpdu;
     void           *user;
     ofdm_ant_shared_t *ant_shared; /* optional OFDM_ANT_AUTO lock-score table */
+    int           (*load_tier)(void *user); /* optional: the tier for ofdm_rx_set_retry_tier, asked before each further
+                                             * frame of a burst */
 } ofdm_cfg_t;
 
 typedef struct {

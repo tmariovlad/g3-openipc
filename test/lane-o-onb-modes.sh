@@ -13,6 +13,11 @@ export OPENBLAS_NUM_THREADS=1
 cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
   -I"$ONB" "$ONB"/ofdm_{tables,squelch,resample,fft_eq,viterbi,rx,bench_main}.c -lm -lpthread -o "$work/bench"
 
+cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+  -I"$ONB" "$ROOT/test/oipc_onboard_burst_test.c" "$ONB"/ofdm_{tables,squelch,resample,fft_eq,viterbi,rx}.c \
+  -Wl,--wrap=ofdm_resample_1536_to_1000 -Wl,--wrap=ofdm_viterbi_decode_r12_ex -Wl,--wrap=ofdm_viterbi_decode_r34_ex \
+  -Wl,--wrap=ofdm_sync_and_demod -lm -lpthread -o "$work/burst_test"
+
 value() { { grep -oE "\b$2=[0-9]+" <<<"$1" || true; } | tail -n 1 | cut -d= -f2; }
 
 # name, packets, antennas, then the generator's arguments. All packets have to arrive with their payload.
@@ -30,6 +35,32 @@ all_arrive() {
     grep -E "^PHY|^OIPC|ERROR|runtime error" <<<"$out" || true
     return 1
   fi
+}
+
+# A whole burst given at once. want: a counter in the output. max_ratio: the work may be at most so many percent of a burst of the same length with one frame.
+burst() { python3 "$ROOT/test/onboard_ht_modes.py" "$work/$1.iq" "${@:2}"; "$work/burst_test" "$work/$1.iq" "${TIER:-0}"; rm -f "$work/$1.iq"; }
+burst_cost() {
+  local name="$1" max_ratio="$2" want="$3" few one; shift 3
+  few="$(burst "$name" --mcs 2 --bytes 30 --packets 100 --joined 20 "$@")"
+  one="$(burst "${name}_one" --mcs 0 --bytes 4053 --packets 1 "$@")"
+  if [[ "$few" == *" $want "* && "$one" == *" ${want%%=*}=1 "* ]] && [ $((100 * $(value "$few" cost_k))) -le $((max_ratio * $(value "$one" cost_k))) ]; then
+    echo "$name: $few; one frame: cost_k=$(value "$one" cost_k)"
+  else
+    echo "ERROR: $name: $few; one frame: $one"
+    return 1
+  fi
+}
+burst_order() {
+  local out
+  out="$(burst order --mcs 2 --packets 5 --joined 80)"
+  [[ "$out" == *"frames=5 in_order=1 bad=0 tier_asked=4 "* ]] || { echo "ERROR: order: $out"; return 1; }
+  # An L-SIG that ends too early must not make the rest of an HT frame look like more frames.
+  out="$(burst order_l_sig --mcs 2 --bytes 1400 --packets 1 --l-sig-length 60)"
+  [[ "$out" == *"frames=1 in_order=1 bad=0 tier_asked=0 "* && "$(value "$out" cost_k)" -lt 1700 ]] || { echo "ERROR: order_l_sig: $out"; return 1; }
+  # A queue that has grown since the burst began: the frames that follow the first get no second try.
+  out="$(TIER=2 burst order_loaded --mcs 2 --packets 5 --joined 80 --antennas 4 --bad-fcs --snr 14)"
+  [[ "$out" == *"bad=5 tier_asked=4 mrc=1 "* ]] || { echo "ERROR: order_loaded: $out"; return 1; }
+  echo "burst_order: $out"
 }
 
 failed=0
@@ -73,6 +104,12 @@ start all_arrive after_block_ack_4ant 4 4 --mcs 4 --block-ack 80
 # A strong signal with an echo nearly as strong: the carriers in the notches hold weak but good bits.
 start all_arrive notches_mcs2 12 1 --mcs 2 --echo 0.97 --echo-delay 1.5 --bytes 1400 --snr 32
 start all_arrive notches_mcs4 12 1 --mcs 4 --echo 0.97 --echo-delay 1.5 --bytes 1400 --snr 32
+
+# Anyone can send many short frames, or headers with a good check and nothing behind them, in one burst.
+start burst_order
+start burst_cost flood 150 frames=8
+start burst_cost flood_bad 150 bad=8 --bad-fcs
+start burst_cost flood_bad_4ant 150 "bad=8 tier_asked=7 mrc=2" --bad-fcs --antennas 4 --snr 14
 
 while [ -n "$(jobs -rp)" ]; do wait -n || failed=1; done
 [ "$failed" = 0 ] || { echo "ERROR: packets were lost" >&2; exit 1; }

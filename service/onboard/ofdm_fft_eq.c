@@ -549,16 +549,6 @@ static int decode_lsig(ofdm_rx_t *rx, size_t sym_off, int8_t pol,
     return 0;
 }
 
-/* The L-SIG of any OFDM frame, HT or not, gives the time it takes. */
-static void note_frame_end(ofdm_rx_t *rx, size_t lsig_sym_start, uint8_t rate, uint16_t len)
-{
-    /* Data bits in a symbol by the four RATE bits, first bit lowest */
-    static const uint8_t n_dbps[16] = {[0xB] = 24, [0xF] = 36, [0xA] = 48, [0xE] = 72, [0x9] = 96, [0xD] = 144, [0x8] = 192, [0xC] = 216};
-    if (!n_dbps[rate & 15u]) return;
-    const size_t n_sym = (16u + 8u * (size_t)len + 6u + n_dbps[rate & 15u] - 1u) / n_dbps[rate & 15u];
-    rx->frame_end_10m = lsig_sym_start + (1u + n_sym) * OFDM_SYM_N;
-}
-
 /* arctan by the polynomial 4.4.49 of Abramowitz and Stegun */
 float ofdm_atan2f(float y, float x)
 {
@@ -597,6 +587,24 @@ static int mode_sizes(data_mode_t *md)
     md->n_syms = step * ((md->info_bits + step * md->n_dbps - 1u) / (step * md->n_dbps));
     return md->n_syms * md->n_cbps <= OFDM_MAX_CODED_BITS && md->n_syms * md->n_dbps <= OFDM_MAX_INFO_BITS &&
            md->n_syms <= OFDM_MAX_DATA_SYMS ? 0 : -1;
+}
+
+/* The L-SIG of any OFDM frame, HT or not, gives the time it takes. An HT header gives it again: the later end counts, or
+ * the rest of a frame with a wrong L-SIG would be searched for another one. */
+static void note_frame_end(ofdm_rx_t *rx, size_t lsig_sym_start, uint8_t rate, uint16_t len)
+{
+    /* Data bits in a symbol by the four RATE bits, first bit lowest */
+    static const uint8_t n_dbps[16] = {[0xB] = 24, [0xF] = 36, [0xA] = 48, [0xE] = 72, [0x9] = 96, [0xD] = 144, [0x8] = 192, [0xC] = 216};
+    if (!n_dbps[rate & 15u]) return;
+    const size_t n_sym = (16u + 8u * (size_t)len + 6u + n_dbps[rate & 15u] - 1u) / n_dbps[rate & 15u];
+    rx->frame_end_10m = lsig_sym_start + (1u + n_sym) * OFDM_SYM_N;
+}
+
+static void note_ht_end(ofdm_rx_t *rx, size_t lsig_sym_start, data_mode_t *md)
+{
+    if (mode_sizes(md) != 0) return;
+    const size_t end = lsig_sym_start + ((md->stbc ? 6u : 5u) + md->n_syms) * OFDM_SYM_N;
+    if (end > rx->frame_end_10m) rx->frame_end_10m = end;
 }
 
 static data_mode_t legacy_mode(uint8_t rate, uint16_t psdu_len)
@@ -1857,11 +1865,16 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
 
     /* 1. Coarse Schmidl-Cox delay-16 autocorrelation over L-STF (first 340 samples). */
     size_t search_end = n_10m > 340u ? 340u : n_10m;
+    size_t search_start = 16u;
+    if (rx->sync_hint > 176u) { /* the L-STF ends 32 samples before that symbol */
+        search_start = rx->sync_hint - 160u;
+        if (rx->sync_hint < search_end) search_end = rx->sync_hint;
+    }
     float best_metric = 0.0f;
     size_t stf_pos = 0;
     float cfo_coarse_rad = 0.0f;
 
-    for (size_t i = 16; i + 48u < search_end; i += 4) {
+    for (size_t i = search_start; i + 48u < search_end; i += 4) {
         int64_t rr = 0, ri = 0, pwr = 0;
 #if defined(__ARM_FEATURE_QRDMX) && defined(__ARM_NEON)
         int32x4_t acc_r = vdupq_n_s32(0), acc_i = vdupq_n_s32(0), acc_p = vdupq_n_s32(0);
@@ -1914,6 +1927,10 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
     /* 2. Joint L-LTF1+L-LTF2 timing with +/-625 kHz STF CFO alias disambiguation. */
     size_t ltf_lo = (stf_pos > 48u) ? (stf_pos - 48u) : 0u;
     size_t ltf_hi = stf_pos + 240u;
+    if (rx->sync_hint > 4u) {
+        ltf_lo = rx->sync_hint - 4u;
+        ltf_hi = rx->sync_hint + 5u;
+    }
     size_t pre_n = n_10m > 560u ? 560u : n_10m;
     if (ltf_hi + 128u > pre_n) ltf_hi = (pre_n > 128u) ? (pre_n - 128u) : 0u;
     if (ltf_hi <= ltf_lo) {
@@ -2045,6 +2062,8 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
                                         rx->cfg.phy_mode == OFDM_PHY_HT10, &md);
         if (hr == 1) {
             rx->stats.htsig_ok++;
+            note_ht_end(rx, lsig_sym_start, &md);
+            if (rx->header_only) return -1;
             size_t ht_ltf_off = lsig_sym_start + OFDM_SYM_N * 4u + cp_off;
             if (ht_ltf_off + 64u > n_10m) {
                 rx->stats.sync_fail++;
@@ -3084,6 +3103,7 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
                                             rx->cfg.phy_mode == OFDM_PHY_HT10, &md);
         if (hr == 1) {
             rx->stats.htsig_ok++;
+            note_ht_end(rx, lsig_sym_start, &md);
             size_t ht_ltf_off = lsig_sym_start + OFDM_SYM_N * 4u + cp_off;
             if (ht_ltf_off + 64u > n_min) {
                 rx->stats.sync_fail++;

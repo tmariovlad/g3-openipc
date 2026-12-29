@@ -580,6 +580,29 @@ static void sp2_report_refused(sp2_ctx_t *s, const ofdm_stage_stats_t *add)
             ldpc >= least ? " LDPC" : "", sgi >= least ? " a short guard interval" : "");
 }
 
+/* Tiered CPU-load guard: shed H_dd & redundant 3rd fallback at depth 16, keep coherent
+ * MRC active until depth 32 to eliminate mrc_skip spirals with ring_drop == 0. */
+static int sp2_load_tier(size_t q_depth)
+{
+#ifdef __ANDROID__
+    return (q_depth >= SP2_GUARD_TIER2_DEPTH) ? 2 : (q_depth >= SP2_GUARD_TIER1_DEPTH) ? 1 : 0;
+#else
+    /* Offline host replay has no real-time deadline: keep all retries for full quality. */
+    (void)q_depth;
+    return 0;
+#endif
+}
+
+/* Asked by the decoder between the frames of one burst: the queue may have grown since the burst was taken from it. */
+static int sp2_load_tier_now(void *user)
+{
+    sp2_ctx_t *s = ((sp2_worker_cb_t *)user)->s;
+    pthread_mutex_lock(&s->b_mu);
+    const size_t q_depth = s->b_count;
+    pthread_mutex_unlock(&s->b_mu);
+    return sp2_load_tier(q_depth);
+}
+
 static void *sp2_worker_thread(void *arg)
 {
     sp2_ctx_t *s = (sp2_ctx_t *)arg;
@@ -596,6 +619,7 @@ static void *sp2_worker_thread(void *arg)
     cfg.ant_sel = (s->forced_ant >= 0) ? s->forced_ant : OFDM_ANT_BEST;
     cfg.mac_filter = 0;
     cfg.on_mpdu = sp2_on_mpdu;
+    cfg.load_tier = sp2_load_tier_now;
     cfg.user = &cb;
     cfg.ant_shared = s->ant_shared;
     ofdm_rx_t *rx = ofdm_rx_create(&cfg);
@@ -630,17 +654,7 @@ static void *sp2_worker_thread(void *arg)
         size_t q_depth = s->b_count;
         pthread_mutex_unlock(&s->b_mu);
 
-#ifdef __ANDROID__
-        /* Tiered CPU-load guard: shed H_dd & redundant 3rd fallback at depth 16, keep coherent
-         * MRC active until depth 32 to eliminate mrc_skip spirals with ring_drop == 0. */
-        int tier = (q_depth >= SP2_GUARD_TIER2_DEPTH) ? 2 :
-                   (q_depth >= SP2_GUARD_TIER1_DEPTH) ? 1 : 0;
-        ofdm_rx_set_retry_tier(rx, tier);
-#else
-        /* Offline host replay has no real-time deadline: keep all retries for full quality. */
-        (void)q_depth;
-        ofdm_rx_set_retry_tier(rx, 0);
-#endif
+        ofdm_rx_set_retry_tier(rx, sp2_load_tier(q_depth));
 
         cb.got_mpdu = 0;
         cb.pay_len = 0;

@@ -669,15 +669,6 @@ static int decode_burst_mrc(ofdm_rx_t *rx,
     return 0;
 }
 
-/* A frame that follows another one closely comes in the same burst. Samples from the start of the burst to the end of the
- * frame just decoded, or 0 when nothing the size of a frame is left. */
-static size_t next_frame_raw(const ofdm_rx_t *rx, size_t n_raw)
-{
-    const size_t end = rx->frame_end_10m * 192u / 125u;
-    /* An HT preamble with one data symbol: 40 us at 20 MHz */
-    return end && end + 1228u <= n_raw ? end : 0u;
-}
-
 static int decode_frame(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q_raw,
                         size_t n_raw, uint8_t ant_used)
 {
@@ -688,18 +679,6 @@ static int decode_frame(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q_raw,
     if (decode_burst_core(rx, i_raw, q_raw, n_raw, &meta, &fcs_ok, 0) != 0) return -1;
     publish_mpdu(rx, rx->psdu, meta.psdu_len, &meta, ant_used, fcs_ok);
     return 0;
-}
-
-int ofdm_rx_decode_burst(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q_raw,
-                         size_t n_raw, uint8_t ant_used)
-{
-    int rc = -1;
-    for (size_t step = 1u; rx && step; i_raw += step, q_raw += step, n_raw -= step) {
-        rx->frame_end_10m = 0;
-        if (decode_frame(rx, i_raw, q_raw, n_raw, ant_used) == 0) rc = 0;
-        step = next_frame_raw(rx, n_raw);
-    }
-    return rc;
 }
 
 static int decode_frame_div(ofdm_rx_t *rx,
@@ -877,24 +856,6 @@ static int decode_frame_div(ofdm_rx_t *rx,
     rx->stats.ns_fft_eq += d1_fft + dm_fft;
     rx->stats.ns_viterbi += d1_vit + dm_vit;
     return -1;
-}
-
-int ofdm_rx_decode_burst_div(ofdm_rx_t *rx,
-                             const int8_t *i1, const int8_t *q1,
-                             const int8_t *i2, const int8_t *q2,
-                             size_t n_raw, uint8_t ant1, uint8_t ant2)
-{
-    int rc = -1;
-    for (size_t step = 1u; rx && step; i1 += step, q1 += step, n_raw -= step) {
-        rx->frame_end_10m = 0;
-        if (decode_frame_div(rx, i1, q1, i2, q2, n_raw, ant1, ant2) == 0) rc = 0;
-        step = next_frame_raw(rx, n_raw);
-        if (i2 && q2) {
-            i2 += step;
-            q2 += step;
-        }
-    }
-    return rc;
 }
 
 static uint32_t extract_ant_from_iq8x4(const int8_t *raw_iq8x4, size_t n_raw, uint8_t ant,
@@ -1211,19 +1172,112 @@ static int decode_frame_div4(ofdm_rx_t *rx,
     return -1;
 }
 
+typedef struct {
+    const int8_t *i1, *q1, *i2, *q2, *raw_iq8x4;
+    size_t  n_raw;
+    uint8_t ant1, ant2;
+} burst_t;
+
+#define MAX_FRAMES_PER_BURST 8
+#define MAX_FAILED_RETRIES   2      /* of the diversity, for all frames of a burst together */
+#define HEADER_RAW           1280u  /* room for the search, the preamble and HT-SIG */
+#define SHORTEST_FRAME_RAW   1228u  /* an HT preamble and one data symbol: 40 us at 20 MHz */
+#define FRAME_MARGIN_RAW     96u
+
+static size_t to_raw(size_t n_10m)
+{
+    return n_10m * 192u / 125u;
+}
+
+static void skip_samples(burst_t *b, size_t n)
+{
+    b->i1 += n;
+    b->q1 += n;
+    if (b->i2 && b->q2) {
+        b->i2 += n;
+        b->q2 += n;
+    }
+    if (b->raw_iq8x4) b->raw_iq8x4 += n * 8u;
+    b->n_raw -= n;
+}
+
+static int decode_one_frame(ofdm_rx_t *rx, const burst_t *b)
+{
+    if (b->raw_iq8x4) return decode_frame_div4(rx, b->i1, b->q1, b->raw_iq8x4, b->n_raw, b->ant1, b->ant2);
+    return decode_frame_div(rx, b->i1, b->q1, b->i2, b->q2, b->n_raw, b->ant1, b->ant2);
+}
+
+/* Reads only the headers at the start of b and shortens b to that frame. Returns 0 when there is no frame. */
+static int find_frame(ofdm_rx_t *rx, burst_t *b)
+{
+    const ofdm_stage_stats_t before = rx->stats;
+    const size_t head = b->n_raw < HEADER_RAW ? b->n_raw : HEADER_RAW;
+    const int32_t shift_hz = rx->have_tracked_cfo && abs(rx->tracked_cfo_hz) > 100000 ? rx->tracked_cfo_hz : 0;
+    ofdm_pkt_meta_t meta;
+    const uint64_t t0 = ofdm_now_ns();
+    prepare_burst_raw(rx, b->i1, b->q1, head, shift_hz);
+    const size_t n_10m = ofdm_resample_1536_to_1000(rx->pre_shift_i, rx->pre_shift_q, head, rx->sig_re, rx->sig_im, OFDM_MAX_BURST_10M);
+    rx->frame_end_10m = 0;
+    rx->header_only = 1;
+    (void)ofdm_sync_and_demod(rx, n_10m, &meta);
+    rx->header_only = 0;
+    rx->stats = before; /* the frame is counted when it is decoded */
+    rx->stats.ns_fft_eq += ofdm_now_ns() - t0;
+    if (!rx->frame_end_10m) return 0;
+    rx->sync_hint = rx->last_t_ltf1;
+    const size_t end = to_raw(rx->frame_end_10m) + FRAME_MARGIN_RAW;
+    if (end < b->n_raw) b->n_raw = end;
+    return 1;
+}
+
+/* A frame that follows another one closely comes in the same burst. What the first frame costs is what a burst of one frame
+ * costs. Anyone can send the rest, so its cost is bounded: every step works on the samples of its own frame, and frames,
+ * retries and the load are limited over the whole burst. */
+static int decode_all_frames(ofdm_rx_t *rx, burst_t b)
+{
+    if (!rx || !b.i1 || !b.q1 || b.n_raw < 640u) return -1;
+    if (b.n_raw > OFDM_MAX_BURST_RAW) b.n_raw = OFDM_MAX_BURST_RAW;
+    const int no_hdd = rx->hdd_budget_disabled, no_retry = rx->retry_budget_disabled;
+    const uint64_t failed_before = rx->stats.ant_retries - rx->stats.ant_recovered;
+
+    rx->frame_end_10m = 0;
+    int rc = decode_one_frame(rx, &b);
+    for (int k = 1; k < MAX_FRAMES_PER_BURST; k++) {
+        const size_t end = to_raw(rx->frame_end_10m);
+        if (!end || end + SHORTEST_FRAME_RAW > b.n_raw) break;
+        skip_samples(&b, end);
+        burst_t one = b;
+        if (!find_frame(rx, &one)) break;
+        if (rx->cfg.load_tier) ofdm_rx_set_retry_tier(rx, rx->cfg.load_tier(rx->cfg.user));
+        if (rx->stats.ant_retries - rx->stats.ant_recovered >= failed_before + MAX_FAILED_RETRIES) rx->retry_budget_disabled = 1;
+        if (decode_one_frame(rx, &one) == 0) rc = 0;
+        rx->sync_hint = 0;
+    }
+    rx->hdd_budget_disabled = no_hdd;
+    rx->retry_budget_disabled = no_retry;
+    return rc;
+}
+
+int ofdm_rx_decode_burst(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q_raw,
+                         size_t n_raw, uint8_t ant_used)
+{
+    return decode_all_frames(rx, (burst_t){.i1 = i_raw, .q1 = q_raw, .n_raw = n_raw, .ant1 = ant_used, .ant2 = ant_used});
+}
+
+int ofdm_rx_decode_burst_div(ofdm_rx_t *rx,
+                             const int8_t *i1, const int8_t *q1,
+                             const int8_t *i2, const int8_t *q2,
+                             size_t n_raw, uint8_t ant1, uint8_t ant2)
+{
+    return decode_all_frames(rx, (burst_t){.i1 = i1, .q1 = q1, .i2 = i2, .q2 = q2, .n_raw = n_raw, .ant1 = ant1, .ant2 = ant2});
+}
+
 int ofdm_rx_decode_burst_div4(ofdm_rx_t *rx,
                               const int8_t *i1, const int8_t *q1,
                               const int8_t *raw_iq8x4, size_t n_raw,
                               uint8_t ant1, uint8_t ant2)
 {
-    int rc = -1;
-    for (size_t step = 1u; rx && step; i1 += step, q1 += step, n_raw -= step) {
-        rx->frame_end_10m = 0;
-        if (decode_frame_div4(rx, i1, q1, raw_iq8x4, n_raw, ant1, ant2) == 0) rc = 0;
-        step = next_frame_raw(rx, n_raw);
-        if (raw_iq8x4) raw_iq8x4 += step * 8u;
-    }
-    return rc;
+    return decode_all_frames(rx, (burst_t){.i1 = i1, .q1 = q1, .raw_iq8x4 = raw_iq8x4, .n_raw = n_raw, .ant1 = ant1, .ant2 = ant2});
 }
 
 static void single_thread_burst_cb(const int8_t *i_raw, const int8_t *q_raw,
