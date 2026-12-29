@@ -27,10 +27,11 @@
 #define MPU_RBAR  0xe000ed9cu
 #define MPU_RASR  0xe000eda0u
 
-/* The receiver's sample dump: its engine, and its control word in the physical layer core's RAM */
+/* The receiver's sample dump: its engine, and in the physical layer core's RAM its control word and a pointer to the engine.
+ * The pointer is only shown (a batch write can change it) */
 #define L1C_DUMP_BASE_PTR  TG_RADIO_L1C_DUMP_BASE_PTR
 #define L1C_RXDFE_DUMP_CTL TG_RADIO_L1C_RXDFE_DUMP_CTL
-#define IQ_DUMP_FALLBACK   TG_RADIO_IQ_DUMP_FALLBACK
+#define IQ_DUMP_BASE       TG_RADIO_IQ_DUMP_FALLBACK
 
 #define ODJI_MAGIC           0x494a444fu
 #define CMD_PING             1u
@@ -200,12 +201,6 @@ COLD static void l1c_restore_rx_stock(void)
     (void)l1c_set_rx_wideband(0);
     (void)l1c_set_rx_nco_500k(0);
     g_pk_rf_cfg = 0u;
-}
-
-static uint32_t get_live_dump_base(void)
-{
-    const uint32_t base = REG32(L1C_DUMP_BASE_PTR);
-    return is_dump_base(base) ? base : IQ_DUMP_FALLBACK;
 }
 
 /* Receive-only 5 GHz NF band validator (5.13-5.249 GHz & expanded Band 4: 5.4705-5.9695 GHz) */
@@ -661,7 +656,7 @@ static uint32_t g_pk_tick;      /* core cycles at a tick */
 
 COLD static void run_iq_stream_packed(void *dev, const struct stream_req *rq)
 {
-    const uint32_t base = get_live_dump_base();
+    const uint32_t base = IQ_DUMP_BASE;
     const uint32_t n = rq->n, flags = rq->flags, frames = rq->frames, frame_bytes = rq->frame_bytes;
     const uint32_t cached = (flags & IQP_F_CACHED) ? 1u : 0u;
     uint8_t *const buf = g_pk_fast ? g_pk_fast : cached ? (uint8_t *)(uintptr_t)PK_OUT_CACHED : g_stream_buf;
@@ -937,16 +932,15 @@ COLD static void odji_sdr_task(void *arg)
 
         switch (req->cmd) {
         case CMD_PING: {
-            uint32_t base = get_live_dump_base();
             uint32_t info[8];
             info[0] = XTASK_GET_TICK();
-            info[1] = REG32(base + 0x00u);
-            info[2] = REG32(base + 0x24u);
-            info[3] = REG32(base + 0x2cu);
+            info[1] = REG32(IQ_DUMP_BASE + 0x00u);
+            info[2] = REG32(IQ_DUMP_BASE + 0x24u);
+            info[3] = REG32(IQ_DUMP_BASE + 0x2cu);
             info[4] = REG32(G3_PING_REG0);
             info[5] = REG32(G3_PING_REG1);
-            info[6] = base;
-            info[7] = g_usb_wide;
+            info[OIPC_HOOK_PING_ENGINE] = REG32(L1C_DUMP_BASE_PTR);
+            info[OIPC_HOOK_PING_USB_WIDE] = g_usb_wide;
             send_rsp(opened, CMD_PING, OIPC_HOOK_PROTO, info, sizeof(info));
             break;
         }

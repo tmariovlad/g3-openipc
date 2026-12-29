@@ -21,7 +21,8 @@
 #define TG_SYMBOLS_DEV_READ          0x0000e399u
 #define TG_SYMBOLS_DEV_WRITE         0x0000e425u
 
-/* ---- The capture engine: its register base as the physical layer core (L1C) keeps it, L1C's control words for it ---- */
+/* ---- The capture engine: where the physical layer core (L1C) keeps the address of its registers, L1C's control words for it,
+ * and the address ---- */
 #define TG_RADIO_L1C_DUMP_BASE_PTR   0x71202780u
 #define TG_RADIO_L1C_RXDFE_DUMP_CTL  0x71203634u
 #define TG_RADIO_IQ_DUMP_FALLBACK    0x50020000u
@@ -106,17 +107,11 @@
 /* The whole modem block. In it: the amplifiers' enable bits, 0x5200c814, with the antenna switches (..c810, ..c818) and
  * the pins' output drivers (..c82c, ..c834, ..c868 to ..c870); the timed sequencer (0x52000800, 0x52000c10) and its
  * memory (0x5200d000, 0x5200d800), which can set those bits by itself; the buses to the radio chip and its power supply
- * (0x52008800 and on, 0x52100000); the transmit front end (0x52080000..0x5209ffff) */
+ * (0x52008800 and on, 0x52100000); the receive front end (0x52040000 and on), the transmit one (0x52080000..0x5209ffff) */
 #define G3_MODEM_FIRST        0x52000000u
 #define G3_MODEM_END          0x53000000u
 
-/* The capture engine's registers, the only ones in that block a stream writes: a page in one of two windows of 64 KiB.
- * Origin: fw/ant4/hook/s2/s2_rxdfe.h of the first project. */
-#define G3_DUMP_A             0x50020000u
-#define G3_DUMP_B             0x52040000u
-#define G3_DUMP_MASK          0xffff0fffu
-
-/* ---- Two registers the ping answer shows ---- */
+/* ---- Two registers the ping answer shows: the first of the receive front end, and one beside the amplifiers' ---- */
 #define G3_PING_REG0          0x52040000u
 #define G3_PING_REG1          0x5200c000u
 

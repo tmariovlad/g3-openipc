@@ -7,8 +7,11 @@
 #ifndef OIPC_RADIO_HOOK_H
 #define OIPC_RADIO_HOOK_H
 
-/* The status of the answer to a ping. A program asks for a 20 MHz stream only after it has seen this. */
+/* The status of the answer to a ping. A program asks for a 20 MHz stream only after it has seen this. The words after it are
+ * for people to read: */
 #define OIPC_HOOK_PROTO          0x4f490001u
+#define OIPC_HOOK_PING_ENGINE    6u          /* the capture engine's address as DJI's firmware has it. The hook uses 0x50020000 */
+#define OIPC_HOOK_PING_USB_WIDE  7u          /* 1: USB sends in large blocks */
 
 /* The one stream it sends: [int8 I, int8 Q] a sample, one antenna, a 16-byte header before each frame's samples */
 #define OIPC_HOOK_FMT            12u

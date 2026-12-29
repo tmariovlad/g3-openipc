@@ -21,7 +21,7 @@ What was cut, in two steps that can be looked up in the history of this director
 
 1. Preprocessor branches that are off on the Goggles 3. The image stayed the same byte for byte (24464 bytes).
 2. Everything but the one stream: the other sample formats, the choice of an antenna, the combining of all four (MRC4),
-   the second core, the signal processor's commands. 5636 bytes are left of 24576 that fit.
+   the second core, the signal processor's commands. 5576 bytes are left of 24576 that fit.
 
 The combining would be the next step for range. It is whole in the state after step 1; an image with it and this stream
 together was 17904 bytes, so there is room. It also needs a program for the second core, which was never copied here, and
@@ -48,7 +48,7 @@ A request is six 32-bit words, `0x494a444f`, command, `a0` to `a3`, and data for
 
 | Command | Arguments | Status |
 |---|---|---|
-| 1 ping | | `0x4f490001`; then 8 words: tick, three registers of the capture engine, two of the radio, the engine's address, 1 if USB sends in large blocks |
+| 1 ping | | `0x4f490001`; then 8 words: tick, three registers of the capture engine, two of the radio, where DJI's firmware says that engine is, 1 if USB sends in large blocks |
 | 4 read | address, bytes (1 MiB at most) | 0, then the bytes |
 | 8 batch write | pairs (64 at most), then address and value each | how many were written |
 | 9 tune | channel word (0x0810 to 0x0887, 0x08ec to 0x0adf) | 0, `0xe0000002` not a channel, `0xe0000003` the radio did not follow |
@@ -90,12 +90,10 @@ to a gain of about 23 dB; at -5 dB it lies 15 dB above the noise, which a weak s
 | `0x40005000`-`0x40005fff` | the pads, with those of the amplifiers |
 | `0x48058000`-`0x48059fff` | the converters, transmit and receive |
 | `0x50013150`-`0x5001315f` | release of the other cores from reset |
-| `0x52000000`-`0x52ffffff` | the modem: the power amplifiers' enable bits (`0x5200c814`), antenna switches, the timed sequencer that can set them, the buses to the radio chip, the transmit front end |
+| `0x52000000`-`0x52ffffff` | the modem: the power amplifiers' enable bits (`0x5200c814`), antenna switches, the timed sequencer that can set them, the buses to the radio chip, the transmit and the receive front end |
 
-A batch write is the only request that brings an address to write to. There was a second way: the hook reads the address of
-the capture engine from L1C's memory, which a batch write can change. That address is now used only if it is a page of
-`0x5002xxxx` or `0x5204xxxx`. The second window lies in the refused modem range: it is where the capture engine can be, and
-the one place in there that a stream writes.
+A batch write is the only request that brings an address to write to. OpenOFDM's hook has a second way: it reads the address
+of the capture engine from L1C's memory, which a batch write can change. Here the engine is always at `0x50020000`.
 
 The rule keeps a wrong address away from the transmitter. It is no protection against a program that means to
 transmit: the instruction memory of the radio's cores stays writable, because holding DJI's search means changing two
@@ -114,9 +112,8 @@ bash tools/build_hook.sh OUT_DIR  # the image alone; ANDROID_NDK_HOME, or clang 
 
 - That the ring's samples have 12 bits. OpenOFDM, the Analog FPV mod and tinkerglass-mod-fpvos all say so.
 - Anything on goggles: that it starts, tunes and streams, and that the rule refuses nothing the client needs there.
-- The two windows for the capture engine's address. The original follows any page from `0x50000000` to `0x53000000`; the
-  two come from another file of the same project. If the real one lies elsewhere the hook falls back to `0x50020000` and
-  there may be no samples. The ping shows the address after this check; the raw one is a 4-byte read at `0x71202780`.
+- That the capture engine is at `0x50020000`. OpenOFDM falls back to it and fpvOS always uses it. If it lies elsewhere there
+  are no samples; the ping shows where DJI's firmware has it, and a 4-byte read at `0x71202780` as well.
 - The stream loop as a whole. It was rewritten around the original's waiting and gap measurement, not copied unchanged.
 - Its speed. The core has about 20 cycles for a sample. The packer's inner loop has 45 instructions for four
   samples, OpenOFDM's 47, but it lies elsewhere in memory. The trailer says how many cycles it took and what was lost.

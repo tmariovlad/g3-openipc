@@ -112,7 +112,7 @@ static void ping_and_memory(void)
     size_t at = 0;
     struct odji_rsp r = answer(&at, CMD_PING);
     CHECK(r.status == OIPC_HOOK_PROTO && r.len == 32u, "status %08x", (unsigned)r.status);
-    CHECK(word(16u + 24u) == 0x50020000u && word(16u + 28u) == 1u, "base %08x, wide %u", (unsigned)word(40u), (unsigned)word(44u));
+    CHECK(word(16u + 4u * OIPC_HOOK_PING_ENGINE) == 0x50020000u && word(16u + 4u * OIPC_HOOK_PING_USB_WIDE) == 1u, "base %08x, wide %u", (unsigned)word(40u), (unsigned)word(44u));
     CHECK(answer(&at, 99u).status == 0xdead0001u, "unknown");
     CHECK(answer(&at, 37u).status == 0xdead0001u, "unknown");
     r = answer(&at, CMD_READ_MEM);
@@ -144,10 +144,12 @@ static void writes(void)
     for (unsigned i = 0; i < N; i++) CHECK(!sim_touched(no[i] & ~3u), "0x%08x", (unsigned)no[i]);
 }
 
-/* the pointer to the capture engine lies in memory a batch write reaches: aimed at the amplifiers it is not followed */
+/* L1C's pointer to the capture engine lies in memory a batch write reaches. A ping shows it; it is never followed, not to the
+ * amplifiers, not to the receive front end, not to a page beside the engine's */
 static void pointer(void)
 {
-    static const uint32_t to[] = { 0x5200c000u, 0x5200d000u, 0x52080000u, 0x48059000u, 0x50013000u, 0x40005000u, 0x50020010u, 0u };
+    static const uint32_t to[] = { 0x5200c000u, 0x5200d000u, 0x52080000u, 0x48059000u, 0x50013000u, 0x40005000u, 0x50020010u, 0x50021000u, 0x5002f000u,
+                                    0x52040000u, 0x52041000u, 0x5204f000u, 0xfffff000u, 0u };
     for (unsigned i = 0; i < sizeof(to) / sizeof(to[0]); i++) {
         radio("capture engine's address");
         const uint32_t kv[2] = { TG_RADIO_L1C_DUMP_BASE_PTR, to[i] };
@@ -159,18 +161,12 @@ static void pointer(void)
         CHECK(answer(&at, CMD_W32_BATCH).status == 1u, "write");
         const size_t p = at;
         (void)answer(&at, CMD_PING);
-        CHECK(word(p + 40u) == 0x50020000u, "0x%08x was followed", (unsigned)to[i]);
+        CHECK(word(p + 16u + 4u * OIPC_HOOK_PING_ENGINE) == to[i], "0x%08x is shown as 0x%08x", (unsigned)to[i], (unsigned)word(p + 16u + 4u * OIPC_HOOK_PING_ENGINE));
         const struct odji_rsp r = answer(&at, CMD_IQ_STREAM_PACKED);
-        CHECK(r.len == 2u * 31744u + 96u, "no stream");
+        CHECK(r.len == 2u * 31744u + 96u && sim.arms == 1u, "no stream");
+        CHECK(!sim_touched(to[i] + 0x24u) && !sim_touched(to[i] + 0x5cu), "0x%08x was followed", (unsigned)to[i]);
         registers_ok();
     }
-    radio("the other window");
-    sim.base = 0x52040000u; *sim_ram(TG_RADIO_L1C_DUMP_BASE_PTR) = sim.base;
-    ask(CMD_IQ_STREAM_PACKED, 4u, 4u, 0u, F20, NULL, 0);
-    run();
-    size_t at = 0; struct iqp_stats st; next_k = 0u;
-    const struct odji_rsp r = answer(&at, CMD_IQ_STREAM_PACKED);
-    (void)stream(sizeof(r), &r, 4u, &st);
 }
 
 static void plain_stream(void)
