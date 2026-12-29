@@ -11,8 +11,9 @@
  * Copied from fw/hook/hook.c of https://github.com/OpenOFDM/openofdm at commit d744b93 (v0.2.4), itself reduced from
  * OpenDJI's hook. Changed: it sends one antenna at 30.72 MS/s and 8 + 8 bits and nothing else. The other formats, the
  * choice and the combining of antennas, the second core, the signal processor and the Goggles N3 are gone. The rule for
- * writes is wider, a frame is never larger than its buffer, and a request for any other stream is refused. The waiting,
- * the gap measurement, the cache handling and the order of the radio's start are as they were.
+ * writes is wider, a frame is never larger than its buffer, a request for any other stream is refused, and the
+ * same bits of a sample are sent in every frame (iq_pack.h). The waiting, the gap measurement, the cache handling and the
+ * order of the radio's start are as they were.
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -353,7 +354,6 @@ _Static_assert(PK_SPMS * 1000u == OIPC_HOOK_RATE, "the ring's rate");
 #define SCB_CCR       0xe000ed14u
 #define SCB_CCSIDR    0xe000ed80u
 #define SCB_CSSELR    0xe000ed84u
-#define SCB_DCIMVAC   0xe000ef5cu
 #define SCB_DCISW     0xe000ef60u
 #define SCB_DCCMVAC   0xe000ef68u
 #define SCB_DCCISW    0xe000ef74u
@@ -365,9 +365,7 @@ _Static_assert(PK_SPMS * 1000u == OIPC_HOOK_RATE, "the ring's rate");
 
 static uint8_t  g_pk_armed;     /* ring left armed by the last packed stream (IQP_F_KEEP) */
 static uint32_t g_pk_ant;       /* the antenna's bit it was armed with */
-static uint32_t g_pk_peak;      /* level of the last full frame */
-static uint32_t g_pk_rd;        /* its read offset */
-static uint32_t g_pk_shift;
+static uint32_t g_pk_rd;        /* the read offset after its last frame */
 static uint16_t g_pk_seq;
 
 #define DUMP_CTL(mask) (1u | (1u << 8) | ((mask) << 16))
@@ -439,15 +437,6 @@ static void pk_cache_off(void)
         cpu_dsb(); cpu_isb();
     }
     pk_cache_regions(0);
-}
-
-/* Drop [addr, addr + len) from the D-cache so the next reads fetch what the DMA wrote.
- * The ring is never written by this core, so there is nothing dirty to lose. */
-static void pk_dcache_invalidate(uint32_t addr, uint32_t len)
-{
-    const uint32_t end = addr + len;
-    for (uint32_t a = addr & ~31u; a < end; a += 32u) REG32(SCB_DCIMVAC) = a;
-    cpu_dsb(); cpu_isb();
 }
 
 /* Write [addr, addr + len) back to RAM, where the USB controller reads it */
@@ -537,7 +526,7 @@ static int pk_ring_is_ours(uint32_t base)
  * invalidated by line (one per 32 bytes: 4088 per frame at bw=5): 25.2 against 21.5 core cycles
  * per sample at bw=5 (measured 2026-12-08, with a 4 + 4 bit packer). Cleaning keeps what
  * the frame buffer already holds when a span follows the ring around its end. */
-static uint32_t pk_pack(uint32_t *rd, uint32_t n, uint32_t shift, uint32_t cached, uint8_t *dst)
+static uint32_t pk_pack(uint32_t *rd, uint32_t n, uint32_t cached, uint8_t *dst)
 {
     uint32_t pk = 0u, off = *rd;
     while (n > 0u) {
@@ -546,7 +535,7 @@ static uint32_t pk_pack(uint32_t *rd, uint32_t n, uint32_t shift, uint32_t cache
         if (span > n) span = n;
         /* the ring's lines in the cache are older than what the DMA wrote */
         if (cached) pk_dcache_all(SCB_DCCISW);
-        const uint32_t p = iqp_pack_iq88((const uint32_t *)(uintptr_t)(PK_RING_BASE + off), span, shift, dst);
+        const uint32_t p = iqp_pack_iq88((const uint32_t *)(uintptr_t)(PK_RING_BASE + off), span, dst);
         if (p > pk) pk = p;
         dst += span * 2u;
         n   -= span;
@@ -554,20 +543,6 @@ static uint32_t pk_pack(uint32_t *rd, uint32_t n, uint32_t shift, uint32_t cache
         if (off >= PK_RING_LEN) off = 0u;
     }
     *rd = off;
-    return pk;
-}
-
-/* Level of the n samples at ring offset rd (sparse scan), to pick the shift of a
- * frame that has no previous frame to go by: the first, and the first after a pause (the gain may be another one) */
-static uint32_t pk_level(uint32_t rd, uint32_t n)
-{
-    uint32_t pk = 0u;
-    for (uint32_t k = 0; k < n; k += 16u) {
-        uint32_t off = rd + k * PK_STEP;
-        if (off >= PK_RING_LEN) off -= PK_RING_LEN;
-        const uint32_t w = *(const volatile uint32_t *)(uintptr_t)(PK_RING_BASE + off);
-        IQP_PEAK_UPDATE(pk, w);
-    }
     return pk;
 }
 
@@ -713,7 +688,6 @@ COLD static void run_iq_stream_packed(void *dev, const struct stream_req *rq)
         g_pk_rf_cfg = rf_cfg;
         g_pk_ant = rq->ant;
         g_pk_rd = 0u;
-        g_pk_shift = 99u;
         g_pk_gw.valid = 0u;
         g_pk_gw.pend_ms = 0u;
     } else if (flags & IQP_F_HOLD) {
@@ -734,7 +708,7 @@ COLD static void run_iq_stream_packed(void *dev, const struct stream_req *rq)
     if (cached) pk_cache_on();
     st.ccr = REG32(SCB_CCR);
 
-    uint32_t rd = g_pk_rd, shift = g_pk_shift, lost = 0u, gap = 0u, stalls = 0u, spins = 0u, other = 0u, busy = 0u;
+    uint32_t rd = g_pk_rd, lost = 0u, gap = 0u, stalls = 0u, spins = 0u, busy = 0u;
     uint64_t cycles = 0u, usb_cycles = 0u;
     int ok = 1;
     while (st.frames < frames) {
@@ -772,7 +746,6 @@ COLD static void run_iq_stream_packed(void *dev, const struct stream_req *rq)
                     gap += g_pk_gw.pend_ms * PK_SPMS;
                     st.pauses++;
                     g_pk_gw.pend_ms = 0u;
-                    other = 1u;         /* a pause is how the gain changes: the level after it is another one too */
                 }
             } else if (d < n * PK_STEP) {
                 take = d / PK_STEP;
@@ -811,29 +784,14 @@ COLD static void run_iq_stream_packed(void *dev, const struct stream_req *rq)
         stalls = 0u;
         busy++;
 
-        if (shift > IQP_SHIFT_MAX_IQ88) {
-            /* first frame after arming: no previous frame to take the level from */
-            if (cached) pk_dcache_invalidate(PK_RING_BASE, PK_RING_LEN);
-            shift = iqp_pick_shift(pk_level(rd, n), shift);
-        } else if (other) {
-            if (cached) {
-                const uint32_t bytes = take * PK_STEP, first = PK_RING_LEN - rd < bytes ? PK_RING_LEN - rd : bytes;
-                pk_dcache_invalidate(PK_RING_BASE + rd, first);
-                if (first < bytes) pk_dcache_invalidate(PK_RING_BASE, bytes - first);
-            }
-            shift = iqp_pick_shift(pk_level(rd, take), IQP_SHIFT_MAX_IQ88 + 1u);
-        }
-        other = 0u;
         struct iqp_frame_hdr *const fh = (struct iqp_frame_hdr *)(void *)buf;
         const uint32_t c0 = REG32(DWT_CYCCNT);
-        uint32_t peak = pk_pack(&rd, take, shift, cached, buf + sizeof(*fh));
+        const uint32_t peak = pk_pack(&rd, take, cached, buf + sizeof(*fh));
         cycles += (uint32_t)(REG32(DWT_CYCCNT) - c0);
-        if (take < 1024u) peak = g_pk_peak;     /* too few samples to judge the level by */
-        g_pk_peak = peak;
         fh->magic = IQP_MAGIC;
         fh->seq   = g_pk_seq++;
         fh->fmt   = (uint8_t)(IQP_FMT_IQ88_30M | (gap ? IQP_FMT_PAUSE : 0u));
-        fh->shift = (uint8_t)shift;
+        fh->shift = OIPC_HOOK_SHIFT;
         fh->n     = (uint16_t)take;
         fh->peak  = (uint16_t)(peak > 0xffffu ? 0xffffu : peak);
         fh->lost  = lost + gap;
@@ -841,7 +799,6 @@ COLD static void run_iq_stream_packed(void *dev, const struct stream_req *rq)
         st.paused += gap;
         lost = 0u;
         gap = 0u;
-        shift = iqp_pick_shift(peak, shift);
         if (buf_cached) pk_dcache_clean((uint32_t)(uintptr_t)buf, frame_bytes);
         const uint32_t c1 = REG32(DWT_CYCCNT);
         const int sent = usb_send_all(dev, buf, frame_bytes);
@@ -858,7 +815,6 @@ COLD static void run_iq_stream_packed(void *dev, const struct stream_req *rq)
         st.pauses--;
     }
     g_pk_rd = rd;
-    g_pk_shift = shift;
     if (!ok || !(flags & IQP_F_KEEP)) pk_ring_stop(base);
 
     st.ticks = XTASK_GET_TICK() - t0;

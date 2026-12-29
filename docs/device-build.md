@@ -7,7 +7,7 @@ and exercise the C stack and manifest on the build host; goggles binaries need t
 `./tg dev pack` (tinkerglass SDK pinned in CI).
 
 `build.images` declares one program for the radio's own core, `openipc_radio_hook.bin` ([fw/hook](../fw/hook/README.md)):
-one C file, bare-metal Cortex-M7, no include directories or flags of its own, 6108 of 24576 bytes with NDK 26.1.
+one C file, bare-metal Cortex-M7, no include directories or flags of its own, 5636 of 24576 bytes with NDK 26.1.
 
 ## What tinkerglass eb2565f9 can do today
 

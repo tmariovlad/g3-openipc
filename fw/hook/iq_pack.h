@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 LAP87 and contributors (https://github.com/LAP87/OpenDJI, sdr/)
 // Copied from view/iq_pack.h of https://github.com/OpenOFDM/openofdm at commit d744b93 (v0.2.4). Changed: only what one
-// antenna at 30.72 MS/s and 8 + 8 bits (IQP_FMT_IQ88_30M) needs is left; numbers and layouts are the same.
+// antenna at 30.72 MS/s and 8 + 8 bits (IQP_FMT_IQ88_30M) needs is left, and the shift is the same in every frame; numbers and
+// layouts are the same.
 /*
  * iq_pack.h: the stream of samples the hook sends over USB. The capture ring has 8 bytes a sample (int16 I, int16 Q, and a
  * word of zeros where a second antenna's would be), 245.8 MB/s; here a sample becomes 2 bytes, 61.4 MB/s.
  *
- * "shift" means bits [shift+7 : shift] of the 16-bit sample, picked from the signal level once per frame.
+ * The byte is bits [11:4] of the 16-bit sample (OIPC_HOOK_SHIFT), in every frame. The original picks them from the level of the
+ * frame before, which suits a signal that is always there. Wi-Fi comes in packets: after a frame of noise the bits would be
+ * the lowest ones, and the packet that starts in the next frame would be cut off.
  *
  * Integer only, no libc: it is compiled into the hook and into the tests.
  */
@@ -15,18 +18,18 @@
 #define ODJI_IQ_PACK_H
 
 #include <stdint.h>
+#include "../../include/oipc_radio_hook.h"
 
 #define IQP_MAGIC        0x31505149u   /* "IQP1" little-endian: start of every frame */
 #define IQP_FMT_IQ88_30M 12u           /* 30.72 MS/s, the ring as it is, 8+8-bit I/Q, one antenna */
 #define IQP_FMT_PAUSE    0x80u         /* in a frame header's fmt: `lost` holds a receiver pause */
-#define IQP_SHIFT_MAX_IQ88    8u       /* bits [15:8] */
 
 /* Every frame: this header, then `n` samples, [int8 I, int8 Q] each, oldest first */
 struct iqp_frame_hdr {
     uint32_t magic;     /* IQP_MAGIC */
     uint16_t seq;       /* frame counter, wraps */
     uint8_t  fmt;       /* IQP_FMT_*, with IQP_FMT_PAUSE if `lost` holds a receiver pause */
-    uint8_t  shift;     /* bit position of the payload's least significant bit in the int16 samples */
+    uint8_t  shift;     /* OIPC_HOOK_SHIFT: bit position of the payload's least significant bit in the int16 samples */
     uint16_t n;         /* payload samples: the stream's frame size, or fewer in the frame that
                            ends at a receiver pause (the transfer keeps its size) */
     uint16_t peak;      /* max(|I|, |Q|) seen in this frame (sparse scan): the receiver's signal level */
@@ -79,20 +82,6 @@ struct iqp_stats {
     uint32_t unused[6];         /* 0: of streams this hook does not send. Here to keep the trailer's size */
 };
 
-/* Shift for the next frame from the level of the last one: the peak within 42 to 105 of the 127 steps. The current shift
- * stays while the level is in there, with a sixth to spare above. */
-static inline uint32_t iqp_pick_shift(uint32_t peak, uint32_t cur)
-{
-    const uint32_t hi = 105u, lo = 42u;
-    if (cur <= IQP_SHIFT_MAX_IQ88) {
-        const uint32_t v = peak >> cur;
-        if (v <= hi + hi / 6u && v >= lo) return cur;
-    }
-    uint32_t s = 0u;
-    while ((peak >> s) > hi && s < IQP_SHIFT_MAX_IQ88) s++;
-    return s;
-}
-
 /* The packer reads one 32-bit word per sample (I in the low half, Q in the high half)
  * a record of the capture ring, and tells the level by max(|I|, |Q|) of every 16th. */
 #define IQP_PEAK_UPDATE(pk, w)                                          \
@@ -116,11 +105,12 @@ static inline __attribute__((always_inline)) uint32_t iqp_sat8(int32_t v)
 #endif
 }
 
-/* A ring word as [int8 I, int8 Q], clipped: rare high peaks of an OFDM signal stay peaks instead of wrapping around */
-static inline __attribute__((always_inline)) uint32_t iqp_b88_sat(uint32_t w, uint32_t sh)
+/* A ring word as [int8 I, int8 Q]. 12 bits fit as they are; should the ring ever hold more, a peak stays one instead of
+ * wrapping around */
+static inline __attribute__((always_inline)) uint32_t iqp_b88_sat(uint32_t w)
 {
-    const int32_t iv = (int32_t)(int16_t)(w & 0xffffu) >> sh;
-    const int32_t qv = (int32_t)w >> (16u + sh);
+    const int32_t iv = (int32_t)(int16_t)(w & 0xffffu) >> OIPC_HOOK_SHIFT;
+    const int32_t qv = (int32_t)w >> (16u + OIPC_HOOK_SHIFT);
     return iqp_sat8(iv) | (iqp_sat8(qv) << 8);
 }
 
@@ -130,13 +120,12 @@ static inline __attribute__((always_inline)) uint32_t iqp_b88_sat(uint32_t w, ui
  * a word stored (pk_pack empties the cache before each span, so a line fetched past the writer is never read stale).
  * Without the fetch the radio core spent 29.6 cycles a sample here, more than the 20 it has at 30.72 MS/s, and 37 % of
  * the samples were lost to the ring (2026-12-23). */
-static inline uint32_t iqp_pack_iq88(const uint32_t *src, uint32_t n, uint32_t shift, uint8_t *dst)
+static inline uint32_t iqp_pack_iq88(const uint32_t *src, uint32_t n, uint8_t *dst)
 {
-    if (shift > IQP_SHIFT_MAX_IQ88) shift = IQP_SHIFT_MAX_IQ88;
     uint32_t pk = 0u, k = 0u;
     if (n && ((uintptr_t)dst & 2u)) {           /* a span after the ring's end may start between two words */
         IQP_PEAK_UPDATE(pk, src[0]);
-        *(uint16_t *)(void *)dst = (uint16_t)iqp_b88_sat(src[0], shift);
+        *(uint16_t *)(void *)dst = (uint16_t)iqp_b88_sat(src[0]);
         src += 2; dst += 2; n--;
     }
     uint32_t *d = (uint32_t *)(void *)dst;
@@ -144,8 +133,8 @@ static inline uint32_t iqp_pack_iq88(const uint32_t *src, uint32_t n, uint32_t s
         IQP_PEAK_UPDATE(pk, src[0]);
         for (const uint32_t *const e4 = src + 32u; src != e4;) {
             __builtin_prefetch((const uint8_t *)src + 256, 0, 0);
-            d[0] = iqp_b88_sat(src[0], shift) | (iqp_b88_sat(src[2], shift) << 16);
-            d[1] = iqp_b88_sat(src[4], shift) | (iqp_b88_sat(src[6], shift) << 16);
+            d[0] = iqp_b88_sat(src[0]) | (iqp_b88_sat(src[2]) << 16);
+            d[1] = iqp_b88_sat(src[4]) | (iqp_b88_sat(src[6]) << 16);
             src += 8;
             d += 2;
         }
@@ -156,7 +145,7 @@ static inline uint32_t iqp_pack_iq88(const uint32_t *src, uint32_t n, uint32_t s
     for (; k < n; k++) {
         const uint32_t w = src[2u * k];
         if ((k & 15u) == 0u) IQP_PEAK_UPDATE(pk, w);
-        h[k] = (uint16_t)iqp_b88_sat(w, shift);
+        h[k] = (uint16_t)iqp_b88_sat(w);
     }
     return pk;
 }

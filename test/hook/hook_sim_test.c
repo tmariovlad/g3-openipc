@@ -18,7 +18,7 @@ static void radio(const char *what)
     sim_start(2284u);
     rq_n = rq_at = 0u;
     /* the hook's own memory, as its start function clears it */
-    g_usb_wide = 0u; g_pk_rf_cfg = 0u; g_pk_armed = 0u; g_pk_ant = 0u; g_pk_peak = 0u; g_pk_rd = 0u; g_pk_shift = 0u; g_pk_seq = 0u;
+    g_usb_wide = 0u; g_pk_rf_cfg = 0u; g_pk_armed = 0u; g_pk_ant = 0u; g_pk_rd = 0u; g_pk_seq = 0u;
     g_rx_on = g_rx_asked = g_win_old = 0u;
     memset(&g_win, 0, sizeof(g_win)); memset(&g_pk_gw, 0, sizeof(g_pk_gw)); memset(&g_pk_pwr, 0, sizeof(g_pk_pwr));
 }
@@ -81,11 +81,11 @@ static uint32_t stream(size_t at, const struct odji_rsp *r, uint32_t frames, str
         struct iqp_frame_hdr h;
         const uint8_t *const p = sim.out + at + (size_t)f * bytes;
         memcpy(&h, p, sizeof(h));
-        CHECK(h.magic == IQP_MAGIC && (h.fmt & 0x7fu) == IQP_FMT_IQ88_30M && h.n <= n && h.shift <= 8u, "frame %u", (unsigned)f);
+        CHECK(h.magic == IQP_MAGIC && (h.fmt & 0x7fu) == IQP_FMT_IQ88_30M && h.n <= n && h.shift == OIPC_HOOK_SHIFT, "frame %u", (unsigned)f);
         next_k += h.lost; missing += h.lost;
         if (h.fmt & IQP_FMT_PAUSE) paused++;
         for (uint32_t k = 0; k < h.n && k < n; k++, next_k++) {
-            const uint32_t w = sim_sample(next_k), v = iqp_b88_sat(w, h.shift);
+            const uint32_t w = sim_sample(next_k), v = iqp_b88_sat(w);
             if (v != ((uint32_t)p[16u + 2u * k] | (uint32_t)p[17u + 2u * k] << 8)) wrong++;
         }
     }
@@ -205,6 +205,37 @@ static void plain_stream(void)
     CHECK(*sim_ram(L1C_CHFIR_ADDR) == L1C_CHFIR_ON && *sim_ram(L1C_LPF_MULT_ADDR) == L1C_LPF_MULT_STOCK &&
           (*sim_ram(L1C_LPF_SKIP_ADDR) & 0xffffu) == L1C_LPF_SKIP_ON && !memcmp(sim_ram(L1C_NCO_PATCH_ADDR), nco, 8), "the filters and the oscillator");
     CHECK(*sim_ram(TG_SEARCH_RX_COUNT) == TG_SEARCH_RX_COUNT_STOCK && *sim_ram(TG_SEARCH_BR) == TG_SEARCH_STOCK, "L1C's code");
+}
+
+/* Wi-Fi comes in packets with silence between them. One that starts within a frame, after a frame of nothing but noise, must
+ * come out whole: no sample cut off, and with all of the 8 bits in use. */
+static void burst(void)
+{
+    radio("a packet after silence");
+    sim.quiet = 15864u + 5000u;
+    ask(CMD_IQ_STREAM_PACKED, 3u, 4u, 0u, F20, NULL, 0);
+    run();
+    size_t at = 0;
+    const struct odji_rsp r = answer(&at, CMD_IQ_STREAM_PACKED);
+    CHECK(r.len == 3u * 31744u + 96u && at == sim.out_len, "no stream");
+    if (at != sim.out_len) return;
+    uint32_t cut = 0u;
+    int least = 0, most = 0;
+    for (uint32_t f = 0; f < 3u; f++) {
+        struct iqp_frame_hdr h;
+        const uint8_t *const p = sim.out + 16u + f * 31744u;
+        memcpy(&h, p, sizeof(h));
+        CHECK(h.shift == OIPC_HOOK_SHIFT && h.lost == 0u, "frame %u: shift %u, lost %u", (unsigned)f, h.shift, (unsigned)h.lost);
+        CHECK(f ? h.peak > 2000u : h.peak <= 4u, "frame %u: level %u", (unsigned)f, h.peak);
+        for (uint32_t k = 0; k < 15864u; k++) {
+            const uint32_t w = sim_sample(f * 15864u + k);
+            const int i = (int16_t)(w & 0xffffu), q = (int16_t)(w >> 16), oi = (int8_t)p[16u + 2u * k], oq = (int8_t)p[17u + 2u * k];
+            if (oi != i >> h.shift || oq != q >> h.shift) cut++;
+            least = oi < least ? oi : least; most = oi > most ? oi : most;
+        }
+    }
+    CHECK(cut == 0u, "%u samples were cut off", (unsigned)cut);
+    CHECK(least == -128 && most == 127, "full scale comes out as %d to %d", least, most);
 }
 
 /* Chunks without a gap: the ring stays armed between two requests */
@@ -355,6 +386,7 @@ int main(void)
     writes();
     pointer();
     plain_stream();
+    burst();
     chunks();
     trouble();
     refusals();

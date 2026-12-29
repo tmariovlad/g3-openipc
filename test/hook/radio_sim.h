@@ -29,6 +29,7 @@ static struct {
     int      running;
     uint64_t armed_at, written;         /* bytes since it was armed */
     uint64_t pause_from, pause_ms;      /* the receiver stands still: from this millisecond after arming, so long */
+    uint64_t quiet;                     /* the samples before this one are noise of a few steps */
     uint64_t nf_due;                    /* when the radio is on the channel last asked for */
     uint32_t reg_addr[128], reg_val[128], regs;
     uint32_t arms;                      /* times the engine was started */
@@ -46,11 +47,13 @@ static struct {
     jmp_buf  done;
 } sim;
 
-/* The sample with number k since the engine was armed, counted by the clock: a pause leaves numbers out */
+/* The sample with number k since the engine was armed, counted by the clock: a pause leaves numbers out. 12 bits, as the
+ * converter's: -2048 to 2047 */
 static uint32_t sim_sample(uint64_t k)
 {
     const uint32_t x = (uint32_t)k * 2654435761u;
-    const int16_t i = (int16_t)((int32_t)(x >> 20) - 2048), q = (int16_t)((int32_t)((x >> 8) & 0xfffu) - 2048);
+    int16_t i = (int16_t)((int32_t)(x >> 20) - 2048), q = (int16_t)((int32_t)((x >> 8) & 0xfffu) - 2048);
+    if (k < sim.quiet) { i = (int16_t)(i >> 9); q = (int16_t)(q >> 9); }
     return (uint16_t)i | (uint32_t)(uint16_t)q << 16;
 }
 

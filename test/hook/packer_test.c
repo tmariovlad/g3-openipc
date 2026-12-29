@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-/* The packer, the choice of its shift and the parsing of a stream request, each against a plain reference. */
+/* The packer and the parsing of a stream request, each against a plain reference. */
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -13,12 +13,11 @@ static int bad;
 static uint32_t rng = 1u;
 static uint32_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; }
 
-/* floor(v / 2^sh), held to what an int8 can be */
-static int reference(int v, unsigned sh)
+/* floor(v / 16), held to what an int8 can be */
+static int reference(int v)
 {
-    const int div = 1 << sh;
-    int q = v / div;
-    if (v % div != 0 && v < 0) q--;
+    int q = v / 16;
+    if (v % 16 != 0 && v < 0) q--;
     return q < -128 ? -128 : q > 127 ? 127 : q;
 }
 
@@ -29,66 +28,54 @@ static void packer(void)
     static uint32_t room[MAX / 2u + 8u];
     uint8_t *const out = (uint8_t *)room;
     unsigned clipped = 0u, rounds = 0u;
-    for (unsigned sh = 0u; sh <= 8u; sh++) {
-        for (unsigned t = 0u; t < 300u; t++, rounds++) {
-            const unsigned n = t < 40u ? t : 1u + rnd() % MAX, at = (rnd() & 1u) * 2u;
-            const unsigned small = rnd() % 3u;
-            uint32_t peak = 0u;
-            for (unsigned k = 0u; k < n; k++) {
-                int16_t i = (int16_t)rnd(), q = (int16_t)rnd();
-                if (small) { i = (int16_t)(i >> (3u * small)); q = (int16_t)(q >> (3u * small)); }
-                if (rnd() % 23u == 0u) i = (rnd() & 1u) ? INT16_MIN : INT16_MAX;
-                if (rnd() % 23u == 0u) q = (rnd() & 1u) ? INT16_MIN : INT16_MAX;
-                ring[2u * k] = (uint16_t)i | (uint32_t)(uint16_t)q << 16;
-                ring[2u * k + 1u] = rnd();      /* the word of the other antenna is never looked at */
-            }
-            memset(room, 0xa5, sizeof(room));
-            const uint32_t got = iqp_pack_iq88(ring, n, sh, out + at);
-            for (unsigned k = 0u; k < n; k++) {
-                const int i = (int16_t)(ring[2u * k] & 0xffffu), q = (int16_t)(ring[2u * k] >> 16);
-                const int ri = reference(i, sh), rq = reference(q, sh);
-                if (ri != i >> sh || rq != q >> sh) clipped++;
-                CHECK((int8_t)out[at + 2u * k] == ri && (int8_t)out[at + 2u * k + 1u] == rq,
-                      "shift %u n %u sample %u: %d %d, not %d %d", sh, n, k, (int8_t)out[at + 2u * k],
-                      (int8_t)out[at + 2u * k + 1u], ri, rq);
-                if (bad > 5) return;
-            }
-            for (unsigned b = 0u; b < at; b++) CHECK(out[b] == 0xa5u, "written before the start");
-            for (unsigned b = at + 2u * n; b < at + 2u * n + 8u; b++) CHECK(out[b] == 0xa5u, "written past the end, n %u", n);
-            /* the level: of every 16th sample, counted from the first word-aligned one */
-            const unsigned lead = (at && n) ? 1u : 0u;
-            for (unsigned k = 0u; k < n; k++) {
-                if (k >= lead && ((k - lead) & 15u) != 0u) continue;
-                const int i = (int16_t)(ring[2u * k] & 0xffffu), q = (int16_t)(ring[2u * k] >> 16);
-                const uint32_t a = (uint32_t)(i < 0 ? -i : i), b = (uint32_t)(q < 0 ? -q : q);
-                if (a > peak) peak = a;
-                if (b > peak) peak = b;
-            }
-            CHECK(got == peak, "level %u, not %u", (unsigned)got, (unsigned)peak);
+    for (unsigned t = 0u; t < 2700u; t++, rounds++) {
+        const unsigned n = t < 40u ? t : 1u + rnd() % MAX, at = (rnd() & 1u) * 2u;
+        const unsigned small = rnd() % 3u;
+        uint32_t peak = 0u;
+        for (unsigned k = 0u; k < n; k++) {
+            int16_t i = (int16_t)rnd(), q = (int16_t)rnd();
+            if (small) { i = (int16_t)(i >> (3u * small)); q = (int16_t)(q >> (3u * small)); }
+            if (rnd() % 23u == 0u) i = (rnd() & 1u) ? INT16_MIN : INT16_MAX;
+            if (rnd() % 23u == 0u) q = (rnd() & 1u) ? INT16_MIN : INT16_MAX;
+            ring[2u * k] = (uint16_t)i | (uint32_t)(uint16_t)q << 16;
+            ring[2u * k + 1u] = rnd();      /* the word of the other antenna is never looked at */
         }
+        memset(room, 0xa5, sizeof(room));
+        const uint32_t got = iqp_pack_iq88(ring, n, out + at);
+        for (unsigned k = 0u; k < n; k++) {
+            const int i = (int16_t)(ring[2u * k] & 0xffffu), q = (int16_t)(ring[2u * k] >> 16);
+            const int ri = reference(i), rq = reference(q);
+            if (ri != i >> 4 || rq != q >> 4) clipped++;
+            CHECK((int8_t)out[at + 2u * k] == ri && (int8_t)out[at + 2u * k + 1u] == rq,
+                  "n %u sample %u: %d %d, not %d %d", n, k, (int8_t)out[at + 2u * k],
+                  (int8_t)out[at + 2u * k + 1u], ri, rq);
+            if (bad > 5) return;
+        }
+        for (unsigned b = 0u; b < at; b++) CHECK(out[b] == 0xa5u, "written before the start");
+        for (unsigned b = at + 2u * n; b < at + 2u * n + 8u; b++) CHECK(out[b] == 0xa5u, "written past the end, n %u", n);
+        /* the level: of every 16th sample, counted from the first word-aligned one */
+        const unsigned lead = (at && n) ? 1u : 0u;
+        for (unsigned k = 0u; k < n; k++) {
+            if (k >= lead && ((k - lead) & 15u) != 0u) continue;
+            const int i = (int16_t)(ring[2u * k] & 0xffffu), q = (int16_t)(ring[2u * k] >> 16);
+            const uint32_t a = (uint32_t)(i < 0 ? -i : i), b = (uint32_t)(q < 0 ? -q : q);
+            if (a > peak) peak = a;
+            if (b > peak) peak = b;
+        }
+        CHECK(got == peak, "level %u, not %u", (unsigned)got, (unsigned)peak);
     }
     CHECK(clipped > 1000u, "only %u clipped samples were tried", clipped);
-    CHECK(rounds == 9u * 300u, "%u rounds", rounds);
-    iqp_pack_iq88(ring, 0u, 0u, out);           /* nothing to do is no error */
+    CHECK(rounds == 2700u, "%u rounds", rounds);
+    iqp_pack_iq88(ring, 0u, out);               /* nothing to do is no error */
 
-    /* a shift past the last one is the last one */
-    uint32_t one[2] = { 0x7fff8000u, 0u }, a = 0u, b = 0u;
-    iqp_pack_iq88(one, 1u, 8u, (uint8_t *)&a); iqp_pack_iq88(one, 1u, 99u, (uint8_t *)&b);
-    CHECK(a == 0x7f80u && b == a, "%x %x", (unsigned)a, (unsigned)b);
-}
-
-static void shifts(void)
-{
-    for (uint32_t peak = 0u; peak <= 32768u; peak++) {
-        const uint32_t s = iqp_pick_shift(peak, 99u);
-        CHECK(s <= 8u, "peak %u", (unsigned)peak);
-        CHECK((peak >> s) <= 105u || s == 8u, "peak %u is clipped at %u", (unsigned)peak, (unsigned)s);
-        CHECK(s == 0u || (peak >> (s - 1u)) > 105u, "peak %u: %u is too coarse", (unsigned)peak, (unsigned)s);
-        for (uint32_t cur = 0u; cur <= 8u; cur++) {
-            const uint32_t t = iqp_pick_shift(peak, cur), v = peak >> cur;
-            CHECK(t == ((v >= 42u && v <= 122u) ? cur : s), "peak %u from %u to %u", (unsigned)peak, (unsigned)cur, (unsigned)t);
-        }
-        if (bad > 5) return;
+    /* the converter's full scale is that of the byte, both ways, with nothing cut off and nothing wrapped around */
+    static const struct { int in, out; } to[] = { { 2047, 127 }, { 2032, 127 }, { 2031, 126 }, { -2048, -128 }, { -2032, -127 }, { 16, 1 }, { 15, 0 },
+                                                  { 0, 0 }, { -1, -1 }, { 32767, 127 }, { -32768, -128 } };
+    for (unsigned a = 0u; a < sizeof(to) / sizeof(to[0]); a++) for (unsigned b = 0u; b < sizeof(to) / sizeof(to[0]); b++) {
+        const uint32_t one[2] = { (uint16_t)to[a].in | (uint32_t)(uint16_t)to[b].in << 16, 0u };
+        uint32_t got = 0u;
+        (void)iqp_pack_iq88(one, 1u, (uint8_t *)&got);
+        CHECK((int8_t)got == to[a].out && (int8_t)(got >> 8) == to[b].out, "%d %d: %d %d", to[a].in, to[b].in, (int8_t)got, (int8_t)(got >> 8));
     }
 }
 
@@ -141,13 +128,13 @@ static void shared_numbers(void)
     CHECK(sizeof(struct iqp_stats) == OIPC_HOOK_STATS_BYTES, "%u", (unsigned)sizeof(struct iqp_stats));
     CHECK(sizeof(struct iqp_frame_hdr) == 16u, "%u", (unsigned)sizeof(struct iqp_frame_hdr));
     CHECK(OIPC_HOOK_FRAME_BYTES == OIPC_HOOK_FRAME_SAMPLES * 2u + 16u, "frame");
+    CHECK(OIPC_HOOK_SHIFT == 4u, "the same bits as in the four-antenna stream");
     CHECK(OIPC_HOOK_PROTO == 0x4f490001u, "protocol");
 }
 
 int main(void)
 {
     packer();
-    shifts();
     requests();
     shared_numbers();
     if (bad) { printf("packer_test: %d failed\n", bad); return 1; }
