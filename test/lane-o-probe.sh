@@ -10,7 +10,8 @@
 #   OIPC_PROBE_FOREGROUND=1 OIPC_PROBE_INTERVAL=1 OIPC_SYS_CLASS=... OIPC_USB_DEVICES=... \
 #     sh tools/usb_probe.sh --duration 1 --log ...
 #   OIPC_PROBE_FOREGROUND=1 ... sh tools/usb_probe.sh --host --duration 1 --log ...
-#   python3 -c 'import numpy as np; assert np.int64(1)+np.int64(2)==3'
+#   sh tools/usb_probe.sh --duration 3 --log ...   (detach / HUP)
+#   sh tools/usb_probe.sh --duration 1 --log ...   (detach refusal, missing typec)
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -67,7 +68,14 @@ fi
 
 setup_sysfs one
 log_host="$work/host.log"
-$PROBE --host --duration 1 --log "$log_host"
+$PROBE --host --duration 5 --log "$log_host" &
+host_pid=$!
+sleep 1
+[ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state")" = "2" ] || {
+	echo "expected otg_state host (2) while probe runs" >&2
+	exit 1
+}
+wait "$host_pid"
 grep -q 'otg_state before host: 3' "$log_host"
 grep -q 'restore otg_state peripheral' "$log_host"
 [ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state")" = "1" ]
@@ -75,9 +83,30 @@ grep -q 'restore otg_state peripheral' "$log_host"
 setup_sysfs one
 $PROBE --host --duration 30 --log "$work/term.log" &
 pid=$!
-sleep 1
+for _ in $(seq 1 50); do
+	[ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state")" = "2" ] && break
+	sleep 0.1
+done
+[ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state")" = "2" ] || {
+	echo "expected otg_state host (2) before TERM" >&2
+	exit 1
+}
+t0=$SECONDS
 kill -TERM "$pid"
-wait "$pid" || true
+if wait "$pid"; then
+	term_status=0
+else
+	term_status=$?
+fi
+[ "$term_status" -eq 143 ] || {
+	echo "expected exit 143 after TERM, got $term_status" >&2
+	exit 1
+}
+grep -q 'signal: restoring otg_state' "$work/term.log"
+[ $((SECONDS - t0)) -lt 10 ] || {
+	echo "probe did not exit promptly after TERM" >&2
+	exit 1
+}
 [ "$(cat "$work/sys/class/typec_usb_0/typec_usb/otg_state")" = "1" ]
 
 unset OIPC_TYPEC_USB
@@ -100,10 +129,37 @@ export OIPC_TYPEC_USB="$work/sys/class/typec_usb_0/typec_usb"
 setup_sysfs two
 $PROBE --duration 1 --log "$work/override.log"
 
-python3 - <<'PY'
-import numpy as np
-# Lane requires numpy importable; trivial sanity check.
-assert np.int64(1) + np.int64(2) == 3
-PY
+unset OIPC_PROBE_FOREGROUND
+unset OIPC_TYPEC_USB
+setup_sysfs one
+log_detach="$work/detach.log"
+detach_pid=$($PROBE --duration 5 --log "$log_detach")
+case "$detach_pid" in
+'' | *[!0-9]*) echo "detach did not print a PID" >&2; exit 1 ;;
+esac
+sleep 1
+kill -0 "$detach_pid" 2>/dev/null || {
+	echo "detached probe exited early" >&2
+	exit 1
+}
+kill -HUP "$detach_pid" 2>/dev/null || true
+sleep 1
+kill -0 "$detach_pid" 2>/dev/null || {
+	echo "detached probe died on HUP" >&2
+	exit 1
+}
+grep -q 'oipc_usb_probe start' "$log_detach"
+kill -TERM "$detach_pid" 2>/dev/null || true
+wait "$detach_pid" 2>/dev/null || true
+
+unset OIPC_TYPEC_USB
+setup_sysfs none
+if $PROBE --duration 1 --log "$work/det_miss.log" 2>"$work/det_miss.err"; then
+	echo "expected detach refusal on missing typec_usb" >&2
+	exit 1
+fi
+grep -qi 'no typec_usb' "$work/det_miss.err"
+
+export OIPC_PROBE_FOREGROUND=1
 
 echo "lane-o-probe passed"

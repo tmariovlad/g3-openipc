@@ -2,15 +2,20 @@
 # USB-C OTG host probe for OpenIPC adapter bring-up on DJI Goggles 3 userland.
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
-# Verified (host test fake sysfs only): read-only sampling; --host writes otg_state
-# only; restore writes peripheral command 1 on exit/TERM/INT; ambiguous/missing
-# typec_usb roots are rejected.
+# Verified (host lane tests with fake sysfs only): read-only sampling; --host
+# writes otg_state only; restore writes peripheral command 1 on exit and TERM
+# (failed restore is logged, flag kept); missing/ambiguous typec_usb roots are
+# refused before detach; detach prints a background PID and the child survives
+# HUP; duration capped by an independent sleep watchdog, not wall-clock date.
 #
 # Assumed (from sibling-model static analysis in project notes, NOT live on G3 1600):
 #   - External Type-C stack exposes .../typec_usb_{0}/typec_usb/{otg_state,...}.
 #   - otg_state accepts writes 0=idle 1=peripheral 2=host; reads may show 1/3/9.
 #   - After host probing, peripheral is restored by writing 1, never the read value.
 #   - Target adapter presents as USB id 0bda:a81a (RTL8812EU class device).
+#
+# Not verified in tests: INT delivery in a detached non-interactive child (normally
+# ignored). Live goggles behaviour of the sysfs nodes.
 #
 # Writes exactly one sysfs file when --host is used: otg_state (host=2, restore=1).
 # Does not touch debugfs, /system, /vendor, or any other node.
@@ -20,6 +25,9 @@ DURATION=120
 HOST_MODE=0
 INTERVAL="${OIPC_PROBE_INTERVAL:-5}"
 IW_LIST_DONE=0
+REMAINING=0
+WATCHDOG_PID=
+DURATION_EXPIRED=0
 
 OIPC_SYS_CLASS="${OIPC_SYS_CLASS:-/sys/class}"
 OIPC_USB_DEVICES="${OIPC_USB_DEVICES:-/sys/bus/usb/devices}"
@@ -54,6 +62,9 @@ done
 
 case "$DURATION" in
 '' | *[!0-9]*) echo "invalid --duration: $DURATION" >&2; exit 2 ;;
+esac
+case "$INTERVAL" in
+'' | *[!0-9]*) INTERVAL=5 ;;
 esac
 
 timestamp() {
@@ -117,15 +128,37 @@ TYPEC_USB=
 OTG_PREV=
 HOST_ACTIVE=0
 
+watchdog_stop() {
+	if [ -n "$WATCHDOG_PID" ]; then
+		kill "$WATCHDOG_PID" 2>/dev/null || true
+		wait "$WATCHDOG_PID" 2>/dev/null || true
+		WATCHDOG_PID=
+	fi
+}
+
+on_duration_limit() {
+	DURATION_EXPIRED=1
+}
+
+watchdog_start() {
+	watchdog_stop
+	( sleep "$DURATION" && kill -USR1 "$$" 2>/dev/null ) &
+	WATCHDOG_PID=$!
+}
+
 restore_otg() {
 	if [ "$HOST_ACTIVE" -eq 1 ] && [ -n "$TYPEC_USB" ]; then
-		echo 1 >"$TYPEC_USB/otg_state" 2>/dev/null || true
-		HOST_ACTIVE=0
-		log_msg "restore otg_state peripheral (write 1)"
+		if echo 1 >"$TYPEC_USB/otg_state" 2>/dev/null; then
+			log_msg "restore otg_state peripheral (write 1)"
+			HOST_ACTIVE=0
+		else
+			log_msg "error: restore otg_state peripheral (write 1) failed"
+		fi
 	fi
 }
 
 on_term() {
+	watchdog_stop
 	log_msg "signal: restoring otg_state"
 	restore_otg
 	exit 143
@@ -173,42 +206,65 @@ log_wifi_sysfs() {
 	done
 }
 
+iw_scratch() {
+	printf '%s.iwtmp\n' "$LOG"
+}
+
 log_wifi_iw() {
 	if ! command -v iw >/dev/null 2>&1; then
 		log_wifi_sysfs
 		return
 	fi
+	tmp=$(iw_scratch)
 	if [ "$IW_LIST_DONE" -eq 0 ]; then
 		IW_LIST_DONE=1
-		log_msg "iw list begin"
-		iw list 2>/dev/null | while IFS= read -r line; do
-			log_msg "iw-list: $line"
-		done || log_msg "iw list: failed"
-		log_msg "iw list end"
+		if iw list >"$tmp" 2>/dev/null; then
+			log_msg "iw list begin"
+			while IFS= read -r line; do
+				log_msg "iw-list: $line"
+			done <"$tmp"
+			log_msg "iw list end"
+		else
+			log_msg "iw list: failed"
+			rm -f "$tmp"
+			log_wifi_sysfs
+			return
+		fi
 	fi
-	log_msg "iw dev begin"
-	iw dev 2>/dev/null | while IFS= read -r line; do
-		log_msg "iw-dev: $line"
-	done || log_msg "iw dev: failed"
-	log_msg "iw dev end"
+	if iw dev >"$tmp" 2>/dev/null; then
+		log_msg "iw dev begin"
+		while IFS= read -r line; do
+			log_msg "iw-dev: $line"
+		done <"$tmp"
+		log_msg "iw dev end"
+	else
+		log_msg "iw dev: failed"
+		log_wifi_sysfs
+	fi
+	rm -f "$tmp"
 }
 
 hold_host() {
 	if [ "$HOST_MODE" -eq 1 ] && [ -n "$TYPEC_USB" ]; then
-		echo 2 >"$TYPEC_USB/otg_state" 2>/dev/null || true
+		if ! echo 2 >"$TYPEC_USB/otg_state" 2>/dev/null; then
+			log_msg "error: hold host rewrite to otg_state (2) failed"
+		fi
 	fi
 }
 
-maybe_detach() {
-	if [ -n "${OIPC_PROBE_FOREGROUND:-}" ]; then
-		return
+ensure_log_writable() {
+	if ! : >>"$LOG" 2>/dev/null; then
+		echo "cannot write log: $LOG" >&2
+		exit 1
 	fi
-	if [ -n "${OIPC_PROBE_DETACHED:-}" ]; then
-		return
-	fi
+}
+
+if [ -z "${OIPC_PROBE_FOREGROUND:-}" ] && [ -z "${OIPC_PROBE_DETACHED:-}" ]; then
+	TYPEC_USB=$(resolve_typec_usb) || exit 1
+	ensure_log_writable
+	export OIPC_TYPEC_USB="${OIPC_TYPEC_USB:-$TYPEC_USB}"
 	export OIPC_PROBE_DETACHED=1
 	trap '' HUP
-	# Re-run in background so the probe survives shell hangup.
 	if [ "$HOST_MODE" -eq 1 ]; then
 		sh "$0" --host --duration "$DURATION" --log "$LOG" </dev/null >/dev/null 2>&1 &
 	else
@@ -216,13 +272,12 @@ maybe_detach() {
 	fi
 	echo "$!"
 	exit 0
-}
-
-maybe_detach
+fi
 
 TYPEC_USB=$(resolve_typec_usb) || exit 1
+trap 'watchdog_stop; restore_otg' EXIT
+trap 'on_duration_limit' USR1
 trap 'on_term' INT TERM
-trap 'restore_otg' EXIT
 
 : >"$LOG" || {
 	echo "cannot write log: $LOG" >&2
@@ -234,30 +289,34 @@ log_msg "oipc_usb_probe start host_mode=$HOST_MODE duration=${DURATION}s typec_u
 if [ "$HOST_MODE" -eq 1 ]; then
 	OTG_PREV=$(read_sf "$TYPEC_USB/otg_state")
 	log_msg "otg_state before host: $OTG_PREV (restore will write 1, not read value)"
+	HOST_ACTIVE=1
 	if ! echo 2 >"$TYPEC_USB/otg_state"; then
+		HOST_ACTIVE=0
 		log_msg "error: cannot write host (2) to $TYPEC_USB/otg_state"
 		echo "cannot write host to otg_state" >&2
 		exit 1
 	fi
-	HOST_ACTIVE=1
 	log_msg "otg_state host write: 2"
 fi
 
-start_ts=$(date +%s 2>/dev/null) || start_ts=0
-end_ts=$((start_ts + DURATION))
+REMAINING=$DURATION
+watchdog_start
 
-while :; do
-	now=$(date +%s 2>/dev/null) || now=0
-	if [ "$start_ts" -gt 0 ] && [ "$now" -ge "$end_ts" ]; then
-		break
-	fi
-	hold_host
+while [ "$REMAINING" -gt 0 ] && [ "$DURATION_EXPIRED" -eq 0 ]; do
 	log_typec
 	log_usb_devices
 	log_wifi_iw
-	sleep "$INTERVAL" || break
+	hold_host
+	sl=$INTERVAL
+	if [ "$sl" -gt "$REMAINING" ]; then
+		sl=$REMAINING
+	fi
+	sleep "$sl" || break
+	[ "$DURATION_EXPIRED" -eq 1 ] && break
+	REMAINING=$((REMAINING - sl))
 done
 
+watchdog_stop
 log_msg "oipc_usb_probe done"
 restore_otg
 exit 0

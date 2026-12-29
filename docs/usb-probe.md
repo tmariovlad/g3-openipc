@@ -20,8 +20,13 @@ For the configured duration (default **120 s**), append-only log lines with:
 
 Default log path: `/data/local/tmp/oipc_usb_probe.log` (override with `--log`).
 
+`iw` output can include MAC addresses and Wi-Fi SSIDs. Redact those lines before
+sharing a log from a public network.
+
 The probe **detaches** and ignores hangup so it keeps running if the USB shell goes
-away while the port is in host mode (ADB is often unavailable in that state).
+away while the port is in host mode (ADB is often unavailable in that state). A
+missing or ambiguous Type-C role directory, or an unwritable log path, is refused
+before detach (message on stderr).
 
 ## Read-only run (observe current role)
 
