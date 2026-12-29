@@ -97,6 +97,11 @@ mode behind `tools/run_wfb_tx_guard.sh`, and `tools/make_ofdm_vectors.py` turns 
   (10 MHz, MCS 1-4, no STBC or LDPC); stock firmware does not.
 - [docs/air-unit-10mhz.md](docs/air-unit-10mhz.md): commands that set an OpenIPC air unit (RunCam WiFiLink, RTL8812EU) to
   10 MHz, MCS 2, no STBC, LDPC or adaptive link, and back.
+- [docs/air-unit-20mhz.md](docs/air-unit-20mhz.md): the same for 20 MHz: safe settings for the first test (channel 161,
+  MCS 2, no STBC or LDPC, 4 Mb/s video), and back.
+- [docs/recordings.md](docs/recordings.md): record an air unit with a HackRF One or OpenOFDM's IQ recorder, then
+  `tools/iq_recording.py analyse` (width, MCS, LDPC, STBC, guard interval, level, wrong settings) and `convert` to FIQ1
+  for the decoder bench. When the decoder learns a mode, extend `DECODER` there; `lane-o-recordings.sh` checks it.
 - [docs/onboard-dsp.md](docs/onboard-dsp.md): cost of moving the onboard receiver to the radio's CEVA DSP; the FFT
   kernel in `dsp/` runs only in the simulator.
 - [service/onboard/README.md](service/onboard/README.md): changes from Falcon and which frames are dropped.
