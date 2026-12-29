@@ -353,13 +353,14 @@ def test_20_gain(binary: Path, tmp: str) -> None:
 
 
 def test_20_clips(binary: Path, tmp: str) -> None:
-    """The gain does not move by itself: the log says when it is too high, and how to set another."""
-    for peak in (127, 80):
-        run = Run(binary, tmp, 20, peak=peak).start()
+    """The gain does not move by itself: the log says when it is too high, and how to set another. Few of a frame's
+    samples are looked at; its header has the peak of all."""
+    for peak, level in ((127, 2047), (80, 2047), (80, 1280)):
+        run = Run(binary, tmp, 20, peak=peak, level=level).start()
         time.sleep(1.5)
         assert run.end(stop=True) == 0, run.err
         said = run.err.count("the signal clips at a gain of 20 dB, set FALCON_GAIN_DB lower")
-        assert said == (1 if peak == 127 else 0), run.err
+        assert said == (1 if level == 2047 else 0), run.err
 
 
 def capture(name: str) -> Path:
@@ -398,8 +399,9 @@ def test_20_decodes(binary: Path, tmp: str) -> None:
 
 def test_20_shift_changes(binary: Path, tmp: str) -> None:
     """A program may pick a packing shift per frame; within a packet the level must not jump."""
-    run = Run(binary, tmp, 20, iq=capture("low.one"), us=1500, shifts="4 2 5")
-    assert decoded(run) == PACKETS, run.err
+    for name, shifts in (("low", "4 2"), ("mcs2", "4 5")):
+        run = Run(binary, tmp, 20, iq=capture(name + ".one"), us=1500, shifts=shifts)
+        assert decoded(run) == PACKETS, f"{shifts}: {run.err}"
 
 
 def test_20_switched_off(binary: Path, tmp: str) -> None:
