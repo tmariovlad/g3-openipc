@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# The radio hook (fw/hook/): what it refuses to write, its packer and requests, four antennas combined, the whole of it on a simulated radio, and
-# its image where there is a compiler for the radio's core. SPDX-License-Identifier: AGPL-3.0-or-later
+# The radio hook (fw/hook/): what it refuses to write, its packer and requests, four antennas combined, the whole of it on a
+# simulated radio, and its images where there is a compiler for the radio's cores. SPDX-License-Identifier: AGPL-3.0-or-later
 # Run from repo root:
 #   bash test/lane-o-hook.sh
-#   bash test/lane-o-hook.sh --renew-log    write test/hook/hook_log.txt anew, after a change that is meant to be in it
+#   bash test/lane-o-hook.sh --renew-log    write test/hook/hook_log*.txt anew, after a change that is meant to be in it
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -18,14 +18,17 @@ for t in write_rule_test packer_test mrc4_test hook_sim_test; do
 done
 
 "$work/hook_sim_test" --log > "$work/hook_log.txt"
-if [ "${1:-}" = --renew-log ]; then
-  cp "$work/hook_log.txt" test/hook/hook_log.txt
-  echo "lane-o-hook: test/hook/hook_log.txt is written anew"
-elif ! diff -u test/hook/hook_log.txt "$work/hook_log.txt" > "$work/diff"; then
-  head -n 60 "$work/diff"
-  echo "FAIL: the hook does something else to the radio than test/hook/hook_log.txt says, or in another order" >&2
-  exit 1
-fi
+"$work/hook_sim_test" --log-four > "$work/hook_log_four.txt"
+for log in hook_log.txt hook_log_four.txt; do
+  if [ "${1:-}" = --renew-log ]; then
+    cp "$work/$log" "test/hook/$log"
+    echo "lane-o-hook: test/hook/$log is written anew"
+  elif ! diff -u "test/hook/$log" "$work/$log" > "$work/diff"; then
+    head -n 60 "$work/diff"
+    echo "FAIL: the hook does something else to the radio than test/hook/$log says, or in another order" >&2
+    exit 1
+  fi
+done
 
 python3 test/oipc_hook_image_test.py
 

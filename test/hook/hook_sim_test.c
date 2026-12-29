@@ -7,6 +7,7 @@
 #include <math.h>
 #include "radio_sim.h"
 #include "hook.c"
+#include "cp_hook.c"
 
 static int bad;
 static const char *now;
@@ -24,6 +25,8 @@ static void radio(const char *what)
     g_task_handle = NULL; g_pk_fast = NULL;
     g_usb_wide = 0u; g_pk_rf_cfg = 0u; g_pk_armed = 0u; g_pk_ant = 0u; g_pk_rd = 0u; g_pk_seq = 0u;
     g_rx_on = g_rx_asked = g_win_old = 0u;
+    g_cp_pending = 0u;
+    memset(&g_mrc, 0, sizeof(g_mrc));
     memset(&g_win, 0, sizeof(g_win)); memset(&g_pk_gw, 0, sizeof(g_pk_gw)); memset(&g_pk_pwr, 0, sizeof(g_pk_pwr));
 }
 
@@ -100,7 +103,8 @@ static uint32_t stream(size_t at, const struct odji_rsp *r, uint32_t frames, str
     CHECK(st->magic == IQP_STATS_MAGIC && st->frames == frames, "trailer: magic %08x frames %u", (unsigned)st->magic, (unsigned)st->frames);
     CHECK(st->lost + st->paused == missing && (st->paused != 0u) == (paused != 0u), "trailer: lost %u paused %u, frames say %u",
           (unsigned)st->lost, (unsigned)st->paused, (unsigned)missing);
-    for (unsigned i = 0; i < 6; i++) CHECK(st->unused[i] == 0u, "trailer, word %u", i);
+    CHECK(st->cp_cycles_lo == 0u && st->cp_cycles_hi == 0u, "the second core");
+    for (unsigned i = 0; i < 4; i++) CHECK(st->unused[i] == 0u, "trailer, word %u", i);
     return missing;
 }
 
@@ -397,6 +401,9 @@ static void refusals(void)
         { 64u, 4u, 0u, 0x00000428u },           /* 10 MHz, phase bytes */
         { 64u, 15u, 0u, F20 },                  /* four antennas */
         { 64u, 4u, 0u, F20 | 0x80u },           /* combined */
+        { 64u, 0u, 0u, F20 | 0x80u },
+        { 64u, 15u, 0u, (F20 | 0x80u) & ~8u },  /* ... too slow without the cache */
+        { 64u, 15u, 0u, F20 | 0x80u },          /* ... with no program in the second core */
         { 64u, 4u, 0u, F20 & ~1u },             /* 4 + 4 bits */
         { 200000u, 4u, 0u, F20 } };
     for (unsigned i = 0; i < sizeof(rq) / sizeof(rq[0]); i++) {
@@ -461,6 +468,245 @@ static void tunes(void)
     CHECK(answer(&at, CMD_TUNE_5G).status == 0xe0000003u, "it said yes");
 }
 
+/* ---- Four antennas ---- */
+
+static uint32_t cp_jobs, cp_last;       /* the second core stops for good before job cp_last (0: never) */
+static void second_core(void)
+{
+    cp_ctrl_t *const c = (cp_ctrl_t *)(uintptr_t)G3_CP_CTRL;
+    if (c->magic == CP_CTRL_MAGIC && c->req_seq != c->done_seq) {
+        if (cp_last && cp_jobs + 1u >= cp_last) return;
+        cp_jobs++;
+        SIM_EVENT("second core: job %u, ring %u, samples %u to %u, active %u", (unsigned)c->op, (unsigned)c->rd, (unsigned)c->first,
+                  (unsigned)(c->first + c->n), (unsigned)c->active);
+    } else if (sim_log_on) return;
+    (void)cp_step(c);
+}
+static void second_core_on(uint32_t last)
+{
+    cp_jobs = 0u; cp_last = last;
+    sim.cp = second_core;
+    sim.in_cp = 1;
+    cp_start((cp_ctrl_t *)(uintptr_t)G3_CP_CTRL);
+    sim.in_cp = 0;
+}
+
+/* Follow a stream of the combined antennas: in each burst every sample is the one sent at that time, times one factor for the
+ * whole burst. Returns the samples it said were missing. */
+static uint32_t four_stream(size_t at, const struct odji_rsp *r, uint32_t frames, struct iqp_stats *st)
+{
+    const uint32_t n = r->status & 0xffffu, bytes = (r->len - (uint32_t)sizeof(*st)) / frames;
+    uint32_t missing = 0u, bursts = 0u, off = 0u, len = 0u;
+    CHECK((r->status >> 16 & 0xffu) == IQP_FMT_IQ88_30M && (r->status & OIPC_HOOK_STATUS_FOUR), "status %08x", (unsigned)r->status);
+    CHECK(n * 2u + 16u == bytes && bytes % 1024u == 0u, "%u samples in %u bytes", (unsigned)n, (unsigned)bytes);
+    CHECK(at + r->len <= sim.out_len, "cut short");
+    if (at + r->len > sim.out_len) return 0u;
+    static double y[2 * 65536], x[2 * 65536];
+    for (uint32_t f = 0; f <= frames; f++) {
+        struct iqp_frame_hdr h = { 0 };
+        const uint8_t *const p = sim.out + at + (size_t)f * bytes;
+        if (f < frames) {
+            memcpy(&h, p, sizeof(h));
+            CHECK(h.magic == IQP_MAGIC && (h.fmt & 0x7fu) == IQP_FMT_IQ88_30M && h.n <= n && h.shift == OIPC_HOOK_SHIFT, "frame %u", (unsigned)f);
+            CHECK(h.peak <= 2047u, "level %u", h.peak);
+        }
+        for (uint32_t k = 0; k < h.n + 1u; k++, next_k++) {
+            /* a burst is over: at its end, at a gap, at the stream's end */
+            const int over = k == 0u ? h.lost != 0u || f == frames : !sim_burst(next_k - 1u) || (sim.period && (next_k - sim.quiet % sim.period) % sim.period == 0u) || len == 60000u;
+            if (over && len) {
+                double cr = 0, ci = 0, e = 0, top = 0;
+                for (uint32_t j = 0; j < len; j++) {
+                    cr += y[2 * j] * x[2 * j] + y[2 * j + 1] * x[2 * j + 1]; ci += y[2 * j + 1] * x[2 * j] - y[2 * j] * x[2 * j + 1];
+                    e += x[2 * j] * x[2 * j] + x[2 * j + 1] * x[2 * j + 1];
+                }
+                cr /= e; ci /= e;
+                for (uint32_t j = 0; j < len; j++) {
+                    const double d = hypot(y[2 * j] - cr * x[2 * j] + ci * x[2 * j + 1], y[2 * j + 1] - cr * x[2 * j + 1] - ci * x[2 * j]);
+                    if (d > top) top = d;
+                    if (d > 12.0) off++;
+                }
+                if (len > 500u) { bursts++; CHECK(hypot(cr, ci) > 0.4, "burst %u of %u samples: gain %.2f, worst %.1f off", (unsigned)bursts, (unsigned)len, hypot(cr, ci), top); }
+                len = 0u;
+            }
+            if (k == 0u) { next_k += h.lost; missing += h.lost; }
+            if (k == h.n) break;
+            if (next_k >= sim.quiet && sim_burst(next_k)) {
+                int32_t i, q;
+                sim_sent(next_k, &i, &q);
+                x[2 * len] = i; x[2 * len + 1] = q;
+                y[2 * len] = (int8_t)p[16u + 2u * k]; y[2 * len + 1] = (int8_t)p[17u + 2u * k];
+                len++;
+            }
+        }
+    }
+    CHECK(bursts > 0u && off == 0u, "%u samples in %u bursts are not the ones sent", (unsigned)off, (unsigned)bursts);
+    memcpy(st, sim.out + at + (size_t)frames * bytes, sizeof(*st));
+    CHECK(st->magic == IQP_STATS_MAGIC && st->frames == frames && st->lost + st->paused == missing, "trailer");
+    for (unsigned i = 0; i < 4; i++) CHECK(st->unused[i] == 0u, "trailer, word %u", i);
+    return missing;
+}
+
+#define FOUR (F20 | IQP_F_FOUR)
+
+static void four(void)
+{
+    struct iqp_stats st; size_t at, p; struct odji_rsp r;
+
+    radio("four antennas");
+    second_core_on(0u);
+    ask(CMD_IQ_STREAM_PACKED, 64u, 15u, 0u, FOUR, NULL, 0);
+    run();
+    at = 0; r = answer(&at, CMD_IQ_STREAM_PACKED); next_k = 0u;
+    CHECK(r.status == (15864u | 12u << 16 | 1u << 26) && r.len == 64u * 31744u + 96u && at == sim.out_len, "status %08x len %u", (unsigned)r.status, (unsigned)r.len);
+    CHECK(four_stream(16u, &r, 64u, &st) == 0u, "lost");
+    CHECK(cp_jobs == 65u && st.cp_cycles_lo > 0u, "%u jobs", (unsigned)cp_jobs);
+    CHECK(((const cp_ctrl_t *)(uintptr_t)G3_CP_CTRL)->active == 0u, "the second core is not let go");
+    CHECK(*sim_reg(0xe010eda0u) == 0u || *sim_reg(0xe010ed98u) != 10u, "the ring stays in the second core's cache");
+    CHECK((*sim_reg(0xe000ed14u) >> 16 & 1u) == 0u && *sim_reg(MPU_RASR) == 0u, "the cache is on");
+    registers_ok();
+
+    /* the bursts of two transmitters, 0.29 of the time, that begin and end anywhere in a frame */
+    radio("four antennas, two transmitters in turn");
+    second_core_on(0u);
+    sim.quiet = 20000u; sim.period = 9001u; sim.on = 2600u;
+    ask(CMD_IQ_STREAM_PACKED, 64u, 15u, 0u, FOUR | IQP_F_KEEP, NULL, 0);
+    ask(CMD_IQ_STREAM_PACKED, 40u, 15u, 0u, FOUR | IQP_F_KEEP | IQP_F_CONTINUE, NULL, 0);
+    ask(CMD_IQ_STREAM_PACKED, 8u, 4u, 0u, F20 | IQP_F_KEEP | IQP_F_CONTINUE, NULL, 0);     /* back to one: a fresh start */
+    run();
+    at = 0; r = answer(&at, CMD_IQ_STREAM_PACKED); next_k = 0u;
+    CHECK(four_stream(16u, &r, 64u, &st) == 0u, "lost");
+    p = at; r = answer(&at, CMD_IQ_STREAM_PACKED);
+    CHECK(r.status >> 24 == 5u, "not carried on");
+    CHECK(four_stream(p + 16u, &r, 40u, &st) == 0u, "lost between the chunks");
+    p = at; r = answer(&at, CMD_IQ_STREAM_PACKED); next_k = 0u; sim.quiet = 0u;
+    CHECK(r.status >> 24 == 0u && sim.arms == 2u, "armed %u times", (unsigned)sim.arms);
+    sim.quiet = 20000u;
+    CHECK(stream(p + 16u, &r, 8u, &st) == 0u, "one antenna after it");
+    registers_ok();
+
+    static const uint32_t size[] = { 2000u, 8000u, 9000u };     /* within the first core's part, and little past it */
+    for (unsigned i = 0; i < 3; i++) {
+        radio("four antennas, small frames");
+        second_core_on(0u);
+        ask(CMD_IQ_STREAM_PACKED, 60u, 15u, size[i], FOUR, NULL, 0);
+        run();
+        at = 0; r = answer(&at, CMD_IQ_STREAM_PACKED); next_k = 0u;
+        CHECK(four_stream(16u, &r, 60u, &st) == 0u, "lost");
+        CHECK(cp_jobs == (i < 2 ? 1u : 61u), "%u jobs", (unsigned)cp_jobs);
+    }
+
+    radio("four antennas, the receiver stops for 6 ms");
+    second_core_on(0u);
+    sim.pause_from = 7u; sim.pause_ms = 6u;
+    ask(CMD_IQ_STREAM_PACKED, 64u, 15u, 0u, FOUR, NULL, 0);
+    run();
+    at = 0; r = answer(&at, CMD_IQ_STREAM_PACKED); next_k = 0u;
+    CHECK(four_stream(16u, &r, 64u, &st) == 6u * 30720u && st.pauses == 1u, "paused %u in %u", (unsigned)st.paused, (unsigned)st.pauses);
+
+    /* the second core stops in the middle: the stream ends as it does without USB, nothing is left on, no second try hangs on
+     * it, and one antenna is still there */
+    radio("four antennas, the second core falls silent");
+    second_core_on(6u);
+    ask(CMD_IQ_STREAM_PACKED, 64u, 15u, 0u, FOUR | IQP_F_KEEP, NULL, 0);
+    run();
+    CHECK(sim.out_len > 16u + 4u * 31744u && sim.out_len < 16u + 6u * 31744u, "%u bytes", (unsigned)sim.out_len);
+    CHECK(*sim_ram(TG_RADIO_L1C_RXDFE_DUMP_CTL) == 0u && *sim_ram(TG_SEARCH_BR) == TG_SEARCH_STOCK, "left running");
+    CHECK((*sim_reg(0xe000ed14u) >> 16 & 1u) == 0u && *sim_reg(MPU_RASR) == 0u, "the cache is on");
+    const uint32_t arms = sim.arms, asked = ((const cp_ctrl_t *)(uintptr_t)G3_CP_CTRL)->req_seq;
+    ask(CMD_IQ_STREAM_PACKED, 64u, 15u, 0u, FOUR, NULL, 0);
+    ask(CMD_IQ_STREAM_PACKED, 4u, 4u, 0u, F20, NULL, 0);
+    run();
+    at = 0; r = answer(&at, CMD_IQ_STREAM_PACKED);
+    CHECK(r.status == 0u && r.len == 0u && arms == 1u, "status %08x", (unsigned)r.status);
+    CHECK(((const cp_ctrl_t *)(uintptr_t)G3_CP_CTRL)->req_seq == asked, "a job written over the one it may still be reading");
+    p = at; r = answer(&at, CMD_IQ_STREAM_PACKED); next_k = 0u;
+    CHECK(stream(p + 16u, &r, 4u, &st) == 0u && sim.arms == 2u, "one antenna after it");
+
+    radio("four antennas, started afresh twice");
+    second_core_on(0u);
+    sim.quiet = 3000u; sim.period = 9001u; sim.on = 2600u;
+    ask(CMD_IQ_STREAM_PACKED, 2u, 15u, 0u, FOUR, NULL, 0);
+    ask(CMD_IQ_STREAM_PACKED, 2u, 15u, 0u, FOUR, NULL, 0);
+    run();
+    at = 0; (void)answer(&at, CMD_IQ_STREAM_PACKED); p = at; (void)answer(&at, CMD_IQ_STREAM_PACKED);
+    CHECK(at == sim.out_len && !memcmp(sim.out + 32u, sim.out + p + 32u, 31728u), "the second one goes on with the first one's weights");
+
+    static const uint32_t no[][2] = { { 0u, FOUR }, { 7u, FOUR }, { 4u, FOUR }, { 31u, FOUR }, { 15u, FOUR & ~IQP_F_CACHED }, { 15u, F20 } };
+    for (unsigned i = 0; i < sizeof(no) / sizeof(no[0]); i++) {
+        radio("four antennas, asked for in another way");
+        second_core_on(0u);
+        ask(CMD_IQ_STREAM_PACKED, 4u, no[i][0], 0u, no[i][1], NULL, 0);
+        run();
+        at = 0; r = answer(&at, CMD_IQ_STREAM_PACKED);
+        CHECK(r.status == 0u && r.len == 0u && sim.arms == 0u && cp_jobs == 0u, "%u: status %08x", i, (unsigned)r.status);
+    }
+
+    /* its page says it is there, from before a restart, but it is not */
+    radio("four antennas, a second core that only looks ready");
+    second_core_on(1u);
+    ask(CMD_IQ_STREAM_PACKED, 4u, 15u, 0u, FOUR, NULL, 0);
+    run();
+    at = 0; r = answer(&at, CMD_IQ_STREAM_PACKED);
+    CHECK(r.status == 0u && r.len == 0u && sim.arms == 0u && *sim_ram(TG_TUNE_SCAN_BW) == (4u << 16 | 2284u), "status %08x", (unsigned)r.status);
+}
+
+/* All four receivers have to delay by the same number of samples, or the records are not of one moment */
+static void delays(void)
+{
+    radio("the receivers' delays");
+    second_core_on(0u);
+    for (uint32_t a = 0; a < 4u; a++) {
+        uint32_t *const t = sim_ram(TG_CAL_MODE_G2 + a * 0x1cu), *const c = sim_ram(TG_CAL_RESULT_G2 + a * 0x24u);
+        t[0] = (a == 1u ? 2u : 3u) << 16 | (a == 3u ? 1u : 0u);         /* the second as it should be, the fourth not calibrated */
+        t[1] = 0x0005fffdu; t[2] = 0x000401f0u;                         /* -3, 5, 496, 4 */
+        c[0x24u] = 0xab00u | (a == 1u ? 2u : 3u); c[0x2cu] = 1u;
+    }
+    ask(CMD_IQ_STREAM_PACKED, 2u, 4u, 0u, F20, NULL, 0);
+    run();
+    CHECK(sim_ram(TG_CAL_MODE_G2)[0] == 3u << 16, "one antenna needs no such thing");
+    ask(CMD_IQ_STREAM_PACKED, 2u, 15u, 0u, FOUR, NULL, 0);
+    run();
+    for (uint32_t a = 0; a < 4u; a++) {
+        const uint32_t *const t = sim_ram(TG_CAL_MODE_G2 + a * 0x1cu), *const c = sim_ram(TG_CAL_RESULT_G2 + a * 0x24u);
+        if (a == 1u || a == 3u) { CHECK(t[1] == 0x0005fffdu && t[2] == 0x000401f0u && (t[0] >> 16) == (a == 1u ? 2u : 3u), "antenna %u was changed", (unsigned)a); continue; }
+        /* a mode less and the filter a tap later: 0, -3, 5, 500 */
+        CHECK(t[0] == 2u << 16 && t[1] == 0xfffd0000u && t[2] == 0x01f40005u, "antenna %u: %08x %08x %08x", (unsigned)a, (unsigned)t[0], (unsigned)t[1], (unsigned)t[2]);
+        CHECK(c[0x24u] == 0xab02u && c[0x25u] == 0u && c[0x26u] == 0xfffffffdu && c[0x27u] == 5u && c[0x28u] == 500u, "antenna %u: the result it is copied from", (unsigned)a);
+    }
+}
+
+/* The page is in memory a batch write reaches: a job that is not one is not done, and is answered */
+static void jobs(void)
+{
+    static const struct { const char *what; uint32_t rd, first, n, segs, end; int ok; } t[] = {
+        { "as it should be", 16u, 7928u, 7936u, 2u, 15864u, 1 }, { "past the ring", CP_RING_LEN, 7928u, 7936u, 2u, 15864u, 0 },
+        { "within a record", 8u, 7928u, 7936u, 2u, 15864u, 0 },  { "past the frame", 16u, 7930u, 7936u, 2u, 15866u, 0 },
+        { "far past it", 16u, 0xfffffff0u, 0x20u, 2u, 15864u, 0 }, { "odd", 16u, 7928u, 7935u, 2u, 15864u, 0 }, { "odd first", 16u, 7927u, 7936u, 2u, 15864u, 0 },
+        { "nothing", 16u, 7928u, 0u, 2u, 15864u, 0 }, { "no parts", 16u, 7928u, 7936u, 0u, 15864u, 0 },
+        { "too many parts", 16u, 7928u, 7936u, AP_MRC4_SEGS + 1u, 15864u, 0 }, { "samples without weights", 16u, 7928u, 7936u, 2u, 15862u, 0 },
+        { "an odd part", 16u, 7928u, 7936u, 3u, 9001u, 0 } };
+    radio("the second core's jobs");
+    second_core_on(0u);
+    cp_ctrl_t *const c = (cp_ctrl_t *)(uintptr_t)G3_CP_CTRL;
+    uint8_t *const o = (uint8_t *)sim_ram(G3_CP_OUT);
+    for (unsigned i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        for (uint32_t k = 0; k < CP_RING_LEN / 4u; k++) sim_ram(PK_RING_BASE)[k] = 0x01010101u;
+        memset(o - 64, 0x55, 0x8000 + 128);
+        c->op = CP_OP_MRC4; c->rd = t[i].rd; c->first = t[i].first; c->n = t[i].n; c->segs = t[i].segs; c->shift = 3u;
+        for (uint32_t k = 0; k < AP_MRC4_SEGS; k++) { c->seg[k].end = 15864u; for (uint32_t j = 0; j < 6u; j++) c->seg[k].w[j] = 0x00400040u; }
+        c->seg[0].end = 8000u;
+        c->seg[1].end = t[i].end;
+        c->magic = CP_CTRL_MAGIC;
+        c->req_seq = i + 1u;
+        sim_cp();
+        CHECK(c->done_seq == i + 1u, "%s: no answer", t[i].what);
+        uint32_t written = 0u;
+        for (uint32_t k = 0; k < 0x8000u + 128u; k++) written += o[(int32_t)k - 64] != 0x55u;
+        CHECK(written == (t[i].ok ? 2u * t[i].n : 0u), "%s: %u bytes written", t[i].what, (unsigned)written);
+        CHECK(!t[i].ok || (o[0] != 0x55u && o[-1] == 0x55u), "%s: elsewhere", t[i].what);
+    }
+}
+
 /* ---- The log ---- */
 
 static void show(void)
@@ -522,10 +768,29 @@ static void log_all(void)
     show();
 }
 
+static void log_four(void)
+{
+    sim_log_on = 1;
+    puts("# What fw/hook/hook.c does to the radio with all four antennas, and what the second core's program does (its own registers\n"
+         "# are at 0xe01xxxxx here). Made and renewed as hook_log.txt.");
+    radio("four antennas, carried on once");
+    g_usb_wide = 1u;
+    for (uint32_t a = 0; a < 4u; a++) sim_ram(TG_CAL_MODE_G2 + a * 0x1cu)[0] = 3u << 16;
+    second_core_on(0u);
+    ask(CMD_IQ_STREAM_PACKED, 2u, 15u, 0u, FOUR | IQP_F_KEEP, NULL, 0);
+    ask(CMD_IQ_STREAM_PACKED, 2u, 15u, 0u, FOUR | IQP_F_CONTINUE, NULL, 0);
+    run();
+    show();
+    radio("four antennas without the second core's program");
+    g_usb_wide = 1u;
+    ask(CMD_IQ_STREAM_PACKED, 2u, 15u, 0u, FOUR, NULL, 0);
+    run();
+    show();
+}
+
 int main(int argc, char **argv)
 {
-    (void)argv;
-    if (argc > 1) { log_all(); return 0; }
+    if (argc > 1) { if (strcmp(argv[1], "--log-four")) log_all(); else log_four(); return 0; }
     start();
     oscillator();
     ping_and_memory();
@@ -537,6 +802,9 @@ int main(int argc, char **argv)
     trouble();
     refusals();
     tunes();
+    four();
+    delays();
+    jobs();
     if (bad) { printf("hook_sim_test: %d failed\n", bad); return 1; }
     printf("hook_sim_test: ok\n");
     return 0;

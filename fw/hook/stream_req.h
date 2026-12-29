@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /*
  * The request for a stream (iq_pack.h, CMD_IQ_STREAM_PACKED): a0 frames, a1 antenna mask, a2 samples per frame, a3 flags.
- * There is one kind of stream; a request for any other is refused before the radio is touched.
+ * One antenna, or all four combined; a request for any other stream is refused before the radio is touched.
  */
 #ifndef OIPC_STREAM_REQ_H
 #define OIPC_STREAM_REQ_H
@@ -12,7 +12,8 @@
 
 struct stream_req {
     uint32_t frames;
-    uint32_t ant;           /* the antenna's bit */
+    uint32_t ant;           /* the antenna's bit, or all four */
+    uint32_t four;          /* 1: all four, combined */
     uint32_t n;             /* samples of a whole frame */
     uint32_t frame_bytes;   /* its size, header and all: a multiple of 1024 */
     uint32_t flags;
@@ -22,12 +23,17 @@ struct stream_req {
 static inline int stream_req_parse(struct stream_req *r, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3)
 {
     const uint32_t may = OIPC_HOOK_F_CACHED | OIPC_HOOK_F_HOLD | OIPC_HOOK_F_NCO_500K | OIPC_HOOK_F_WIDE_RF |
-                         OIPC_HOOK_F_KEEP | OIPC_HOOK_F_CONTINUE;
+                         OIPC_HOOK_F_KEEP | OIPC_HOOK_F_CONTINUE | OIPC_HOOK_F_FOUR;
     if ((a3 & ~may) != OIPC_HOOK_F_STREAM) return 0;
 
     r->flags = a3;
     r->ant = a1 ? a1 : 0x04u;
-    if (r->ant > 0x0fu || (r->ant & (r->ant - 1u)) != 0u) return 0;
+    r->four = (a3 & OIPC_HOOK_F_FOUR) ? 1u : 0u;
+    if (r->four) {
+        if (r->ant != OIPC_HOOK_ANT_ALL || !(a3 & OIPC_HOOK_F_CACHED)) return 0;
+    } else if (r->ant > 0x0fu || (r->ant & (r->ant - 1u)) != 0u) {
+        return 0;
+    }
 
     /* down to whole USB packets of 1024 bytes, but one at least */
     r->n = (a2 == 0u || a2 > OIPC_HOOK_FRAME_SAMPLES) ? OIPC_HOOK_FRAME_SAMPLES : a2;

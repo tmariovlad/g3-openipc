@@ -91,6 +91,13 @@ static inline void ap_mrc4_reset(ap_mrc4_t *m)
 
 /* z = [Q:i16 | I:i16]: re and im of a * conj(b), added to acc */
 #if defined(__ARM_FEATURE_DSP) && __ARM_FEATURE_DSP
+/* bytes 0 and 2 of a word as two int16 */
+static inline uint32_t ap_mrc4_even(uint32_t w)
+{
+    uint32_t r;
+    __asm__("sxtb16 %0, %1" : "=r"(r) : "r"(w));
+    return r;
+}
 static inline int32_t ap_mrc4_re(uint32_t a, uint32_t b, int32_t acc)
 {
     __asm__("smlad %0, %1, %2, %0" : "+r"(acc) : "r"(a), "r"(b));
@@ -102,6 +109,10 @@ static inline int32_t ap_mrc4_im(uint32_t a, uint32_t b, int32_t acc)
     return acc;
 }
 #else
+static inline uint32_t ap_mrc4_even(uint32_t w)
+{
+    return ((uint32_t)(int32_t)(int8_t)w & 0xffffu) | (uint32_t)(int32_t)(int8_t)(w >> 16) << 16;
+}
 static inline int32_t ap_mrc4_re(uint32_t a, uint32_t b, int32_t acc)
 {
     return acc + (int32_t)(int16_t)a * (int16_t)b + (int32_t)(int16_t)(a >> 16) * (int16_t)(b >> 16);
@@ -145,10 +156,9 @@ static inline void ap_mrc4_load(const uint32_t *s, uint32_t z[4])
 static inline uint32_t ap_mrc4_line_power(const uint32_t *s)
 {
     int32_t p = 0;
-    for (uint32_t r = 0u; r < AP_MRC4_LINE_RECS; r++, s += 2) {
-        uint32_t z[4];
-        ap_mrc4_load(s, z);
-        for (uint32_t a = 0u; a < 4u; a++) p = ap_mrc4_re(z[a], z[a], p);
+    for (uint32_t i = 0u; i < 2u * AP_MRC4_LINE_RECS; i++) {
+        const uint32_t even = ap_mrc4_even(s[i]), odd = ap_mrc4_even(s[i] >> 8);
+        p = ap_mrc4_re(odd, odd, ap_mrc4_re(even, even, p));
     }
     return (uint32_t)p;
 }
@@ -393,6 +403,7 @@ static void ap_mrc4_iq88_sh##SH(const uint32_t *src __attribute__((unused)),    
         "push    {r2, r12}\n\t"                                                                 \
         "ldmia   r3, {r4, r5, r6, r7, r8, r9}\n\t"                                              \
         ".p2align 3\n"                                                                          \
+        "ap_mrc4_loop" #SH ":\n"                                                                 \
         "1:\n\t"                                                                                \
         "pld     [r0, #256]\n\t"                                                                \
         AP_MRC4_ONE(SH)                                                                         \
