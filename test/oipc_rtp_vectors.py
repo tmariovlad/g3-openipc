@@ -29,12 +29,14 @@ def write_case(
     expect: bytes | None,
     keyframe: int = 0,
     ignore_aus: int = 0,
+    expect_au_count: int = 0,
 ) -> None:
     fh.write(struct.pack(">B3xI", codec, len(packets)))
     for pkt in packets:
         fh.write(struct.pack(">H", len(pkt)))
         fh.write(pkt)
     fh.write(struct.pack(">I", ignore_aus))
+    fh.write(struct.pack(">I", expect_au_count))
     if expect is None:
         fh.write(b"\x00")
     else:
@@ -53,7 +55,7 @@ def main() -> int:
 
     with open(out_path, "wb") as fh:
         fh.write(b"ORTP")
-        fh.write(struct.pack(">II", 1, 5))
+        fh.write(struct.pack(">II", 1, 6))
 
         # Case 0: numpy reorder — three fragments of one P-frame, permuted.
         pkts_ordered = [
@@ -70,6 +72,7 @@ def main() -> int:
             annexb_au(p1, p2),
             keyframe=0,
             ignore_aus=1,
+            expect_au_count=2,
         )
 
         # Case 1: loss and gap recovery — drop non-key until next keyframe.
@@ -80,12 +83,13 @@ def main() -> int:
                 rtp_packet(0, 1, True, idr),
                 rtp_packet(1, 2, False, p1),
                 rtp_packet(3, 2, True, p2),
-                rtp_packet(80, 3, True, p3),
-                rtp_packet(81, 4, True, idr2),
+                rtp_packet(4, 3, True, p3),
+                rtp_packet(5, 4, True, idr2),
             ],
             annexb_au(idr2),
             keyframe=1,
             ignore_aus=1,
+            expect_au_count=2,
         )
 
         # Case 2: H.264 FU-A over 4 KiB.
@@ -134,6 +138,28 @@ def main() -> int:
             annexb_au(h265_idr),
             keyframe=1,
             ignore_aus=1,
+            expect_au_count=2,
+        )
+
+        # Case 5: one lost packet then more than reorder_depth follow — keyframe kept.
+        idr_mid = bytes([0x65, 0x77, 0x88])
+        pkts = [rtp_packet(0, 1, True, idr)]
+        seq = 2
+        for i in range(70):
+            ts = 10 + (i // 2)
+            marker = (i % 2) == 1
+            body = bytes([0x41, 0x10, (i & 0xFF)])
+            pkts.append(rtp_packet(seq, ts, marker, body))
+            seq += 1
+        pkts.append(rtp_packet(seq, 100, True, idr_mid))
+        write_case(
+            fh,
+            0,
+            pkts,
+            annexb_au(idr_mid),
+            keyframe=1,
+            ignore_aus=1,
+            expect_au_count=2,
         )
 
     return 0

@@ -47,10 +47,16 @@ struct oipc_rtp {
     size_t au_len;
     size_t au_cap;
 
-    uint8_t ps[OIPC_RTP_PS_MAX];
-    size_t ps_len;
+    /*
+     * Parameter sets stored by NAL type with explicit length (no start-code scan).
+     * H.264: index 0 = SPS (7), 1 = PPS (8).
+     * H.265: index 0 = VPS (32), 1 = SPS (33), 2 = PPS (34).
+     */
+    size_t ps_slot_len[3];
+    uint8_t ps_slot[3][OIPC_RTP_PS_MAX / 3u + 1u];
 
     int wait_keyframe;
+    int ts_span_gap;
     int fu_active;
     uint8_t fu_hdr[2];
     size_t fu_nal_off;
@@ -258,67 +264,56 @@ static int au_has_h265_ps(const uint8_t *au, size_t len)
     return vps && sps && pps;
 }
 
+static int ps_type_slot(int type, int is_h265)
+{
+    if (is_h265) {
+        if (type == 32) {
+            return 0;
+        }
+        if (type == 33) {
+            return 1;
+        }
+        if (type == 34) {
+            return 2;
+        }
+        return -1;
+    }
+    if (type == 7) {
+        return 0;
+    }
+    if (type == 8) {
+        return 1;
+    }
+    return -1;
+}
+
+static size_t ps_cache_bytes(const struct oipc_rtp *r, int is_h265)
+{
+    size_t total = 0;
+    unsigned n = is_h265 ? 3u : 2u;
+    for (unsigned i = 0; i < n; i++) {
+        if (r->ps_slot_len[i]) {
+            total += OIPC_ANNEXB_LEN + r->ps_slot_len[i];
+        }
+    }
+    return total;
+}
+
 static int store_ps(struct oipc_rtp *r, const uint8_t *nal, size_t nal_len, int is_h265)
 {
-    size_t need = OIPC_ANNEXB_LEN + nal_len;
-    if (need > OIPC_RTP_PS_MAX) {
+    if (nal_len == 0u || nal_len > sizeof r->ps_slot[0]) {
         return -1;
     }
     int type = is_h265 ? h265_nal_type(nal, nal_len) : h264_nal_type(nal, nal_len);
     if (type < 0) {
         return -1;
     }
-
-    /* Replace same NAL type in the cache (scan and rebuild). */
-    uint8_t tmp[OIPC_RTP_PS_MAX];
-    size_t tmp_len = 0;
-    size_t i = 0;
-    while (i < r->ps_len) {
-        if (memcmp(r->ps + i, oipc_annexb, OIPC_ANNEXB_LEN) != 0) {
-            return -1;
-        }
-        i += OIPC_ANNEXB_LEN;
-        size_t start = i;
-        int old_type;
-        if (is_h265) {
-            if (i + 2u > r->ps_len) {
-                return -1;
-            }
-            old_type = h265_nal_type(r->ps + i, r->ps_len - i);
-            i += 2u;
-            while (i < r->ps_len && memcmp(r->ps + i, oipc_annexb, OIPC_ANNEXB_LEN) != 0) {
-                i++;
-            }
-        } else {
-            if (i >= r->ps_len) {
-                return -1;
-            }
-            old_type = h264_nal_type(r->ps + i, r->ps_len - i);
-            i++;
-            while (i < r->ps_len && memcmp(r->ps + i, oipc_annexb, OIPC_ANNEXB_LEN) != 0) {
-                i++;
-            }
-        }
-        size_t old_nal_len = i - start;
-        if (old_type != type) {
-            if (tmp_len + OIPC_ANNEXB_LEN + old_nal_len > sizeof tmp) {
-                return -1;
-            }
-            memcpy(tmp + tmp_len, oipc_annexb, OIPC_ANNEXB_LEN);
-            tmp_len += OIPC_ANNEXB_LEN;
-            memcpy(tmp + tmp_len, r->ps + start, old_nal_len);
-            tmp_len += old_nal_len;
-        }
-    }
-    if (tmp_len + need > sizeof tmp) {
+    int slot = ps_type_slot(type, is_h265);
+    if (slot < 0) {
         return -1;
     }
-    memcpy(tmp + tmp_len, oipc_annexb, OIPC_ANNEXB_LEN);
-    tmp_len += OIPC_ANNEXB_LEN;
-    memcpy(tmp + tmp_len, nal, nal_len);
-    tmp_len += nal_len;
-    memcpy(r->ps, tmp, tmp_len);
-    r->ps_len = tmp_len;
+    memcpy(r->ps_slot[slot], nal, nal_len);
+    r->ps_slot_len[slot] = nal_len;
     return 0;
 }
 
@@ -566,7 +561,9 @@ static void emit_au(struct oipc_rtp *r, int keyframe, int damaged)
     size_t out_len = r->au_len;
     uint8_t *prefixed = NULL;
     int need_ps = 0;
-    if (keyframe && r->ps_len) {
+    int is_h265 = r->codec == OIPC_RTP_H265;
+    size_t ps_bytes = ps_cache_bytes(r, is_h265);
+    if (keyframe && ps_bytes) {
         if (r->codec == OIPC_RTP_H264) {
             need_ps = !au_has_h264_ps(r->au, r->au_len);
         } else {
@@ -574,14 +571,24 @@ static void emit_au(struct oipc_rtp *r, int keyframe, int damaged)
         }
     }
     if (need_ps) {
-        size_t total = r->ps_len + r->au_len;
+        size_t total = ps_bytes + r->au_len;
         prefixed = malloc(total);
         if (!prefixed) {
             r->wait_keyframe = 1;
             return;
         }
-        memcpy(prefixed, r->ps, r->ps_len);
-        memcpy(prefixed + r->ps_len, r->au, r->au_len);
+        size_t off = 0;
+        unsigned slots = is_h265 ? 3u : 2u;
+        for (unsigned i = 0; i < slots; i++) {
+            if (r->ps_slot_len[i] == 0u) {
+                continue;
+            }
+            memcpy(prefixed + off, oipc_annexb, OIPC_ANNEXB_LEN);
+            off += OIPC_ANNEXB_LEN;
+            memcpy(prefixed + off, r->ps_slot[i], r->ps_slot_len[i]);
+            off += r->ps_slot_len[i];
+        }
+        memcpy(prefixed + off, r->au, r->au_len);
         out = prefixed;
         out_len = total;
     }
@@ -607,6 +614,7 @@ static void note_seq_gap(struct oipc_rtp *r)
 {
     if (r->frame_active) {
         r->frame_gap = 1;
+        r->ts_span_gap = 1;
     } else {
         r->pending_gap = 1;
     }
@@ -633,6 +641,10 @@ static void process_rtp(struct oipc_rtp *r, const uint8_t *pkt, size_t len)
         r->frame_active = 1;
         r->frame_marker_seen = 0;
         r->frame_gap = r->pending_gap;
+        if (r->ts_span_gap) {
+            r->frame_gap = 1;
+            r->ts_span_gap = 0;
+        }
         r->pending_gap = 0;
         r->frame_keyframe = 0;
         r->au_len = 0;
@@ -737,6 +749,69 @@ static void reorder_skip_to(struct oipc_rtp *r, uint16_t seq)
     reorder_drop_old(r, r->next_seq);
 }
 
+static uint16_t reorder_oldest_seq(struct oipc_rtp *r)
+{
+    uint16_t best = rtp_seq(r->reorder[0].data);
+    for (unsigned i = 1; i < r->reorder_count; i++) {
+        uint16_t s = rtp_seq(r->reorder[i].data);
+        if (seq_less(s, best)) {
+            best = s;
+        }
+    }
+    return best;
+}
+
+/*
+ * Reorder buffer is full: advance to the oldest buffered sequence, drain,
+ * then retry admitting the waiting packet.
+ */
+static void reorder_yield_oldest(struct oipc_rtp *r)
+{
+    if (r->reorder_count == 0u) {
+        return;
+    }
+    uint16_t oldest = reorder_oldest_seq(r);
+    if (seq_less(r->next_seq, oldest)) {
+        reorder_skip_to(r, oldest);
+        reorder_drain(r);
+    }
+}
+
+static int reorder_take_or_process(struct oipc_rtp *r, const uint8_t *pkt, size_t len)
+{
+    uint16_t seq = rtp_seq(pkt);
+
+    if (seq == r->next_seq) {
+        process_rtp(r, pkt, len);
+        r->next_seq = seq_after(r->next_seq);
+        reorder_drain(r);
+        return 0;
+    }
+    if (seq_less(seq, r->next_seq)) {
+        return 0;
+    }
+    if (reorder_insert(r, pkt, len) == 0) {
+        reorder_drain(r);
+        return 0;
+    }
+    reorder_yield_oldest(r);
+    if (seq == r->next_seq) {
+        process_rtp(r, pkt, len);
+        r->next_seq = seq_after(r->next_seq);
+        reorder_drain(r);
+        return 0;
+    }
+    if (seq_less(seq, r->next_seq)) {
+        return 0;
+    }
+    if (reorder_insert(r, pkt, len) == 0) {
+        reorder_drain(r);
+        return 0;
+    }
+    note_seq_gap(r);
+    return 0;
+}
+
 struct oipc_rtp *oipc_rtp_create(const struct oipc_rtp_cfg *cfg)
 {
     if (!cfg || !cfg->on_access_unit) {
@@ -788,12 +863,27 @@ void oipc_rtp_reset(struct oipc_rtp *rtp)
     rtp->wait_keyframe = 1;
     rtp->fu_active = 0;
     rtp->pending_gap = 0;
+    rtp->ts_span_gap = 0;
 }
 
 void oipc_rtp_flush(struct oipc_rtp *rtp)
 {
     if (!rtp) {
         return;
+    }
+    if (rtp->reorder_count > 0u) {
+        rtp->frame_gap = 1;
+        uint16_t max_seq = rtp_seq(rtp->reorder[0].data);
+        for (unsigned i = 1; i < rtp->reorder_count; i++) {
+            uint16_t s = rtp_seq(rtp->reorder[i].data);
+            if (seq_less(max_seq, s)) {
+                max_seq = s;
+            }
+        }
+        rtp->reorder_count = 0;
+        if (seq_less(rtp->next_seq, max_seq)) {
+            rtp->next_seq = seq_after(max_seq);
+        }
     }
     if (rtp->frame_active && !rtp->frame_marker_seen) {
         finish_frame(rtp);
@@ -832,7 +922,11 @@ int oipc_rtp_input(struct oipc_rtp *r, const uint8_t *pkt, size_t len)
 
     if (seq_less(seq, r->next_seq)) {
         unsigned behind = seq_diff(seq, r->next_seq);
-        if (!r->frame_active && r->reorder_count == 0u && behind > r->reorder_depth) {
+        if (behind > r->reorder_depth) {
+            clear_frame(r);
+            r->reorder_count = 0;
+            r->ts_span_gap = 0;
+            r->pending_gap = 0;
             r->next_seq = seq;
             r->wait_keyframe = 1;
             process_rtp(r, pkt, len);
@@ -845,27 +939,17 @@ int oipc_rtp_input(struct oipc_rtp *r, const uint8_t *pkt, size_t len)
     unsigned gap = seq_diff(r->next_seq, seq);
     if (gap > r->reorder_depth) {
         if (reorder_insert(r, pkt, len) == 0) {
-            uint16_t target = seq;
-            for (unsigned i = 0; i < r->reorder_count; i++) {
-                uint16_t s = rtp_seq(r->reorder[i].data);
-                if (seq_less(r->next_seq, s) && seq_less(s, target)) {
-                    target = s;
-                }
+            uint16_t target = reorder_oldest_seq(r);
+            if (!seq_less(r->next_seq, target) || !seq_less(target, seq)) {
+                target = seq;
             }
             reorder_skip_to(r, target);
             reorder_drain(r);
             return 0;
         }
-
-        reorder_skip_to(r, seq);
-        process_rtp(r, pkt, len);
-        r->next_seq = seq_after(seq);
-        reorder_drain(r);
-        return 0;
+        reorder_yield_oldest(r);
+        return reorder_take_or_process(r, pkt, len);
     }
 
-    if (reorder_insert(r, pkt, len) != 0) {
-        note_seq_gap(r);
-    }
-    return 0;
+    return reorder_take_or_process(r, pkt, len);
 }

@@ -34,4 +34,6 @@ if cc "${CFLAGS[@]}" -fno-omit-frame-pointer -fsanitize=address,undefined \
     "$work/oipc_rtp_test_asan"
   ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 \
     "$work/oipc_rtp_test_asan" --vectors "$work/vectors.bin"
+else
+  echo "lane-o-rtp: sanitizer build skipped (compile failed)" >&2
 fi
