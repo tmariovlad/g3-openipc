@@ -42,7 +42,6 @@ cc -std=c11 "${ZFEX_CFLAGS[@]}" \
   "$work/zfex_rx.o" \
   "$work/tweetnacl.o" \
   -o "$work/oipc_rx" \
-  -lsodium \
   -lrt
 
 ver="$(python3 "$WFB_SRC/version.py" 0 unknown)"
@@ -84,6 +83,6 @@ g++ "${WFB_REF_CXXFLAGS[@]}" -std=gnu++11 \
 
 bash tools/make_vectors.sh "$work/vectors" "$work/wfb_tools"
 
-python3 test/oipc_rx_parity.py "$work/vectors" "$work/wfb_rx" "$work/oipc_rx"
+python3 test/oipc_rx_parity.py "$work/vectors" "$work/wfb_rx" "$work/oipc_rx" "$work/wfb_tools/wfb_tx"
 
 echo "lane-o-rx passed"

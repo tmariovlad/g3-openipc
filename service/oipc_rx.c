@@ -11,8 +11,6 @@
 
 #include "zfex.h"
 
-#include <sodium.h>
-
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -45,6 +43,8 @@
 #define OIPC_MAX_SESSION_PACKET (OIPC_WIFI_MTU - OIPC_IEEE80211_HDR_SZ)
 #define OIPC_SESSION_PLAIN_MAX \
     (OIPC_MAX_SESSION_PACKET - OIPC_CRYPTO_BOX_MACBYTES - oipc_wsession_hdr_wire_size())
+#define OIPC_WRXFWD_WIRE_SIZE \
+    (1u + OIPC_RX_ANT_MAX + OIPC_RX_ANT_MAX + OIPC_RX_ANT_MAX + 2u + 1u + 1u)
 
 static int mod_n(int x, int base)
 {
@@ -74,7 +74,8 @@ typedef struct oipc_rx {
     uint8_t rx_secretkey[OIPC_CRYPTO_BOX_SECRETKEYBYTES];
     uint8_t tx_publickey[OIPC_CRYPTO_BOX_PUBLICKEYBYTES];
     uint8_t session_key[OIPC_CRYPTO_AEAD_CHACHA20POLY1305_KEYBYTES];
-    uint8_t session_hash[crypto_generichash_BYTES];
+    uint8_t session_packet[OIPC_MAX_SESSION_PACKET];
+    size_t session_packet_len;
 
     fec_t *fec_p;
     int fec_k;
@@ -130,9 +131,6 @@ static void send_to_socket(oipc_rx *rx, const uint8_t *payload, uint16_t packet_
 {
     ssize_t rc;
 
-    if (packet_size == 0) {
-        return;
-    }
     rc = sendto(rx->out_sock, payload, packet_size, MSG_DONTWAIT, (struct sockaddr *)&rx->out_addr,
                 sizeof(rx->out_addr));
     (void)rc;
@@ -548,7 +546,6 @@ static void process_data_packet(oipc_rx *rx, const uint8_t *buf, size_t size, co
 static int handle_session(oipc_rx *rx, const uint8_t *buf, size_t size)
 {
     uint8_t session_tmp[OIPC_SESSION_PLAIN_MAX];
-    uint8_t new_session_hash[crypto_generichash_BYTES];
     oipc_wsession_hdr shdr;
     unsigned long long plain_len = 0;
     oipc_wsession_data sdata;
@@ -565,14 +562,7 @@ static int handle_session(oipc_rx *rx, const uint8_t *buf, size_t size)
         return -1;
     }
 
-    if (crypto_generichash(new_session_hash, sizeof(new_session_hash),
-                           buf + oipc_wsession_hdr_wire_size(),
-                           size - oipc_wsession_hdr_wire_size(), shdr.session_nonce,
-                           sizeof(shdr.session_nonce)) != 0) {
-        return -1;
-    }
-
-    if (memcmp(rx->session_hash, new_session_hash, sizeof(rx->session_hash)) == 0) {
+    if (rx->session_packet_len == size && memcmp(rx->session_packet, buf, size) == 0) {
         return 0;
     }
 
@@ -611,7 +601,8 @@ static int handle_session(oipc_rx *rx, const uint8_t *buf, size_t size)
         }
     }
 
-    memcpy(rx->session_hash, new_session_hash, sizeof(rx->session_hash));
+    memcpy(rx->session_packet, buf, size);
+    rx->session_packet_len = size;
     return 0;
 }
 
@@ -660,7 +651,8 @@ static int open_rx_socket(int port)
     }
     memset(&saddr, 0, sizeof(saddr));
     saddr.sin_family = AF_INET;
-    saddr.sin_addr.s_addr = htonl(INADDR_ANY);
+    /* OpenIPC receiver listens only on loopback, unlike upstream's INADDR_ANY default. */
+    saddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     saddr.sin_port = htons((uint16_t)port);
     if (bind(fd, (struct sockaddr *)&saddr, sizeof(saddr)) < 0) {
         close(fd);
@@ -744,6 +736,7 @@ void oipc_rx_destroy(oipc_rx *rx)
 static int network_loop(oipc_rx *rx, int srv_port)
 {
     uint8_t buf[OIPC_MAX_FORWARDER_PACKET];
+    uint8_t fwd_wire[OIPC_WRXFWD_WIRE_SIZE];
     oipc_wrxfwd fwd;
     struct pollfd fds[1];
     int fd;
@@ -794,8 +787,8 @@ static int network_loop(oipc_rx *rx, int srv_port)
                 memset(&sender, 0, sizeof(sender));
                 memset(&iov, 0, sizeof(iov));
                 memset(&msg, 0, sizeof(msg));
-                iov[0].iov_base = &fwd;
-                iov[0].iov_len = oipc_wrxfwd_wire_size();
+                iov[0].iov_base = fwd_wire;
+                iov[0].iov_len = sizeof(fwd_wire);
                 iov[1].iov_base = buf;
                 iov[1].iov_len = sizeof(buf);
                 msg.msg_name = &sender;
@@ -807,10 +800,13 @@ static int network_loop(oipc_rx *rx, int srv_port)
                 if (rsize < 0) {
                     break;
                 }
-                if ((size_t)rsize < oipc_wrxfwd_wire_size()) {
+                if ((size_t)rsize < sizeof(fwd_wire)) {
                     continue;
                 }
-                oipc_rx_process_packet(rx, buf, (size_t)rsize - oipc_wrxfwd_wire_size(), &fwd, &sender);
+                if (oipc_wrxfwd_decode(fwd_wire, sizeof(fwd_wire), &fwd) != OIPC_WIRE_OK) {
+                    continue;
+                }
+                oipc_rx_process_packet(rx, buf, (size_t)rsize - sizeof(fwd_wire), &fwd, &sender);
             }
         }
     }
@@ -874,11 +870,6 @@ int main(int argc, char **argv)
 
     if (srv_port <= 0) {
         usage(argv[0]);
-        return 1;
-    }
-
-    if (sodium_init() < 0) {
-        fprintf(stderr, "sodium_init failed\n");
         return 1;
     }
 

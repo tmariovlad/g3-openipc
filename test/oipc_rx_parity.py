@@ -19,6 +19,7 @@ MAGIC = b"WFBV1\x00"
 WFB_PACKET_SESSION = 0x2
 WFB_PACKET_DATA = 0x1
 WRXFWD_SIZE = 17
+ROOT = Path(__file__).resolve().parent.parent
 
 CASES = [
     "k1_n1_s1",
@@ -58,23 +59,37 @@ def split_session_data(packets: list[bytes]) -> tuple[bytes | None, list[bytes]]
     return session, data
 
 
-def fragment_index(pkt: bytes) -> int:
+def data_nonce(pkt: bytes) -> int:
     nonce = struct.unpack(">Q", pkt[WRXFWD_SIZE + 1 : WRXFWD_SIZE + 9])[0]
+    return int(nonce)
+
+
+def fragment_index(pkt: bytes) -> int:
+    nonce = data_nonce(pkt)
     return int(nonce & 0xFF)
+
+
+def block_index(pkt: bytes) -> int:
+    return data_nonce(pkt) >> 8
+
+
+def make_payload(seed: int, length: int) -> bytes:
+    rng = np.random.Generator(np.random.PCG64(seed & ((1 << 64) - 1)))
+    if length == 0:
+        return b""
+    return rng.integers(0, 256, length, dtype=np.uint8).tobytes()
+
+
+def payload_from_specs(specs: list[dict[str, int]]) -> list[bytes]:
+    out: list[bytes] = []
+    for spec in specs:
+        out.append(make_payload(int(spec["seed"]), int(spec["len"])))
+    return out
 
 
 def payload_from_meta(case_dir: Path) -> list[bytes]:
     meta = json.loads((case_dir / "meta.json").read_text())
-    out = []
-    for spec in meta["payloads"]:
-        seed = int(spec["seed"]) & ((1 << 64) - 1)
-        length = int(spec["len"])
-        rng = np.random.Generator(np.random.PCG64(seed))
-        if length == 0:
-            out.append(b"")
-        else:
-            out.append(rng.integers(0, 256, length, dtype=np.uint8).tobytes())
-    return out
+    return payload_from_specs(meta["payloads"])
 
 
 def bind_ephemeral() -> tuple[socket.socket, int]:
@@ -113,11 +128,28 @@ def stop_proc(proc: subprocess.Popen[bytes]) -> None:
         proc.wait(timeout=1.0)
 
 
+def stop_proc_with_stderr(proc: subprocess.Popen[bytes]) -> str:
+    if proc.poll() is None:
+        proc.terminate()
+    try:
+        _, stderr_data = proc.communicate(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        _, stderr_data = proc.communicate(timeout=1.0)
+    if not stderr_data:
+        return ""
+    return stderr_data.decode(errors="replace")
+
+
 def run_feed(
     rx_bin: Path,
     gs_key: Path,
     packets: list[bytes],
     out_port: int,
+    *,
+    block_timeout_ms: int = 0,
+    send_plan: list[tuple[float, bytes]] | None = None,
+    post_wait_s: float = 0.25,
 ) -> list[bytes]:
     agg_port_sock, agg_port = bind_ephemeral()
     agg_port_sock.close()
@@ -146,18 +178,22 @@ def run_feed(
         "-p",
         "0",
         "-T",
-        "0",
+        str(block_timeout_ms),
     ]
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(0.08)
 
+    if send_plan is None:
+        send_plan = [(0.001, pkt) for pkt in packets]
+
     send_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    for pkt in packets:
+    for delay_s, pkt in send_plan:
+        if delay_s > 0:
+            time.sleep(delay_s)
         send_sock.sendto(pkt, ("127.0.0.1", agg_port))
-        time.sleep(0.001)
     send_sock.close()
 
-    time.sleep(0.25)
+    time.sleep(post_wait_s)
     stop_proc(proc)
     done.set()
     cap_thread.join(timeout=2.0)
@@ -218,14 +254,261 @@ def compare_outputs(case: str, scenario: str, wfb: list[bytes], oipc: list[bytes
     )
 
 
+def assert_expected(case: str, scenario: str, got: list[bytes], expected: list[bytes]) -> None:
+    if len(got) != len(expected):
+        raise AssertionError(
+            f"{case}/{scenario}: expected {len(expected)} payloads got {len(got)}"
+        )
+    for i, (actual, want) in enumerate(zip(got, expected)):
+        if actual != want:
+            raise AssertionError(
+                f"{case}/{scenario}: payload {i} len {len(actual)} != expected {len(want)}"
+            )
+
+
+def run_scenario(
+    case: str,
+    scenario: str,
+    wfb_rx: Path,
+    oipc_rx: Path,
+    gs_key: Path,
+    packets: list[bytes],
+    *,
+    expected: list[bytes] | None = None,
+    block_timeout_ms: int = 0,
+    send_plan: list[tuple[float, bytes]] | None = None,
+    post_wait_s: float = 0.25,
+) -> None:
+    out_sock_wfb, out_port_wfb = bind_ephemeral()
+    out_sock_wfb.close()
+    out_sock_oipc, out_port_oipc = bind_ephemeral()
+    out_sock_oipc.close()
+
+    wfb_out = run_feed(
+        wfb_rx,
+        gs_key,
+        packets,
+        out_port_wfb,
+        block_timeout_ms=block_timeout_ms,
+        send_plan=send_plan,
+        post_wait_s=post_wait_s,
+    )
+    oipc_out = run_feed(
+        oipc_rx,
+        gs_key,
+        packets,
+        out_port_oipc,
+        block_timeout_ms=block_timeout_ms,
+        send_plan=send_plan,
+        post_wait_s=post_wait_s,
+    )
+    compare_outputs(case, scenario, wfb_out, oipc_out)
+
+    if expected is not None:
+        assert_expected(case, scenario, wfb_out, expected)
+        assert_expected(case, scenario, oipc_out, expected)
+    print(f"ok {case}/{scenario} ({len(wfb_out)} payloads)", flush=True)
+
+
+def capture_wfb_tx_feed(
+    wfb_tx: Path,
+    drone_key: Path,
+    payloads: list[bytes],
+    k: int,
+    n: int,
+) -> tuple[bytes, list[bytes]]:
+    guard = ROOT / "tools" / "run_wfb_tx_guard.sh"
+    if not guard.is_file():
+        raise AssertionError(f"missing guard script: {guard}")
+
+    debug_sock, debug_port = bind_ephemeral()
+    input_probe, input_port = bind_ephemeral()
+    input_probe.close()
+    debug_sock.settimeout(0.2)
+
+    cmd = [
+        "bash",
+        str(guard),
+        str(wfb_tx),
+        "-D",
+        str(debug_port),
+        "-K",
+        str(drone_key),
+        "-k",
+        str(k),
+        "-n",
+        str(n),
+        "-u",
+        str(input_port),
+        "-e",
+        "0",
+        "-p",
+        "0",
+        "-l",
+        "60000",
+        "vectordummy",
+    ]
+    tx = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    time.sleep(0.08)
+    if tx.poll() is not None:
+        err = stop_proc_with_stderr(tx)
+        raise AssertionError(f"wfb_tx exited early: {err}")
+
+    send_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    for payload in payloads:
+        send_sock.sendto(payload, ("127.0.0.1", input_port))
+        time.sleep(0.001)
+    send_sock.close()
+
+    expected_data = ((len(payloads) + k - 1) // k) * n
+    session_pkt: bytes | None = None
+    data_pkts: list[bytes] = []
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if session_pkt is not None and len(data_pkts) >= expected_data:
+            break
+        try:
+            pkt, _ = debug_sock.recvfrom(65535)
+        except socket.timeout:
+            continue
+        if len(pkt) <= WRXFWD_SIZE:
+            continue
+        ptype = pkt[WRXFWD_SIZE]
+        if ptype == WFB_PACKET_SESSION:
+            session_pkt = pkt
+        elif ptype == WFB_PACKET_DATA:
+            data_pkts.append(pkt)
+
+    debug_sock.close()
+    stop_proc_with_stderr(tx)
+
+    if session_pkt is None:
+        raise AssertionError("failed to capture session packet from wfb_tx")
+    if len(data_pkts) < expected_data:
+        raise AssertionError(
+            f"captured {len(data_pkts)} data packets, expected at least {expected_data}"
+        )
+    return session_pkt, data_pkts[:expected_data]
+
+
+def split_blocks(data: list[bytes], n: int) -> list[list[bytes]]:
+    blocks: dict[int, list[bytes]] = {}
+    for pkt in data:
+        blocks.setdefault(block_index(pkt), []).append(pkt)
+    out: list[list[bytes]] = []
+    for idx in sorted(blocks):
+        block = sorted(blocks[idx], key=fragment_index)
+        if len(block) != n:
+            raise AssertionError(f"block {idx} has {len(block)} fragment(s), expected {n}")
+        out.append(block)
+    return out
+
+
+def make_payload_batch(seed_base: int, lengths: list[int], count: int) -> list[bytes]:
+    out: list[bytes] = []
+    for i in range(count):
+        out.append(make_payload(seed_base + i, lengths[i % len(lengths)]))
+    return out
+
+
+def run_multiblock_scenarios(
+    vectors: Path,
+    wfb_rx: Path,
+    oipc_rx: Path,
+    wfb_tx: Path,
+) -> None:
+    case_dir = vectors / "k4_n8_s3993"
+    meta = json.loads((case_dir / "meta.json").read_text())
+    k = int(meta["k"])
+    n = int(meta["n"])
+    gs_key = case_dir / "gs.key"
+    drone_key = case_dir / "drone.key"
+
+    payloads_a = make_payload_batch(90000, [31, 0, 7, 64, 19, 2, 53, 11, 0, 23, 5, 41], k * 3)
+    session_a, data_a = capture_wfb_tx_feed(wfb_tx, drone_key, payloads_a, k, n)
+    blocks_a = split_blocks(data_a, n)
+    if len(blocks_a) < 3:
+        raise AssertionError("need at least 3 data blocks for multiblock scenarios")
+    b0, b1, b2 = blocks_a[0], blocks_a[1], blocks_a[2]
+
+    run_scenario(
+        "multiblock",
+        "reorder_across_blocks",
+        wfb_rx,
+        oipc_rx,
+        gs_key,
+        [session_a, b0[0], b0[1], b1[0], b1[1], *b0[2:], *b1[2:], *b2],
+        expected=payloads_a,
+    )
+
+    run_scenario(
+        "multiblock",
+        "drop_under_k_then_full",
+        wfb_rx,
+        oipc_rx,
+        gs_key,
+        [session_a, *b0[: k - 1], *b1, *b2],
+    )
+
+    dup_idx = 1 if len(b0) > 1 else 0
+    run_scenario(
+        "multiblock",
+        "duplicate_preclose",
+        wfb_rx,
+        oipc_rx,
+        gs_key,
+        [session_a, *b0[: dup_idx + 1], b0[dup_idx], *b0[dup_idx + 1 :], *b1, *b2],
+        expected=payloads_a,
+    )
+
+    timeout_plan: list[tuple[float, bytes]] = [(0.0, session_a)]
+    for pkt in b0[: k - 1]:
+        timeout_plan.append((0.001, pkt))
+    timeout_plan.append((0.12, b0[k - 1]))
+    for pkt in b0[k:] + b1 + b2:
+        timeout_plan.append((0.001, pkt))
+    run_scenario(
+        "multiblock",
+        "timeout_pause",
+        wfb_rx,
+        oipc_rx,
+        gs_key,
+        [],
+        block_timeout_ms=40,
+        send_plan=timeout_plan,
+        post_wait_s=0.35,
+    )
+
+    payloads_b = make_payload_batch(91000, [13, 29, 0, 47, 5, 9, 33, 1], k * 2)
+    session_b, data_b = capture_wfb_tx_feed(wfb_tx, drone_key, payloads_b, k, n)
+    if session_a == session_b:
+        raise AssertionError("wfb_tx reused the same session packet unexpectedly")
+    blocks_b = split_blocks(data_b, n)
+    if len(blocks_b) < 2:
+        raise AssertionError("need at least 2 blocks for session change scenario")
+    run_scenario(
+        "multiblock",
+        "session_change_unfinished",
+        wfb_rx,
+        oipc_rx,
+        gs_key,
+        [session_a, *b0[: k - 1], session_b, *blocks_b[0], *blocks_b[1]],
+        expected=payloads_a[: k - 1] + payloads_b,
+    )
+
+
 def main(argv: list[str]) -> int:
-    if len(argv) != 4:
-        print(f"usage: {argv[0]} VECTORS_DIR WFB_RX_BIN OIPC_RX_BIN", file=sys.stderr)
+    if len(argv) != 5:
+        print(
+            f"usage: {argv[0]} VECTORS_DIR WFB_RX_BIN OIPC_RX_BIN WFB_TX_BIN",
+            file=sys.stderr,
+        )
         return 2
     vectors = Path(argv[1])
     wfb_rx = Path(argv[2])
     oipc_rx = Path(argv[3])
-    if not wfb_rx.is_file() or not oipc_rx.is_file():
+    wfb_tx = Path(argv[4])
+    if not wfb_rx.is_file() or not oipc_rx.is_file() or not wfb_tx.is_file():
         raise SystemExit("receiver binaries missing")
 
     index = json.loads((vectors / "index.json").read_text())
@@ -245,28 +528,20 @@ def main(argv: list[str]) -> int:
             if scen_name == "drop_data" and len(data) < 3:
                 continue
             feed = transform(session, data)
-            out_sock_wfb, out_port_wfb = bind_ephemeral()
-            out_sock_wfb.close()
-            out_sock_oipc, out_port_oipc = bind_ephemeral()
-            out_sock_oipc.close()
+            expect_full = scen_name in {"in_order", "drop_parity", "duplicate", "reorder"}
+            run_scenario(
+                case,
+                scen_name,
+                wfb_rx,
+                oipc_rx,
+                gs_key,
+                feed,
+                expected=expected if expect_full else None,
+            )
 
-            wfb_out = run_feed(wfb_rx, gs_key, feed, out_port_wfb)
-            oipc_out = run_feed(oipc_rx, gs_key, feed, out_port_oipc)
-            compare_outputs(case, scen_name, wfb_out, oipc_out)
+    run_multiblock_scenarios(vectors, wfb_rx, oipc_rx, wfb_tx)
 
-            if scen_name == "in_order":
-                if len(wfb_out) != len(expected):
-                    raise AssertionError(
-                        f"{case}: expected {len(expected)} payloads got {len(wfb_out)}"
-                    )
-                for i, (got, want) in enumerate(zip(wfb_out, expected)):
-                    if got != want:
-                        raise AssertionError(
-                            f"{case}: payload {i} len {len(got)} != expected {len(want)}"
-                        )
-            print(f"ok {case}/{scen_name} ({len(wfb_out)} payloads)", flush=True)
-
-    print(f"parity ok for {len(CASES)} case(s)", flush=True)
+    print(f"parity ok for {len(CASES)} vector case(s) plus multiblock scenarios", flush=True)
     return 0
 
 
