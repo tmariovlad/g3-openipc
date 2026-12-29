@@ -83,7 +83,7 @@ mode behind `tools/run_wfb_tx_guard.sh`, and `tools/make_ofdm_vectors.py` turns 
   The defaults, channel 161 and link ID 7669206, are OpenIPC's. The width is always 10 MHz for onboard, and USB turns 10 into 20.
 - Nothing transmits yet: `host-tests.sh` fails if a transmit call name (such as `pcap_inject` or `AF_PACKET`) appears anywhere in `service/`,
   `usb/` or `include/`, comments included, or if any `*.key` file is in the tree.
-- Copied code (`third_party/`, `service/onboard/`, the `fpvos_*` files) has its origin and commit recorded in
+- Copied code (`third_party/`, `service/onboard/`, `fw/hook/`, the `fpvos_*` files) has its origin and commit recorded in
   `THIRD-PARTY-NOTICES`. Keep that current when you add or change such files.
 
 ## Documentation
@@ -99,6 +99,9 @@ mode behind `tools/run_wfb_tx_guard.sh`, and `tools/make_ofdm_vectors.py` turns 
   10 MHz, MCS 2, no STBC, LDPC or adaptive link, and back.
 - [docs/onboard-dsp.md](docs/onboard-dsp.md): cost of moving the onboard receiver to the radio's CEVA DSP; the FFT
   kernel in `dsp/` runs only in the simulator.
+- [fw/hook/README.md](fw/hook/README.md): the radio hook, our program for the radio chip that streams 20 MHz of I/Q samples:
+  origin (OpenOFDM), commands, frame format, which registers it refuses to write, how to bring back the four-antenna
+  combining (MRC4), what is unverified.
 - [service/onboard/README.md](service/onboard/README.md): changes from Falcon and which frames are dropped.
 - [tools/VECTOR_FORMAT.md](tools/VECTOR_FORMAT.md) and [tools/OFDM_VECTOR_FORMAT.md](tools/OFDM_VECTOR_FORMAT.md):
   file formats of the wfb-ng packet vectors and the OFDM sample vectors.

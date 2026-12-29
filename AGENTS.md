@@ -28,8 +28,9 @@
 |---|---|
 | `mod.json` | Schema 3 tinkerglass manifest |
 | `service/` | Programs that run on the goggles |
+| `fw/hook/` | Program for the goggles' radio chip that streams its samples (20 MHz) |
 | `usb/` | USB adapter radio source, GPL-2.0-or-later, separate program |
-| `tools/` | Test vector generator and the goggles USB probe |
+| `tools/` | Test vector generator, the goggles USB probe, `build_hook.sh` for the radio hook |
 | `test/` | Host tests; `host-tests.sh` runs every `test/lane-*.sh` |
 | `third_party/wfb-ng/` | Part of wfb-ng at commit 1e7f0bd, unmodified, GPL-3.0 |
 
@@ -39,4 +40,5 @@
 bash test/host-tests.sh
 ```
 
-Needs `cc`, `g++`, `python3` with numpy, `libsodium` and `libpcap` headers.
+Needs `cc`, `g++`, `python3` with numpy, `libsodium` and `libpcap` headers. With clang and lld the radio hook's
+image is built and checked too; without them the test says that it was skipped.

@@ -1,0 +1,107 @@
+# The radio hook
+
+A program for the goggles' radio chip that sends the receiver's samples over USB: 20 MHz of spectrum around the tuned
+channel, one antenna, 30.72 million samples a second. `oipc_onboard` loads it for 20 MHz reception. The 10 MHz path does
+not use it: that one still takes the Analog FPV mod's program.
+
+**It has never run on goggles.** Everything below was tested on a computer, against a simulated radio
+(`test/hook/radio_sim.h`), which is as good as our understanding of the real one.
+
+Goggles 3 with radio firmware 01.00.1600 only. Every address in [g3_fw.h](g3_fw.h) is wrong on any other.
+
+## Origin
+
+`fw/hook/hook.c`, `fw/hook/hook.ld` and `view/iq_pack.h` of [OpenOFDM](https://github.com/OpenOFDM/openofdm) at commit
+d744b93 (v0.2.4), which come from LAP87's [OpenDJI](https://github.com/LAP87/OpenDJI); MIT License. OpenOFDM uses this
+stream in its I/Q recorder. The addresses are from its `contract.json` and, for the transmitter's registers, also from
+[tinkerglass-mod-fpvos](https://github.com/bkleiner/tinkerglass-mod-fpvos). They are values, written down with their
+origin; there is no DJI code here.
+
+What was cut, in two steps that can be looked up in the history of this directory:
+
+1. Preprocessor branches that are off on the Goggles 3. The image stayed the same byte for byte (24464 bytes).
+2. Everything but the one stream: the other sample formats, the choice of an antenna, the combining of all four (MRC4),
+   the second core, the signal processor's commands. 6108 bytes are left of 24576 that fit.
+
+The combining would be the next step for range. It is whole in the state after step 1; an image with it and this stream
+together was 17904 bytes, so there is room. It also needs a program for the second core, which was never copied here, and
+its weights and level change every 0.8 to 1.6 ms, which can be in the middle of a Wi-Fi packet.
+
+## Files
+
+| File | What |
+|---|---|
+| `hook.c` | the task: commands, tuning, the capture ring, the stream |
+| `iq_pack.h` | layout of requests and frames, the packer |
+| `stream_req.h` | which stream requests are served |
+| `write_rule.h` | which addresses are never written |
+| `g3_fw.h` | addresses and words of DJI's radio firmware |
+| `g3_cpu.h` | registers, barriers, the firmware's functions; the tests replace this file |
+| `hook.ld` | 24 KiB at 0x51000, in place of the start function `omc_init`, which the hook calls |
+
+What the program on the other side has to know is in [include/oipc_radio_hook.h](../../include/oipc_radio_hook.h).
+
+## Commands
+
+A request is six 32-bit words, `0x494a444f`, command, `a0` to `a3`, and data for a batch write. The answer is four,
+`0x494a444f`, command, status, length, and that many bytes.
+
+| Command | Arguments | Status |
+|---|---|---|
+| 1 ping | | `0x4f490001`; then 8 words: tick, three registers of the capture engine, two of the radio, the engine's address, 1 if USB sends in large blocks |
+| 4 read | address, bytes (1 MiB at most) | 0, then the bytes |
+| 8 batch write | pairs (64 at most), then address and value each | how many were written |
+| 9 tune | channel word (0x0810 to 0x0887, 0x08ec to 0x0adf) | 0, `0xe0000002` not a channel, `0xe0000003` the radio did not follow |
+| 14 restore | | 0; the filters, the oscillator and the search are DJI's again |
+| 15 stream | frames, antenna bit, samples per frame, flags | samples per frame, format << 16, 1 << 24 if carried on; 0 if refused |
+
+Any other command: `0xdead0001`. There is no command for gain: the client writes L1C's gain tables with 8.
+
+### The stream
+
+Flags are `0x00200501` and any of: `0x8` cache (needed for the speed), `0x20` hold DJI's search, `0x20000000` turn the
+receiver's oscillator by 500 kHz (the radio tunes to X.5 MHz only), `0x10000000` wide filters, `0x4` keep the ring armed
+at the end, `0x2` carry on the kept one. Anything else, more than one antenna, or a stream longer than 32 bits can say is
+refused before the radio is touched. It is also refused if the oscillator cannot be turned as asked. If the wide filters
+cannot be set the stream comes with DJI's, about 9.5 MHz to each side, which a 20 MHz Wi-Fi channel fits into.
+
+A frame is a 16-byte header (`struct iqp_frame_hdr`) and up to 15864 samples of int8 I, int8 Q: 31744 bytes, 0.52 ms,
+61.4 MB/s. `shift` is how far the 16-bit samples were shifted down, 0 to 8, chosen once a frame. `lost` counts the samples
+missing before the frame. After the last frame comes `struct iqp_stats`, 96 bytes.
+
+## What it does not write
+
+[write_rule.h](write_rule.h) keeps requests off everything the transmitter hangs on. Refused:
+
+| Range | What |
+|---|---|
+| `0x40005000`-`0x40005fff` | the pads, with those of the amplifiers |
+| `0x48058000`-`0x48059fff` | the converters, transmit and receive |
+| `0x50013150`-`0x5001315f` | release of the other cores from reset |
+| `0x52000000`-`0x52ffffff` | the modem: the power amplifiers' enable bits (`0x5200c814`), antenna switches, the timed sequencer that can set them, the buses to the radio chip, the transmit front end |
+
+A batch write is the only request that brings an address to write to. There was a second way: the hook reads the address of
+the capture engine from L1C's memory, which a batch write can change. That address is now used only if it is a page of
+`0x5002xxxx` or `0x5204xxxx`. The second window lies in the refused modem range: it is where the capture engine can be, and
+the one place in there that a stream writes.
+
+The rule keeps a wrong address away from the transmitter. It is no protection against a program that means to
+transmit: the instruction memory of the radio's cores stays writable, because holding DJI's search means changing two
+branches there. DJI's own firmware keeps running beside the hook and controls the amplifiers as before.
+
+## Building and testing
+
+```sh
+bash test/lane-o-hook.sh          # everything a computer can test
+bash tools/build_hook.sh OUT_DIR  # the image alone; ANDROID_NDK_HOME, or clang and lld in PATH
+```
+
+`mod.json` declares the image in `build.images`; tinkerglass installs it as `assets/openipc_radio_hook.bin` of this mod.
+
+## Not verified
+
+- Anything on goggles: that it starts, tunes and streams, and that the rule refuses nothing the client needs there.
+- Its speed. The core has about 20 cycles for a sample. The packer's inner loop has the same 47 instructions for four
+  samples as OpenOFDM's, but lies elsewhere in memory. The trailer says how many cycles it took and what was lost.
+- The packer's saturating instruction: the tests run the C version of it.
+- That the whole firmware gets along without the parts that were cut.
