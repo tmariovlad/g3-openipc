@@ -20,20 +20,22 @@ def main() -> int:
 
     desc = mod.get("description", "")
     assert re.search(
-        r"onboard radio code is ported in service/onboard/ and tested on the host only;\s+"
-        r"there is no oipc_onboard program yet",
+        r"onboard radio program \(oipc_onboard, service/onboard/\) is tested on the host only;\s+"
+        r"it is not in build\.bins and has not been built for the goggles",
         desc,
         re.I,
     ), (
-        "description must state onboard is ported in service/onboard/ (host only) "
-        "and that oipc_onboard is not built yet"
+        "description must state that oipc_onboard is tested on the host only "
+        "and has not been built for the goggles"
     )
 
     for name in ("devourer", "libusb"):
         ent = fetch.get(name)
         assert ent and re.fullmatch(r"[0-9a-f]{40}", ent.get("commit", "")), name
 
-    assert "oipc_onboard" not in bins, "oipc_onboard only when service/oipc_onboard.c exists"
+    assert "oipc_onboard" not in bins, (
+        "oipc_onboard must stay out of build.bins until its goggles build has been checked (see docs/device-build.md)"
+    )
     assert "oipc_usb" not in bins, (
         "oipc_usb must stay out of build.bins until tinkerglass supports C++/fetch (see docs/device-build.md)"
     )

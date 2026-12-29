@@ -130,6 +130,9 @@ def main() -> int:
     assert ch["max"] == macros["OIPC_SETTINGS_CHANNEL_MAX"]
     assert ch["default"] == macros["OIPC_SETTINGS_CHANNEL_DEFAULT"]
 
+    # oipc_onboard refuses channels below 94 (test/oipc_onboard_cli_test.py), so the menu has to say so.
+    assert re.search(r"onboard radio needs channel 94 or higher", ch.get("help", ""), re.I)
+
     wid = cfg["width_mhz"]
     assert wid["default"] == str(macros["OIPC_SETTINGS_WIDTH_DEFAULT"])
 

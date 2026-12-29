@@ -101,13 +101,18 @@ def main(argv: list[str] | None = None) -> int:
         write_fiq1(iq_short, total_samples=64, sample_bytes=b"")
         for width in ("20", "40"):
             run_expect_fail(args.onboard_bin, ["--wifi-channel", "149", "--width", width, "--iq-file", str(iq)])
-        for ch in ("36", "200"):
+        for ch in ("36", "93", "194", "200"):
             run_expect_fail(args.onboard_bin, ["--wifi-channel", ch, "--width", "10", "--iq-file", str(iq)])
         # Band-4 in-range channel must be accepted and passed through transport config.
         smoke = run_onboard(args.onboard_bin, wifi_ch=169, iq=iq, port=19001)
         if smoke.returncode != 0:
             err = smoke.stderr.decode(errors="replace")
             raise AssertionError(f"channel 169 should succeed, got {smoke.returncode}: {err.strip()}")
+        # 94 is the lowest accepted channel; the help text in mod.json names it.
+        lowest = run_onboard(args.onboard_bin, wifi_ch=94, iq=iq, port=19003)
+        if lowest.returncode != 0:
+            err = lowest.stderr.decode(errors="replace")
+            raise AssertionError(f"channel 94 should succeed, got {lowest.returncode}: {err.strip()}")
         smoke_err = smoke.stderr.decode(errors="replace")
         if "ch=169" not in smoke_err:
             raise AssertionError(f"transport stats should report channel 169, got: {smoke_err.strip()}")
