@@ -32,38 +32,52 @@ int main(void)
     const uint32_t channel_id = 0x12345678u;
     const uint8_t payload[] = {0xaa, 0xbb, 0xcc};
     uint8_t frame[64];
-    const uint8_t *data = NULL;
-    size_t data_len = 0;
+    oipc_usb_wfb_mpdu_out out;
 
     make_frame(frame, sizeof(frame), channel_id, payload, sizeof(payload));
-    assert(oipc_usb_ieee80211_match(frame, 24u + sizeof(payload), channel_id) == OIPC_USB_WIRE_OK);
-    assert(oipc_usb_ieee80211_payload(frame, 24u + sizeof(payload), channel_id, &data, &data_len) == OIPC_USB_WIRE_OK);
-    assert(data_len == sizeof(payload));
-    assert(memcmp(data, payload, sizeof(payload)) == 0);
+    out = oipc_usb_wfb_mpdu(frame, 24u + sizeof(payload), channel_id);
+    assert(out.take);
+    assert(out.nbytes == sizeof(payload));
+    assert(memcmp(out.bytes, payload, sizeof(payload)) == 0);
 
     frame[0] = 0x88u;
-    assert(oipc_usb_ieee80211_match(frame, 24u + sizeof(payload), channel_id) == OIPC_USB_WIRE_BAD_FRAME);
+    out = oipc_usb_wfb_mpdu(frame, 24u + sizeof(payload), channel_id);
+    assert(!out.take);
+    assert(out.why == OIPC_USB_WFB_DROP_FRAME);
 
     make_frame(frame, sizeof(frame), channel_id, payload, sizeof(payload));
     frame[4] = 0xfeu;
-    assert(oipc_usb_ieee80211_match(frame, 24u + sizeof(payload), channel_id) == OIPC_USB_WIRE_BAD_FRAME);
+    out = oipc_usb_wfb_mpdu(frame, 24u + sizeof(payload), channel_id);
+    assert(!out.take);
+    assert(out.why == OIPC_USB_WFB_DROP_FRAME);
 
     make_frame(frame, sizeof(frame), channel_id, payload, sizeof(payload));
     frame[10] = 0x58u;
-    assert(oipc_usb_ieee80211_match(frame, 24u + sizeof(payload), channel_id) == OIPC_USB_WIRE_BAD_MAC);
+    out = oipc_usb_wfb_mpdu(frame, 24u + sizeof(payload), channel_id);
+    assert(!out.take);
+    assert(out.why == OIPC_USB_WFB_DROP_VENDOR);
 
     make_frame(frame, sizeof(frame), channel_id, payload, sizeof(payload));
     frame[21] ^= 0x01u;
-    assert(oipc_usb_ieee80211_match(frame, 24u + sizeof(payload), channel_id) == OIPC_USB_WIRE_BAD_CHANNEL);
+    out = oipc_usb_wfb_mpdu(frame, 24u + sizeof(payload), channel_id);
+    assert(!out.take);
+    assert(out.why == OIPC_USB_WFB_DROP_SESSION);
 
     make_frame(frame, sizeof(frame), channel_id, payload, sizeof(payload));
     frame[15] ^= 0x01u;
-    assert(oipc_usb_ieee80211_match(frame, 24u + sizeof(payload), channel_id) == OIPC_USB_WIRE_BAD_CHANNEL);
+    out = oipc_usb_wfb_mpdu(frame, 24u + sizeof(payload), channel_id);
+    assert(!out.take);
+    assert(out.why == OIPC_USB_WFB_DROP_SESSION);
 
-    assert(oipc_usb_ieee80211_match(frame, 23u, channel_id) == OIPC_USB_WIRE_TRUNCATED);
+    make_frame(frame, sizeof(frame), channel_id, payload, sizeof(payload));
+    out = oipc_usb_wfb_mpdu(frame, 23u, channel_id);
+    assert(!out.take);
+    assert(out.why == OIPC_USB_WFB_DROP_SHORT);
 
     make_frame(frame, sizeof(frame), channel_id, payload, 0u);
-    assert(oipc_usb_ieee80211_payload(frame, 24u, channel_id, NULL, NULL) == OIPC_USB_WIRE_BAD_FRAME);
+    out = oipc_usb_wfb_mpdu(frame, 24u, channel_id);
+    assert(!out.take);
+    assert(out.why == OIPC_USB_WFB_DROP_NOTHING);
 
     return 0;
 }

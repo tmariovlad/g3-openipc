@@ -50,7 +50,7 @@ int main()
     assert(stats().radio_init_calls == 1);
     assert(stats().radio_stop_calls == 1);
     assert(stats().init_channel == 44u);
-    assert(stats().init_channel_offset == oipc_usb_wifi_channel_offset(44u, 40u));
+    assert(stats().init_channel_offset == 1u);
     assert(stats().init_width_mhz == 40u);
     assert(stats().pkt_forward_calls == 1);
     assert(stats().pkt_wifi_channel == 44u);
@@ -67,6 +67,15 @@ int main()
     assert(stats().fwd_close_calls == 1);
     assert(stats().libusb_close_calls == 1);
     assert(stats().libusb_exit_calls == 1);
+
+    reset();
+    config().signal_stop_on_install = true;
+    config().init_returns = false;
+    config().emit_packet = false;
+    assert(oipc_usb_devourer_run(dev, channel_id, 48u, 40u, 5604u) == 0);
+    assert(stats().init_channel == 48u);
+    assert(stats().init_channel_offset == 2u);
+    assert(stats().init_width_mhz == 40u);
 
     reset();
     config().init_returns = true;

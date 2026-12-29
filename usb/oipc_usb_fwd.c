@@ -79,9 +79,14 @@ int oipc_usb_fwd_frame(oipc_usb_fwd *fwd, const oipc_usb_wrxfwd *meta, const uin
         ieee_len -= 4u;
     }
 
-    if (oipc_usb_ieee80211_payload(ieee80211, ieee_len, fwd->channel_id, &payload, &payload_len) !=
-        OIPC_USB_WIRE_OK) {
-        return 0;
+    {
+        oipc_usb_wfb_mpdu_out mpdu = oipc_usb_wfb_mpdu(ieee80211, ieee_len, fwd->channel_id);
+
+        if (!mpdu.take) {
+            return 0;
+        }
+        payload = mpdu.bytes;
+        payload_len = mpdu.nbytes;
     }
 
     hdr_len = oipc_usb_wrxfwd_encode(hdr, sizeof(hdr), meta);

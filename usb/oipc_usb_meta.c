@@ -116,7 +116,7 @@ void oipc_usb_wrxfwd_from_phy(const oipc_usb_rx_phy *phy, uint8_t wifi_channel, 
             out->noise[i] = noise_dbm(rssi_dbm, phy->snr_half_db[i]);
         } else {
             out->antenna[i] = 0xff;
-            out->rssi[i] = -127;
+            out->rssi[i] = (int8_t)-128;
             out->noise[i] = 127;
         }
     }

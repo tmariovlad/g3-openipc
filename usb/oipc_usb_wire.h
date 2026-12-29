@@ -17,14 +17,6 @@ extern "C" {
 
 #define OIPC_USB_RX_ANT_MAX 4u
 
-typedef enum {
-    OIPC_USB_WIRE_OK = 0,
-    OIPC_USB_WIRE_TRUNCATED,
-    OIPC_USB_WIRE_BAD_FRAME,
-    OIPC_USB_WIRE_BAD_MAC,
-    OIPC_USB_WIRE_BAD_CHANNEL,
-} oipc_usb_wire_status;
-
 typedef struct {
     uint8_t wlan_idx;
     uint8_t antenna[OIPC_USB_RX_ANT_MAX];
@@ -35,14 +27,32 @@ typedef struct {
     uint8_t bandwidth;
 } oipc_usb_wrxfwd;
 
+/*
+ * Drop tags when oipc_usb_wfb_mpdu().take is zero (stable for host tests).
+ * Values are unrelated to oipc_wire_status in the GPL-3.0 service.
+ */
+#define OIPC_USB_WFB_DROP_SHORT 1u
+#define OIPC_USB_WFB_DROP_FRAME 2u
+#define OIPC_USB_WFB_DROP_VENDOR 3u
+#define OIPC_USB_WFB_DROP_SESSION 4u
+#define OIPC_USB_WFB_DROP_NOTHING 5u
+
+typedef struct oipc_usb_wfb_mpdu_out {
+    unsigned char take;
+    unsigned char why;
+    const uint8_t *bytes;
+    size_t nbytes;
+} oipc_usb_wfb_mpdu_out;
+
 size_t oipc_usb_wrxfwd_wire_size(void);
 
 size_t oipc_usb_wrxfwd_encode(uint8_t *buf, size_t cap, const oipc_usb_wrxfwd *fwd);
 
-oipc_usb_wire_status oipc_usb_ieee80211_match(const uint8_t *buf, size_t len, uint32_t channel_id);
-
-oipc_usb_wire_status oipc_usb_ieee80211_payload(const uint8_t *buf, size_t len, uint32_t channel_id,
-                                                const uint8_t **payload, size_t *payload_len);
+/*
+ * Apply the wfb-ng air filter to a captured 802.11 MPDU. On take, bytes/nbytes
+ * span the encrypted/air payload after the 24-byte MAC header.
+ */
+oipc_usb_wfb_mpdu_out oipc_usb_wfb_mpdu(const uint8_t *mpdu, size_t len, uint32_t channel_id);
 
 #ifdef __cplusplus
 }

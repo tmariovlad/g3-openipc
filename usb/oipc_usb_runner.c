@@ -12,7 +12,7 @@ static void usage(const char *prog)
         name = "oipc_usb";
     }
     fprintf(stderr,
-            "usage: %s --device PATH --channel-id HEX --wifi-channel N [--width 20|40] [--udp-port N]\n",
+            "usage: %s --device PATH --channel-id HEX [--wifi-channel N] [--width 20|40] [--udp-port N]\n",
             name);
 }
 

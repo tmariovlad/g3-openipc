@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# lane/q-o-usb host tests — run from repo root (cc and python3 only).
+# lane/q-o-usb host tests — run from repo root (cc and g++).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
