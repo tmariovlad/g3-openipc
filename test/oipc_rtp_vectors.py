@@ -141,25 +141,25 @@ def main() -> int:
             expect_au_count=2,
         )
 
-        # Case 5: one lost packet then more than reorder_depth follow — keyframe kept.
+        # Case 5: lose one packet, keep a keyframe inside the reorder window,
+        # then send >64 more packets so old full-window skipping would discard it.
         idr_mid = bytes([0x65, 0x77, 0x88])
-        pkts = [rtp_packet(0, 1, True, idr)]
-        seq = 2
-        for i in range(70):
-            ts = 10 + (i // 2)
-            marker = (i % 2) == 1
-            body = bytes([0x41, 0x10, (i & 0xFF)])
-            pkts.append(rtp_packet(seq, ts, marker, body))
-            seq += 1
-        pkts.append(rtp_packet(seq, 100, True, idr_mid))
+        tail = bytes([0x41, 0x20, 94])
+        pkts = [rtp_packet(0, 1, True, idr)]  # seq 1 intentionally missing
+        for seq in range(2, 95):
+            if seq == 8:
+                payload = idr_mid
+            else:
+                payload = bytes([0x41, 0x20, seq & 0xFF])
+            pkts.append(rtp_packet(seq, 100 + seq, True, payload))
         write_case(
             fh,
             0,
             pkts,
-            annexb_au(idr_mid),
-            keyframe=1,
+            annexb_au(tail),
+            keyframe=0,
             ignore_aus=1,
-            expect_au_count=2,
+            expect_au_count=88,
         )
 
     return 0

@@ -63,6 +63,11 @@ struct oipc_rtp {
 
     /* H.264 FU-A */
     uint8_t h264_fu_indicator;
+
+    /* Restart confirmation state for very old sequence numbers. */
+    int restart_probe_valid;
+    uint16_t restart_probe_seq;
+    struct oipc_rtp_pkt restart_probe_pkt;
 };
 
 static uint16_t seq_after(uint16_t s) { return (uint16_t)(s + 1u); }
@@ -765,6 +770,37 @@ static uint16_t reorder_oldest_seq(struct oipc_rtp *r)
     return best;
 }
 
+static void restart_probe_clear(struct oipc_rtp *r)
+{
+    r->restart_probe_valid = 0;
+    r->restart_probe_pkt.len = 0;
+}
+
+static int restart_probe_store(struct oipc_rtp *r, const uint8_t *pkt, size_t len)
+{
+    if (len > OIPC_RTP_MAX_PKT) {
+        return -1;
+    }
+    memcpy(r->restart_probe_pkt.data, pkt, len);
+    r->restart_probe_pkt.len = len;
+    r->restart_probe_seq = rtp_seq(pkt);
+    r->restart_probe_valid = 1;
+    return 0;
+}
+
+static void restart_resync_at(struct oipc_rtp *r, const uint8_t *pkt, size_t len)
+{
+    clear_frame(r);
+    r->reorder_count = 0;
+    r->ts_span_gap = 0;
+    r->pending_gap = 0;
+    r->next_seq = rtp_seq(pkt);
+    r->wait_keyframe = 1;
+    process_rtp(r, pkt, len);
+    r->next_seq = seq_after(r->next_seq);
+    reorder_drain(r);
+}
+
 /*
  * Reorder buffer is full: advance to the oldest buffered sequence, drain,
  * then retry admitting the waiting packet.
@@ -868,6 +904,7 @@ void oipc_rtp_reset(struct oipc_rtp *rtp)
     rtp->fu_active = 0;
     rtp->pending_gap = 0;
     rtp->ts_span_gap = 0;
+    restart_probe_clear(rtp);
 }
 
 static void reorder_flush(struct oipc_rtp *r)
@@ -926,6 +963,10 @@ int oipc_rtp_input(struct oipc_rtp *r, const uint8_t *pkt, size_t len)
         r->have_seq = 1;
     }
 
+    if (!seq_less(seq, r->next_seq)) {
+        restart_probe_clear(r);
+    }
+
     if (seq == r->next_seq) {
         process_rtp(r, pkt, len);
         r->next_seq = seq_after(r->next_seq);
@@ -936,15 +977,20 @@ int oipc_rtp_input(struct oipc_rtp *r, const uint8_t *pkt, size_t len)
     if (seq_less(seq, r->next_seq)) {
         unsigned behind = seq_diff(seq, r->next_seq);
         if (behind > r->reorder_depth) {
-            clear_frame(r);
-            r->reorder_count = 0;
-            r->ts_span_gap = 0;
-            r->pending_gap = 0;
-            r->next_seq = seq;
-            r->wait_keyframe = 1;
-            process_rtp(r, pkt, len);
-            r->next_seq = seq_after(r->next_seq);
-            reorder_drain(r);
+            if (r->restart_probe_valid && seq == seq_after(r->restart_probe_seq)) {
+                struct oipc_rtp_pkt first = r->restart_probe_pkt;
+                restart_probe_clear(r);
+                restart_resync_at(r, first.data, first.len);
+                if (seq == r->next_seq) {
+                    process_rtp(r, pkt, len);
+                    r->next_seq = seq_after(r->next_seq);
+                    reorder_drain(r);
+                } else if (!seq_less(seq, r->next_seq)) {
+                    reorder_take_or_process(r, pkt, len);
+                }
+            } else {
+                restart_probe_store(r, pkt, len);
+            }
         }
         return 0;
     }

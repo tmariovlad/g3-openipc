@@ -678,6 +678,42 @@ static void test_sender_restart(void)
     sink_free(&sink);
 }
 
+static void test_stale_packet_ignored(void)
+{
+    static const uint8_t idr[] = {0x65, 0x33, 0x44};
+    static const uint8_t p1[] = {0x41, 0x10, 0x01};
+    static const uint8_t p2[] = {0x41, 0x10, 0x02};
+    static const uint8_t stale_key[] = {0x65, 0xfe, 0xed};
+    uint8_t rtp[64];
+    au_sink sink = {0};
+    struct oipc_rtp *r = oipc_rtp_create(&(struct oipc_rtp_cfg){
+        .codec = OIPC_RTP_H264,
+        .on_access_unit = on_au,
+        .on_ctx = &sink,
+        .reorder_depth = 8,
+    });
+
+    size_t n = make_rtp(rtp, 1000, 1, 1, idr, sizeof idr);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "stale key0");
+    expect(sink.got && sink.keyframe, "stale key0 out");
+
+    n = make_rtp(rtp, 1001, 2, 1, p1, sizeof p1);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "stale p1");
+    expect(sink.au_count == 2, "stale p1 count");
+
+    sink_reset_capture(&sink);
+    n = make_rtp(rtp, 900, 3, 1, stale_key, sizeof stale_key);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "stale old packet");
+    expect(sink.au_count == 0, "stale old ignored");
+
+    n = make_rtp(rtp, 1002, 3, 1, p2, sizeof p2);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "stale p2");
+    expect(sink.got && !sink.keyframe, "stale stream continues");
+    expect(sink.au_count == 1, "stale no phantom keyframe");
+    oipc_rtp_destroy(r);
+    sink_free(&sink);
+}
+
 static void test_ps_bytes_with_startcode_pattern(void)
 {
     /* SPS body contains bytes that look like an Annex-B start code prefix. */
@@ -761,7 +797,10 @@ static void test_restart_with_open_frame(void)
     expect(oipc_rtp_input(r, rtp, n) == 0, "of partial");
     expect(!sink.got, "of partial no au");
     n = make_rtp(rtp, 5, 3, 1, idr, sizeof idr);
-    expect(oipc_rtp_input(r, rtp, n) == 0, "of restart key");
+    expect(oipc_rtp_input(r, rtp, n) == 0, "of restart key probe");
+    expect(!sink.got, "of restart needs confirm");
+    n = make_rtp(rtp, 6, 4, 0, p, sizeof p);
+    expect(oipc_rtp_input(r, rtp, n) == 0, "of restart confirm");
     expect(sink.got && sink.keyframe, "of restart out");
     oipc_rtp_destroy(r);
     sink_free(&sink);
@@ -797,6 +836,7 @@ static void test_ts_gap_marks_next_picture(void)
     n = make_rtp(rtp, 4, 4, 1, idr, sizeof idr);
     expect(oipc_rtp_input(r, rtp, n) == 0, "tg key2");
     expect(sink.got && sink.keyframe, "tg key2 out");
+    expect(sink.au_count == 1, "tg no extra pre-key au");
     oipc_rtp_destroy(r);
     sink_free(&sink);
 }
@@ -1027,6 +1067,7 @@ int main(int argc, char **argv)
     test_padding_ignored();
     test_reorder_across_timestamps();
     test_sender_restart();
+    test_stale_packet_ignored();
     test_ps_bytes_with_startcode_pattern();
     test_flush_with_reorder_buffer();
     test_restart_with_open_frame();
