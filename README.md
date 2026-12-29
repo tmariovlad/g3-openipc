@@ -30,7 +30,8 @@ B: RTL8812EU on USB-C -> oipc_usb (C++, devourer) ------------+
   loaded, and it knows whether an O4 aircraft is armed.
 - The air unit must transmit 10 MHz, MCS 1 to 4, long guard interval, without
   STBC and LDPC. OpenIPC's defaults differ:
-  [docs/onboard-radio.md](docs/onboard-radio.md). **Unverified** with a real one.
+  [docs/onboard-radio.md](docs/onboard-radio.md). How to set one up:
+  [docs/air-unit-10mhz.md](docs/air-unit-10mhz.md). **Unverified** with a real one.
 - What moving it onto the radio's DSP would take: [docs/onboard-dsp.md](docs/onboard-dsp.md).
 
 ### B: USB adapter (optional, not built yet)

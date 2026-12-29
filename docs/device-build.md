@@ -25,8 +25,10 @@ AGPL/GPL-3.0 code (`AGENTS.md`).
 `tg dev pack` compiles every bin as C (`-std=gnu11`); a `.cpp` entry fails the whole mod build,
 including the C binaries CI expects to compile.
 
-The C binaries (`oipc_session`, `oipc_rx`, `oipc_view`, `openipc_info`) match what the builder
-already supports; they still need an NDK build to verify size, `NEEDED`, and on-device behaviour.
+The C binaries build with NDK 26.1 and pack into one zip of 171 KB with tinkerglass `eb2565f9` and with `f47b7cd8`
+(2026-12-29, on a PC): 26,528 bytes for `oipc_session`, 169,352 for `oipc_onboard`, 37,600 for `oipc_rx`, 62,840 for
+`oipc_view`. The packer checks `NEEDED` and `TEXTREL`. tinkerglass itself uses `getentropy`, which NDK 26.1 does not
+declare with these flags, so an unmodified checkout needs NDK 27 or newer.
 Sources for the future USB program live under `usb/` only (never link GPL-3.0 `service/oipc_wire.c`
 into devourer).
 
@@ -57,10 +59,20 @@ bash tools/check_build.sh --manifest
 bash tools/check_build.sh out/mod-pack/openipc/files/mods/openipc/bin/*
 ```
 
-## Not verified without the NDK
+## Speed of the decoder on goggles
 
-- AArch64 PIE link of `oipc_rx`, `oipc_view`, and `oipc_session` (NEEDS, no `TEXTREL`, strip size).
-- Whether the mod fits the 3 MiB code budget together on goggles.
+The benchmark needs no radio. Build it, copy it with a capture made by `tools/onboard_ofdm_forensics.py --synth`
+to `/data/local/tmp`, and run it there with `--phy auto --ant best --threads 1`:
+
+```sh
+clang --target=aarch64-linux-android30 -std=gnu11 -O3 -march=armv8.2-a+dotprod+fp16 -fPIE -pie \
+  -Iservice/onboard service/onboard/ofdm_{tables,squelch,resample,fft_eq,viterbi,rx,bench_main}.c -lm -o ofdm_bench
+```
+
+It compiles with NDK 26.1; how fast it is on goggles is not known.
+
+## Not verified
+
 - `oipc_view` / `video_out` against real `libvdec` / `libgui` on device (host tests use fakes).
 - Full `oipc_usb` link with devourer + libusb and USB host mode on hardware.
 - The `__ANDROID__` capture code of `oipc_onboard` on a real radio.

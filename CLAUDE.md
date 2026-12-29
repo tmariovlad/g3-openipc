@@ -95,6 +95,8 @@ mode behind `tools/run_wfb_tx_guard.sh`, and `tools/make_ofdm_vectors.py` turns 
   be a host (OTG) for the RTL8812EU adapter.
 - [docs/onboard-radio.md](docs/onboard-radio.md): what an OpenIPC air unit must transmit for the onboard decoder
   (10 MHz, MCS 1-4, no STBC or LDPC); stock firmware does not.
+- [docs/air-unit-10mhz.md](docs/air-unit-10mhz.md): commands that set an OpenIPC air unit (RunCam WiFiLink, RTL8812EU) to
+  10 MHz, MCS 2, no STBC, LDPC or adaptive link, and back.
 - [docs/onboard-dsp.md](docs/onboard-dsp.md): cost of moving the onboard receiver to the radio's CEVA DSP; the FFT
   kernel in `dsp/` runs only in the simulator.
 - [service/onboard/README.md](service/onboard/README.md): changes from Falcon and which frames are dropped.
