@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 # lane/o-onb-docs — docs/onboard-radio.md presence and hygiene (run from repo root).
+#
+# Run:
+#   bash test/lane-o-onb-docs.sh
+# (No cc compile step; hygiene checks only.)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -9,7 +13,7 @@ DOC="docs/onboard-radio.md"
 test -f "$DOC"
 
 # Reject common local-path leakage (public repo rule).
-if grep -qE '/home/|~/(dev|cursor)|williamdunn|/dev/g3/' "$DOC"; then
+if grep -qE '/home/[^/ ]+/|/Users/|~/|/dev/g3/' "$DOC"; then
   echo "onboard-radio.md: local path or username" >&2
   exit 1
 fi
