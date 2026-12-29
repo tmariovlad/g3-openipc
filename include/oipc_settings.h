@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Defaults match mod.json "config" and tinkerglass cfg_get fallbacks. */
+/* Defaults match mod.json "config" and oipc_settings_defaults(). */
 #define OIPC_SETTINGS_CHANNEL_DEFAULT 36
 #define OIPC_SETTINGS_CHANNEL_MIN 36
 #define OIPC_SETTINGS_CHANNEL_MAX 177

@@ -38,7 +38,7 @@
   "menu": [
     {
       "label": "OpenIPC",
-      "subtitle": "Receive wfb-ng video (USB or onboard radio)",
+      "subtitle": "Work in progress: receive skeleton (USB only for now)",
       "run": "oipc_session",
       "args": ["toggle"],
       "priority": 200,
@@ -54,7 +54,7 @@
       "default": "usb",
       "options": ["usb", "onboard"],
       "live": true,
-      "help": "USB RTL8812EU adapter or the goggles onboard radio."
+      "help": "USB RTL8812EU adapter when built. Onboard radio is not available in this release yet."
     },
     "channel": {
       "type": "int",

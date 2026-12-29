@@ -27,6 +27,13 @@ ENUMS = {
     "codec": ["h265", "h264"],
 }
 
+MOD_ID_RE = re.compile(r"^(core\.)?[a-z][a-z0-9_]{1,31}$")
+KEY_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+SEMVER_RANGE_RE = re.compile(r"\S")
+STATE_FILE_RE = re.compile(r"^[a-z0-9_]+/[A-Za-z0-9._-]{1,63}$")
+CONFIG_TEXT_RE = re.compile(r"^[^\t\r\n|\u0000]{1,60}$")
+PAGE_LABEL_RE = re.compile(r"^[^\t\r\n|\u0000]{1,24}$")
+
 
 def parse_c_macros(path: Path) -> dict[str, int]:
     text = path.read_text(encoding="utf-8")
@@ -35,6 +42,7 @@ def parse_c_macros(path: Path) -> dict[str, int]:
         "OIPC_SETTINGS_CHANNEL_DEFAULT",
         "OIPC_SETTINGS_CHANNEL_MIN",
         "OIPC_SETTINGS_CHANNEL_MAX",
+        "OIPC_SETTINGS_WIDTH_DEFAULT",
         "OIPC_SETTINGS_LINK_ID_DEFAULT",
         "OIPC_SETTINGS_LINK_ID_MAX",
     ):
@@ -44,25 +52,86 @@ def parse_c_macros(path: Path) -> dict[str, int]:
     return out
 
 
+def assert_menu_schema(mod: dict) -> None:
+    menu = mod.get("menu")
+    assert isinstance(menu, list) and menu, "mod.json missing menu"
+    bins = set(mod.get("build", {}).get("bins", {}))
+    for entry in menu:
+        assert isinstance(entry, dict)
+        assert isinstance(entry.get("label"), str) and entry["label"]
+        run_bin = entry.get("run")
+        assert isinstance(run_bin, str) and KEY_RE.fullmatch(run_bin)
+        assert run_bin in bins, f"menu run {run_bin!r} missing from build.bins"
+        kind = entry.get("kind")
+        if kind is not None:
+            assert kind in ("app", "toggle", "action", "hidden")
+        if kind == "toggle":
+            state = entry.get("state")
+            assert isinstance(state, str) and STATE_FILE_RE.fullmatch(state), "toggle needs state path"
+        args = entry.get("args", [])
+        assert isinstance(args, list)
+        for arg in args:
+            assert isinstance(arg, str) and re.fullmatch(r"^[A-Za-z0-9._,:=/+-]{1,64}$", arg)
+        page = entry.get("page_label")
+        if page is not None:
+            assert PAGE_LABEL_RE.fullmatch(page)
+
+
+def assert_config_schema(cfg: dict) -> None:
+    for key, field in cfg.items():
+        assert KEY_RE.fullmatch(key), f"config key {key!r} invalid"
+        assert isinstance(field, dict)
+        ftype = field.get("type")
+        assert ftype in ("bool", "string", "enum", "int")
+        label = field.get("label")
+        assert isinstance(label, str) and CONFIG_TEXT_RE.fullmatch(label)
+        assert "default" in field
+        if ftype == "enum":
+            options = field.get("options")
+            assert isinstance(options, list) and 2 <= len(options) <= 16
+            for opt in options:
+                assert CONFIG_TEXT_RE.fullmatch(opt)
+            assert str(field["default"]) in options
+        if ftype == "int":
+            assert isinstance(field["default"], int)
+            vmin = field.get("min", 0)
+            vmax = field.get("max", 100)
+            assert vmin < vmax
+            assert vmin <= field["default"] <= vmax
+
+
+def assert_requires_schema(mod: dict) -> None:
+    requires = mod.get("requires")
+    if requires is None:
+        return
+    assert isinstance(requires, dict)
+    for mod_id, semver_range in requires.items():
+        assert MOD_ID_RE.fullmatch(mod_id), f"requires key {mod_id!r} invalid"
+        assert isinstance(semver_range, str) and SEMVER_RANGE_RE.search(semver_range)
+
+
 def main() -> int:
     signal.alarm(180)
     macros = parse_c_macros(HDR)
     mod = json.loads(MOD.read_text(encoding="utf-8"))
+    assert mod.get("schema") == 3
+    assert isinstance(mod.get("sdk"), str) and SEMVER_RANGE_RE.search(mod["sdk"])
+    assert isinstance(mod.get("platforms"), dict) and mod["platforms"]
     cfg = mod.get("config")
     assert isinstance(cfg, dict), "mod.json missing config"
 
     for key, default in C_DEFAULTS.items():
         assert key in cfg, f"mod.json config missing {key}"
-        field = cfg[key]
-        if isinstance(default, str):
-            assert field["default"] == default, f"{key} default mismatch"
-        else:
-            assert field["default"] == default, f"{key} default mismatch"
+        assert cfg[key]["default"] == default, f"{key} default mismatch"
 
     ch = cfg["channel"]
+    assert ch["type"] == "int"
     assert ch["min"] == macros["OIPC_SETTINGS_CHANNEL_MIN"]
     assert ch["max"] == macros["OIPC_SETTINGS_CHANNEL_MAX"]
     assert ch["default"] == macros["OIPC_SETTINGS_CHANNEL_DEFAULT"]
+
+    wid = cfg["width_mhz"]
+    assert wid["default"] == str(macros["OIPC_SETTINGS_WIDTH_DEFAULT"])
 
     lid = cfg["link_id"]
     assert lid["min"] == 0
@@ -72,15 +141,23 @@ def main() -> int:
     for key, options in ENUMS.items():
         assert cfg[key]["options"] == options, f"{key} options mismatch"
 
-    menu = mod.get("menu")
-    assert isinstance(menu, list) and menu, "mod.json missing menu"
-    entry = menu[0]
+    assert_config_schema(cfg)
+    assert_requires_schema(mod)
+    assert_menu_schema(mod)
+
+    entry = mod["menu"][0]
     assert entry.get("run") == "oipc_session"
     assert entry.get("kind") == "toggle"
     assert "toggle" in entry.get("args", [])
+    assert entry.get("state") == "openipc/session.state"
 
     bins = mod["build"]["bins"]["oipc_session"]["src"]
     assert "service/oipc_settings.c" in bins
+
+    subtitle = entry.get("subtitle", "")
+    assert "progress" in subtitle.lower() or "skeleton" in subtitle.lower()
+    help_src = cfg["source"].get("help", "")
+    assert "not available" in help_src.lower() or "not ported" in help_src.lower()
 
     print("oipc_mod_manifest_test: ok")
     return 0

@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -21,6 +23,9 @@
 
 static char g_root[] = "/tmp/oipc_menu_XXXXXX";
 static char g_case[OIPC_TEST_PATH];
+static volatile sig_atomic_t g_cleanup_armed;
+
+static void kill_running_supervisor(void);
 
 static void path_cat(char *out, size_t cap, const char *a, const char *b)
 {
@@ -271,19 +276,85 @@ static pid_t read_state_supervisor_pid(void)
     return (pid_t)pid;
 }
 
-static void write_state_pid_file(pid_t pid)
+static void state_file_path(char *path, size_t cap)
 {
-    char path[OIPC_TEST_PATH];
+    path_cat(path, cap, g_case, "/run/openipc/session.state");
+}
+
+static int hold_state_lock_pid(pid_t pid, int *lock_fd_out)
+{
     char dir[OIPC_TEST_PATH];
-    FILE *f;
+    char path[OIPC_TEST_PATH];
+    int fd;
+    char msg[32];
 
     path_cat(dir, sizeof dir, g_case, "/run/openipc");
     assert(mkdir_tree(dir) == 0);
-    path_cat(path, sizeof path, g_case, "/run/openipc/session.state");
-    f = fopen(path, "w");
-    assert(f != NULL);
-    fprintf(f, "pid=%d\n", (int)pid);
-    assert(fclose(f) == 0);
+    state_file_path(path, sizeof path);
+    fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    assert(fd >= 0);
+    assert(flock(fd, LOCK_EX) == 0);
+    assert(ftruncate(fd, 0) == 0);
+    (void)snprintf(msg, sizeof msg, "pid=%d\n", (int)pid);
+    assert(write(fd, msg, strlen(msg)) == (ssize_t)strlen(msg));
+    *lock_fd_out = fd;
+    return 0;
+}
+
+static void kill_running_supervisor(void)
+{
+    pid_t sup = read_state_supervisor_pid();
+    int st;
+
+    if (sup <= 0 || (kill(sup, 0) != 0 && errno == ESRCH)) {
+        return;
+    }
+    kill(sup, SIGTERM);
+    for (int i = 0; i < 100; i++) {
+        pid_t r = waitpid(sup, &st, WNOHANG);
+
+        if (r == sup || (kill(sup, 0) != 0 && errno == ESRCH)) {
+            return;
+        }
+        usleep(20000);
+    }
+    kill(sup, SIGKILL);
+    (void)waitpid(sup, &st, 0);
+}
+
+static void test_fatal_signal(int sig)
+{
+    if (g_cleanup_armed) {
+        kill_running_supervisor();
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void test_usb_width_10_maps_to_20(const char *fake_bin)
+{
+    char log_path[OIPC_TEST_PATH];
+    char usb_root[OIPC_TEST_PATH];
+    char usb_log_path[OIPC_TEST_PATH];
+    char *usb_log;
+    pid_t sup;
+
+    case_begin("usb_w10");
+    path_cat(log_path, sizeof log_path, g_case, "/run/sup.log");
+    env_common(fake_bin, log_path);
+    write_config("source=usb\nwidth_mhz=10\nchannel=36\n");
+    path_cat(usb_root, sizeof usb_root, g_case, "/sys/bus/usb/devices");
+    setup_sysfs(usb_root);
+
+    sup = start_supervisor();
+    wait_pid("usb", 8000);
+    path_cat(usb_log_path, sizeof usb_log_path, g_case, "/run/child_usb.log");
+    usb_log = read_all(usb_log_path);
+    assert(usb_log != NULL);
+    assert(strstr(usb_log, "--width 20") != NULL);
+    free(usb_log);
+    kill(sup, SIGTERM);
+    assert(waitpid(sup, NULL, 0) == sup);
 }
 
 static void test_usb_channel_and_link(const char *fake_bin)
@@ -347,7 +418,11 @@ static void test_menu_toggle_start_stop(const char *fake_bin)
 {
     char log_path[OIPC_TEST_PATH];
     char usb_root[OIPC_TEST_PATH];
+    char state_path[OIPC_TEST_PATH];
     pid_t sup;
+    int usb_pid;
+    int rx_pid;
+    int64_t stop_begin;
 
     case_begin("toggle");
     path_cat(log_path, sizeof log_path, g_case, "/run/sup.log");
@@ -358,26 +433,24 @@ static void test_menu_toggle_start_stop(const char *fake_bin)
 
     assert(run_toggle() == 0);
     wait_pid("usb", 8000);
+    wait_pid("rx", 8000);
+    usb_pid = read_child_pid("usb");
+    rx_pid = read_child_pid("rx");
+    assert(usb_pid > 0 && rx_pid > 0);
     sup = read_state_supervisor_pid();
     assert(sup > 0 && kill(sup, 0) == 0);
 
+    state_file_path(state_path, sizeof state_path);
+    stop_begin = now_ms();
     assert(run_toggle() == 0);
+    assert(now_ms() - stop_begin < 2500);
+    assert(access(state_path, F_OK) != 0);
+    assert(pid_dead(usb_pid));
+    assert(pid_dead(rx_pid));
     {
         int st = 0;
-        int exited = 0;
-        for (int i = 0; i < 200; i++) {
-            pid_t r = waitpid(sup, &st, WNOHANG);
 
-            if (r == sup) {
-                exited = 1;
-                break;
-            }
-            if (r < 0 && errno == EINTR) {
-                continue;
-            }
-            usleep(25000);
-        }
-        assert(exited);
+        assert(waitpid(sup, &st, 0) == sup);
     }
 }
 
@@ -387,6 +460,7 @@ static void test_menu_stale_pid_not_killed(const char *fake_bin)
     char usb_root[OIPC_TEST_PATH];
     pid_t decoy;
     int st;
+    int lock_fd = -1;
 
     case_begin("stale_pid");
     path_cat(log_path, sizeof log_path, g_case, "/run/sup.log");
@@ -407,19 +481,12 @@ static void test_menu_stale_pid_not_killed(const char *fake_bin)
         }
     }
 
-    write_state_pid_file(decoy);
-    assert(run_toggle() == 0);
-    wait_pid("usb", 8000);
+    hold_state_lock_pid(decoy, &lock_fd);
+    assert(run_toggle() == 1);
     assert(kill(decoy, 0) == 0);
+    (void)flock(lock_fd, LOCK_UN);
+    close(lock_fd);
 
-    assert(run_toggle() == 0);
-    for (int i = 0; i < 200; i++) {
-        if (pid_dead((int)decoy)) {
-            break;
-        }
-        usleep(25000);
-    }
-    assert(kill(decoy, 0) == 0);
     kill(decoy, SIGTERM);
     assert(waitpid(decoy, &st, 0) == decoy);
 }
@@ -525,6 +592,10 @@ int main(int argc, char **argv)
     alarm(180);
     assert(mkdtemp(g_root) != NULL);
     assert(argc >= 2);
+    signal(SIGABRT, test_fatal_signal);
+    signal(SIGALRM, test_fatal_signal);
+    g_cleanup_armed = 1;
+    test_usb_width_10_maps_to_20(argv[1]);
     test_usb_channel_and_link(argv[1]);
     test_onboard_forces_10mhz(argv[1]);
     test_menu_toggle_start_stop(argv[1]);

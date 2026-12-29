@@ -260,8 +260,28 @@ static int ensure_parent_dir(const char *file_path)
     return mkdir_one(buf);
 }
 
-#ifndef OIPC_SESSION_TEST_BUILD
 #ifdef __linux__
+static int pid_comm_is_oipc_session(pid_t pid)
+{
+    char proc_path[64];
+    char comm[32];
+    FILE *f;
+
+    if (snprintf(proc_path, sizeof proc_path, "/proc/%d/comm", (int)pid) <= 0) {
+        return 0;
+    }
+    f = fopen(proc_path, "r");
+    if (f == NULL) {
+        return 0;
+    }
+    if (fgets(comm, sizeof comm, f) == NULL) {
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    return strcmp(comm, "oipc_session\n") == 0;
+}
+
 static int pid_is_session_supervisor(pid_t pid)
 {
     char proc_path[64];
@@ -271,6 +291,9 @@ static int pid_is_session_supervisor(pid_t pid)
 
     if (pid <= 0) {
         return 0;
+    }
+    if (pid_comm_is_oipc_session(pid)) {
+        return 1;
     }
     if (snprintf(proc_path, sizeof proc_path, "/proc/%d/cmdline", (int)pid) <= 0) {
         return 0;
@@ -306,7 +329,6 @@ static int pid_is_session_supervisor(pid_t pid)
     return 0;
 }
 #endif
-#endif /* !OIPC_SESSION_TEST_BUILD */
 
 static void release_state_lock(const char *path)
 {
@@ -370,7 +392,28 @@ static void remove_state_file(const char *path)
 
 static int pid_running(pid_t pid)
 {
-    return pid > 0 && kill(pid, 0) == 0;
+    if (pid <= 0 || kill(pid, 0) != 0) {
+        return 0;
+    }
+#ifdef __linux__
+    {
+        char proc_path[64];
+        char state = 0;
+        FILE *f;
+
+        if (snprintf(proc_path, sizeof proc_path, "/proc/%d/stat", (int)pid) > 0) {
+            f = fopen(proc_path, "r");
+            if (f != NULL) {
+                if (fscanf(f, "%*d %*s %c", &state) == 1 && state == 'Z') {
+                    fclose(f);
+                    return 0;
+                }
+                fclose(f);
+            }
+        }
+    }
+#endif
+    return 1;
 }
 
 static int session_toggle(void)
@@ -405,11 +448,7 @@ static int session_toggle(void)
 
             old_pid = read_state_pid(state_path);
             if (pid_running(old_pid)) {
-#ifdef OIPC_SESSION_TEST_BUILD
-                may_kill = 1;
-#else
                 may_kill = pid_is_session_supervisor(old_pid);
-#endif
             }
             if (may_kill) {
                 kill(old_pid, SIGTERM);
@@ -495,6 +534,23 @@ static int session_toggle(void)
         if (setsid() < 0) {
             close(ready_pipe[1]);
             _exit(1);
+        }
+#ifdef __linux__
+        (void)prctl(PR_SET_NAME, "oipc_session", 0, 0, 0);
+        (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
+#endif
+        alarm(7200);
+        {
+            int nullfd = open("/dev/null", O_RDWR | O_CLOEXEC);
+
+            if (nullfd >= 0) {
+                (void)dup2(nullfd, STDIN_FILENO);
+                (void)dup2(nullfd, STDOUT_FILENO);
+                (void)dup2(nullfd, STDERR_FILENO);
+                if (nullfd > STDERR_FILENO) {
+                    close(nullfd);
+                }
+            }
         }
         {
             char msg[64];
