@@ -30,11 +30,27 @@
 #define OIPC_VIEW_RX_BUF   4096u
 
 static volatile sig_atomic_t g_stop;
+#ifdef OIPC_VIEW_TEST
+static volatile sig_atomic_t g_test_poll_error;
+static volatile sig_atomic_t g_test_recv_error;
+#endif
 
 void oipc_view_stop(void)
 {
     g_stop = 1;
 }
+
+#ifdef OIPC_VIEW_TEST
+void oipc_view_test_force_poll_error(void)
+{
+    g_test_poll_error = 1;
+}
+
+void oipc_view_test_force_recv_error(void)
+{
+    g_test_recv_error = 1;
+}
+#endif
 
 static void on_signal(int sig)
 {
@@ -136,6 +152,30 @@ static void usage(const char *prog)
     fprintf(stderr, "Usage: %s -p <port> -c h265|h264\n", prog);
 }
 
+static int view_poll(struct pollfd *fds, nfds_t nfds, int timeout_ms)
+{
+#ifdef OIPC_VIEW_TEST
+    if (g_test_poll_error) {
+        g_test_poll_error = 0;
+        errno = EIO;
+        return -1;
+    }
+#endif
+    return poll(fds, nfds, timeout_ms);
+}
+
+static ssize_t view_recv(int fd, void *buf, size_t len, int flags)
+{
+#ifdef OIPC_VIEW_TEST
+    if (g_test_recv_error) {
+        g_test_recv_error = 0;
+        errno = EIO;
+        return -1;
+    }
+#endif
+    return recv(fd, buf, len, flags);
+}
+
 static int run_loop(int port, enum oipc_rtp_codec codec)
 {
     const int silence_ms = silence_ms_cfg();
@@ -144,6 +184,7 @@ static int run_loop(int port, enum oipc_rtp_codec codec)
     int fd;
     uint64_t last_rx_us = 0;
     int had_rx = 0;
+    int exit_code = 0;
 
     fd = open_listen_socket(port);
     if (fd < 0) {
@@ -181,12 +222,13 @@ static int run_loop(int port, enum oipc_rtp_codec codec)
         }
 
         {
-            int rc = poll(&pfd, 1, g_stop ? 0 : timeout_ms);
+            int rc = view_poll(&pfd, 1, g_stop ? 0 : timeout_ms);
             if (rc < 0) {
                 if (errno == EINTR) {
                     continue;
                 }
                 fprintf(stderr, "oipc_view: poll: %s\n", strerror(errno));
+                exit_code = 1;
                 break;
             }
         }
@@ -199,11 +241,11 @@ static int run_loop(int port, enum oipc_rtp_codec codec)
             continue;
         }
 
-        for (;;) {
+        while (!g_stop) {
             uint8_t buf[OIPC_VIEW_RX_BUF];
             ssize_t n;
 
-            n = recv(fd, buf, sizeof buf, MSG_DONTWAIT | MSG_TRUNC);
+            n = view_recv(fd, buf, sizeof buf, MSG_DONTWAIT | MSG_TRUNC);
             if (n < 0) {
                 if (errno == EAGAIN || errno == EWOULDBLOCK) {
                     break;
@@ -212,6 +254,7 @@ static int run_loop(int port, enum oipc_rtp_codec codec)
                     continue;
                 }
                 fprintf(stderr, "oipc_view: recv: %s\n", strerror(errno));
+                exit_code = 1;
                 g_stop = 1;
                 break;
             }
@@ -229,7 +272,7 @@ static int run_loop(int port, enum oipc_rtp_codec codec)
 
     close(fd);
     view_shutdown(pipe);
-    return 0;
+    return exit_code;
 }
 
 int oipc_view_main_entry(int argc, char **argv)
@@ -239,6 +282,10 @@ int oipc_view_main_entry(int argc, char **argv)
     int opt;
 
     g_stop = 0;
+#ifdef OIPC_VIEW_TEST
+    g_test_poll_error = 0;
+    g_test_recv_error = 0;
+#endif
     optind = 0;
 
     while ((opt = getopt(argc, argv, "p:c:h")) != -1) {
