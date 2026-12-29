@@ -101,6 +101,8 @@ ofdm_rx_t *ofdm_rx_create(const ofdm_cfg_t *cfg)
         rx->cfg.mac_filter = 0;
     }
     rx->ant_sel2 = -1;
+    rx->last_mcs = OFDM_MCS_NONE;
+    rx->last_htsig_mcs = OFDM_MCS_NONE;
     return rx;
 }
 
@@ -126,6 +128,8 @@ void ofdm_rx_reset(ofdm_rx_t *rx)
     memset(rx, 0, sizeof(*rx));
     rx->cfg = saved;
     rx->ant_sel2 = -1;
+    rx->last_mcs = OFDM_MCS_NONE;
+    rx->last_htsig_mcs = OFDM_MCS_NONE;
 }
 
 void ofdm_rx_set_ant(ofdm_rx_t *rx, int ant_sel)
@@ -473,7 +477,7 @@ static int decode_burst_core(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q
     rx->last_sync_valid = 0;
     rx->last_snr_db_x10 = 0;
     rx->last_sync_n = 0;
-    rx->last_htsig_mcs = 0;
+    rx->last_htsig_mcs = OFDM_MCS_NONE;
     rx->used_pa_postdist = 0;
     const ofdm_stage_stats_t saved_stats = rx->stats;
     int32_t pre_shift_hz = (rx->have_tracked_cfo &&
@@ -484,7 +488,7 @@ static int decode_burst_core(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q
     float k_mi = 0.0f, k_mq = 0.0f, k_rms = 1.0f;
     float kappa = 2.0f;
     int have_kurtosis = 0;
-    if (rx->last_mcs == 0u || rx->last_mcs >= 3u) {
+    if (rx->last_mcs == OFDM_MCS_NONE || ofdm_mcs_is_qam(rx->last_mcs)) {
         kappa = compute_burst_kurtosis(i_raw, q_raw, n_raw, &k_mi, &k_mq, &k_rms);
         have_kurtosis = 1;
         rx->last_kurtosis = kappa;
@@ -493,7 +497,7 @@ static int decode_burst_core(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q
         rx->last_kurtosis = 2.0f;
         rx->last_pa_compressed = 0u;
     }
-    int use_pa_post = (rx->last_mcs >= 3u && rx->last_pa_compressed);
+    int use_pa_post = (ofdm_mcs_is_qam(rx->last_mcs) && rx->last_pa_compressed);
 
     ofdm_pkt_meta_t meta;
     int sync_rc = -1;
@@ -517,7 +521,7 @@ static int decode_burst_core(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q
 
         uint64_t prev_lsig_ok = rx->stats.lsig_ok;
         sync_rc = ofdm_sync_and_demod(rx, n_10m, &meta);
-        if (rx->last_htsig_mcs >= 1u && rx->last_htsig_mcs <= 4u) {
+        if (rx->last_htsig_mcs != OFDM_MCS_NONE) {
             rx->last_mcs = rx->last_htsig_mcs;
         }
 
@@ -532,13 +536,13 @@ static int decode_burst_core(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q
                 rx->cfo_miss_streak = 0;
                 rx->stats = saved_stats;
                 pre_shift_hz = total_cfo;
-                if (!have_kurtosis && rx->last_mcs >= 3u) {
+                if (!have_kurtosis && ofdm_mcs_is_qam(rx->last_mcs)) {
                     kappa = compute_burst_kurtosis(i_raw, q_raw, n_raw, &k_mi, &k_mq, &k_rms);
                     have_kurtosis = 1;
                     rx->last_kurtosis = kappa;
                     rx->last_pa_compressed = (kappa > 0.5f && kappa < 1.55f) ? 1u : 0u;
                 }
-                if (rx->last_mcs >= 3u && rx->last_pa_compressed) use_pa_post = 1;
+                if (ofdm_mcs_is_qam(rx->last_mcs) && rx->last_pa_compressed) use_pa_post = 1;
                 did_retry = 1;
                 continue;
             }
@@ -551,13 +555,13 @@ static int decode_burst_core(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q
             rx->cfo_miss_streak = 0;
             meta.cfo_hz = total_cfo;
             /* One-time bootstrap retry when Burst #0 (or an MCS transition) reveals PA-compressed 16-QAM. */
-            if (!have_kurtosis && rx->last_mcs >= 3u) {
+            if (!have_kurtosis && ofdm_mcs_is_qam(rx->last_mcs)) {
                 kappa = compute_burst_kurtosis(i_raw, q_raw, n_raw, &k_mi, &k_mq, &k_rms);
                 have_kurtosis = 1;
                 rx->last_kurtosis = kappa;
                 rx->last_pa_compressed = (kappa > 0.5f && kappa < 1.55f) ? 1u : 0u;
             }
-            if (!use_pa_post && rx->last_mcs >= 3u && rx->last_pa_compressed &&
+            if (!use_pa_post && ofdm_mcs_is_qam(rx->last_mcs) && rx->last_pa_compressed &&
                 (sync_rc != 0 || !ofdm_check_fcs32(rx->psdu, meta.psdu_len))) {
                 rx->stats = saved_stats;
                 use_pa_post = 1;
@@ -693,7 +697,7 @@ int ofdm_rx_decode_burst_div(ofdm_rx_t *rx,
      * streams (where TX distortion is ~99% correlated across antennas), let primary run
      * its H_dd + DD-CPE pass immediately; otherwise defer H_dd so weak links go straight
      * to coherent 2-ant MRC. */
-    const int defer1 = (rx->last_mcs >= 3u && rx->last_pa_compressed) ? 0 : 1;
+    const int defer1 = (ofdm_mcs_is_qam(rx->last_mcs) && rx->last_pa_compressed) ? 0 : 1;
     int rc1 = decode_burst_core(rx, i1, q1, n_raw, &m1, &fcs1, defer1);
 
     if (rc1 == 0 && fcs1) {
@@ -1001,7 +1005,7 @@ int ofdm_rx_decode_burst_div4(ofdm_rx_t *rx,
     const ofdm_stage_stats_t pre = rx->stats;
     ofdm_pkt_meta_t m1;
     int fcs1 = 0;
-    const int defer1 = (rx->last_mcs >= 3u && rx->last_pa_compressed) ? 0 : 1;
+    const int defer1 = (ofdm_mcs_is_qam(rx->last_mcs) && rx->last_pa_compressed) ? 0 : 1;
     int rc1 = decode_burst_core(rx, i1, q1, n_raw, &m1, &fcs1, defer1);
 
     if (rc1 == 0 && fcs1) {

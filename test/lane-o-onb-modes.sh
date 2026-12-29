@@ -56,6 +56,14 @@ NEED=ht_stbc start all_arrive stbc_even 3 1 --stbc --mcs 2 --bytes 110
 NEED=mrc_ok start all_arrive stbc_rescued_mcs3 8 4 --stbc --mcs 3 --snr 10
 NEED=mrc_ok start all_arrive stbc_rescued_mcs4 8 4 --stbc --mcs 4 --snr 13
 
+# MCS 0: ten milliseconds of BPSK for the largest packet
+start all_arrive mcs0 4 1 --mcs 0 --echo 0.5
+start all_arrive mcs0_4ant 4 4 --mcs 0 --echo 0.5
+start all_arrive mcs0_long_fast 2 1 --mcs 0 --bytes 4053 --ppm 40
+start all_arrive mcs0_long_slow 2 1 --mcs 0 --bytes 4053 --ppm -40
+start all_arrive mcs0_stbc 4 1 --mcs 0 --stbc --echo 0.5
+start all_arrive mcs0_stbc_4ant 4 4 --mcs 0 --stbc --echo 0.5
+
 while [ -n "$(jobs -rp)" ]; do wait -n || failed=1; done
 [ "$failed" = 0 ] || { echo "ERROR: packets were lost" >&2; exit 1; }
 echo "OK: onboard modes"

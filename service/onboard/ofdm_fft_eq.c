@@ -567,7 +567,7 @@ float ofdm_atan2f(float y, float x)
 typedef struct {
     uint8_t  is_ht;
     uint8_t  mcs_or_rate;  /* as in ofdm_pkt_meta_t */
-    uint8_t  bpsc;         /* coded bits on a tone: 2 = QPSK, 4 = 16-QAM */
+    uint8_t  bpsc;         /* coded bits on a tone: 1 = BPSK, 2 = QPSK, 4 = 16-QAM */
     uint8_t  rate;         /* ofdm_code_rate_t */
     uint8_t  stbc;
     uint16_t psdu_len;
@@ -622,7 +622,7 @@ static int parse_htsig(ofdm_rx_t *rx, const uint8_t bits[48], data_mode_t *md)
     rx->stats.ht_ldpc += ldpc;
     rx->stats.ht_sgi += sgi;
     if (stbc > 1u || ldpc || sgi) return -1;
-    if (mcs < 1u || mcs > 4u) return -1;
+    if (mcs > 4u) return -1;
     if (len < 14u || len > OFDM_MAX_PSDU_BYTES) return -1;
 
     memset(md, 0, sizeof(*md));
@@ -634,7 +634,7 @@ static int parse_htsig(ofdm_rx_t *rx, const uint8_t bits[48], data_mode_t *md)
     md->psdu_len = (uint16_t)len;
     md->tones = g_ofdm_data_idx_52;
     md->n_tones = 52u;
-    md->deint = md->bpsc == 4u ? ofdm_tbl_deint_208() : ofdm_tbl_deint_104();
+    md->deint = md->bpsc == 4u ? ofdm_tbl_deint_208() : md->bpsc == 2u ? ofdm_tbl_deint_104() : ofdm_tbl_deint_52();
     rx->last_htsig_mcs = (uint8_t)mcs;
     return 1;
 }
@@ -915,36 +915,59 @@ static inline void compute_sfo_lut(int16_t sfo_re[56], int16_t sfo_im[56],
     }
 }
 
+/* The points of a constellation, on one axis and in units of half the distance between neighbours, are the odd numbers up to
+ * this one. BPSK leaves the other axis empty. */
+static inline int highest_level(unsigned bpsc)
+{
+    return bpsc == 4u ? 3 : 1;
+}
+
+/* Mean power of the points in the same units */
+static inline int point_power(unsigned bpsc)
+{
+    return bpsc == 4u ? 10 : (int)bpsc;
+}
+
+/* Nearest point on one axis; z in those units */
+static inline int nearest_level(double z, int highest)
+{
+    int v = 2 * (int)(fabs(z) * 0.5) + 1;
+    if (v > highest) v = highest;
+    return z < 0.0 ? -v : v;
+}
+
 static void compute_hdd_from_derotated(ofdm_rx_t *rx, size_t actual_syms,
                                        size_t n_data_tones,
                                        int16_t h_cur_re[56], int16_t h_cur_im[56],
-                                       int qam16)
+                                       unsigned bpsc)
 {
     int32_t h_acc_re[56] __attribute__((aligned(16)));
     int32_t h_acc_im[56] __attribute__((aligned(16)));
     memset(h_acc_re, 0, sizeof(h_acc_re));
     memset(h_acc_im, 0, sizeof(h_acc_im));
 
-    if (qam16) {
-        /* 2-iteration joint 52-tone DD-CPE + exact LS 16-QAM channel update.
-         * Ideal levels: {-3,-1,+1,+3}/sqrt(10). Exact normal equation:
-         *   H_new[i] = (40*H_init[i] + sum(Y*conj(s)) * sqrt(10)) / (40 + sum(sr^2+si^2))
-         * Anchor weight 40 = 4 symbols * E[sr^2 + si^2 = 10]. */
+    if (bpsc != 2u) {
+        /* 2-iteration joint 52-tone DD-CPE + exact LS channel update from the nearest points s, k2 = E[|s|^2]:
+         *   H_new[i] = (4*k2*H_init[i] + sum(Y*conj(s)) * sqrt(k2)) / (4*k2 + sum(|s|^2))
+         * The estimate from the training symbols counts as 4 data symbols. */
+        const int top = highest_level(bpsc);
+        const int64_t k2 = point_power(bpsc);
+        const double k = sqrt((double)k2);
+        const int64_t k_q15 = llrint(k * 32768.0);
         const int16_t *sin_lut = ofdm_tbl_sin_q15();
         const int16_t *cos_lut = ofdm_tbl_cos_q15();
         const float rad_to_lut = (float)OFDM_TRIG_LUT_N / (float)(2.0 * M_PI);
-        const double inv_s10_2 = 0.6324555320336759; /* 2/sqrt(10) */
 
         int16_t h_init_re[56], h_init_im[56];
         memcpy(h_init_re, h_cur_re, sizeof(h_init_re));
         memcpy(h_init_im, h_cur_im, sizeof(h_init_im));
 
         for (int it = 0; it < 2; it++) {
-            double thr[56];
+            double to_units[56];
             for (size_t i = 0; i < n_data_tones; i++) {
                 double h2 = (double)h_cur_re[i] * h_cur_re[i] +
                             (double)h_cur_im[i] * h_cur_im[i];
-                thr[i] = h2 * inv_s10_2;
+                to_units[i] = h2 > 0.0 ? k / h2 : 0.0;
             }
             /* 1) Refine per-symbol CPE using all 52 data tones (13x less noise than 4 pilots). */
             for (size_t m = 0; m < actual_syms; m++) {
@@ -954,10 +977,8 @@ static void compute_hdd_from_derotated(ofdm_rx_t *rx, size_t actual_syms,
                     int64_t hr = h_cur_re[i], hi = h_cur_im[i];
                     double zr = (double)((int64_t)yr * hr + (int64_t)yi * hi);
                     double zi = (double)((int64_t)yi * hr - (int64_t)yr * hi);
-                    double sr = (zr >= 0.0) ? 1.0 : -1.0;
-                    double si = (zi >= 0.0) ? 1.0 : -1.0;
-                    if (fabs(zr) > thr[i]) sr *= 3.0;
-                    if (fabs(zi) > thr[i]) si *= 3.0;
+                    const double sr = nearest_level(zr * to_units[i], top);
+                    const double si = bpsc == 1u ? 0.0 : nearest_level(zi * to_units[i], top);
                     c_re += zr * sr + zi * si;
                     c_im += zi * sr - zr * si;
                 }
@@ -985,21 +1006,19 @@ static void compute_hdd_from_derotated(ofdm_rx_t *rx, size_t actual_syms,
                     int64_t hr = h_cur_re[i], hi = h_cur_im[i];
                     double zr = (double)((int64_t)yr * hr + (int64_t)yi * hi);
                     double zi = (double)((int64_t)yi * hr - (int64_t)yr * hi);
-                    int32_t sr = (zr >= 0.0) ? 1 : -1;
-                    int32_t si = (zi >= 0.0) ? 1 : -1;
-                    if (fabs(zr) > thr[i]) sr *= 3;
-                    if (fabs(zi) > thr[i]) si *= 3;
+                    const int32_t sr = nearest_level(zr * to_units[i], top);
+                    const int32_t si = bpsc == 1u ? 0 : nearest_level(zi * to_units[i], top);
                     acc_r[i] += (int64_t)sr * yr + (int64_t)si * yi;
                     acc_i[i] += (int64_t)sr * yi - (int64_t)si * yr;
                     x2_acc[i] += (int64_t)(sr * sr + si * si);
                 }
             }
             for (size_t i = 0; i < n_data_tones; i++) {
-                int64_t ddr = (acc_r[i] * 103622LL + 16384LL) >> 15; /* * sqrt(10) */
-                int64_t ddi = (acc_i[i] * 103622LL + 16384LL) >> 15;
-                int64_t denom = 40LL + x2_acc[i];
-                int64_t nr = ((int64_t)h_init_re[i] * 40LL + ddr) / denom;
-                int64_t ni = ((int64_t)h_init_im[i] * 40LL + ddi) / denom;
+                int64_t ddr = (acc_r[i] * k_q15 + 16384LL) >> 15;
+                int64_t ddi = (acc_i[i] * k_q15 + 16384LL) >> 15;
+                int64_t denom = 4 * k2 + x2_acc[i];
+                int64_t nr = ((int64_t)h_init_re[i] * 4 * k2 + ddr) / denom;
+                int64_t ni = ((int64_t)h_init_im[i] * 4 * k2 + ddi) / denom;
                 h_cur_re[i] = q15_sat((int32_t)nr);
                 h_cur_im[i] = q15_sat((int32_t)ni);
             }
@@ -1172,7 +1191,7 @@ static size_t eq_llr_deint_pass(ofdm_rx_t *rx, size_t actual_syms,
         }
 
         int8_t sym_raw[224] __attribute__((aligned(16)));
-        if (!qam16) {
+        if (!qam16) { /* BPSK takes the real parts of what QPSK would be */
 #if defined(__ARM_FEATURE_QRDMX) && defined(__ARM_NEON)
             const int16x8_t vc0 = vdupq_n_s16(c0);
             const int16x8_t vs0 = vdupq_n_s16(s0);
@@ -1627,21 +1646,13 @@ static void stbc_combine(ofdm_rx_t *rx, size_t n_syms, const stbc_ant_t *ant, ui
 #endif
 }
 
-/* Nearest point of the constellation on one axis, as an odd number: z in units of half the distance between points */
-static inline int nearest_level(double z, int highest)
-{
-    int v = 2 * (int)(fabs(z) * 0.5) + 1;
-    if (v > highest) v = highest;
-    return z < 0.0 ? -v : v;
-}
-
 /* Channel from the decisions on the combined symbols. The estimate from the training symbols counts as two data symbols,
  * which is how much noise it carries. */
 static void stbc_refine(const ofdm_rx_t *rx, size_t n_syms, const data_mode_t *md, stbc_ant_t *ant, uint8_t n_ants,
                         const int16_t h_eff[56])
 {
-    const int highest = md->bpsc == 2u ? 1 : 3;
-    const double k2 = md->bpsc == 2u ? 2.0 : 10.0, k = sqrt(k2); /* mean power of the points in those units */
+    const int top = highest_level(md->bpsc), one_axis = md->bpsc == 1u;
+    const double k2 = point_power(md->bpsc), k = sqrt(k2);
     for (size_t i = 0; i < md->n_tones; i++) {
         if (h_eff[i] <= 0) continue;
         const double unit = k / (double)h_eff[i];
@@ -1653,10 +1664,10 @@ static void stbc_refine(const ofdm_rx_t *rx, size_t n_syms, const data_mode_t *m
             sum[a][3] = 2.0 * k * ant[a].h2_im[i];
         }
         for (size_t m = 0; m + 2u <= n_syms; m += 2u) {
-            const int pr = nearest_level(rx->sym_re[m][i] * unit, highest);
-            const int pi = nearest_level(rx->sym_im[m][i] * unit, highest);
-            const int qr = nearest_level(rx->sym_re[m + 1u][i] * unit, highest);
-            const int qi = nearest_level(rx->sym_im[m + 1u][i] * unit, highest);
+            const int pr = nearest_level(rx->sym_re[m][i] * unit, top);
+            const int pi = one_axis ? 0 : nearest_level(rx->sym_im[m][i] * unit, top);
+            const int qr = nearest_level(rx->sym_re[m + 1u][i] * unit, top);
+            const int qi = one_axis ? 0 : nearest_level(rx->sym_im[m + 1u][i] * unit, top);
             power += (double)(pr * pr + pi * pi + qr * qr + qi * qi);
             for (uint8_t a = 0; a < n_ants; a++) {
                 const int32_t ar = rx->mrc_fft_re[a][m][i], ai = rx->mrc_fft_im[a][m][i];
@@ -2235,7 +2246,7 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
     if (result != PAYLOAD_GOOD && actual_syms >= 8u && hdd_wanted(rx)) {
         rx->stats.hdd_retries++;
         uint64_t t_eq2 = ofdm_now_ns();
-        compute_hdd_from_derotated(rx, actual_syms, n_data_tones, h_cur_re, h_cur_im, qam16);
+        compute_hdd_from_derotated(rx, actual_syms, n_data_tones, h_cur_re, h_cur_im, md.bpsc);
         llr_pos = eq_llr_deint_pass(rx, actual_syms, &md, h_cur_re, h_cur_im, k_arr,
                                     th1_a, th1_b, mid_m, skip_sfo, 0);
         rx->stats.ns_fft_eq += ofdm_now_ns() - t_eq2;
@@ -2719,7 +2730,7 @@ static int mrc_hdd_refine(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
                           int32_t w_q[OFDM_MRC_MAX_ANTS], double *llr_gain,
                           size_t actual_syms, size_t n_data_tones, const int8_t *data_idx,
                           const int8_t k_arr[56], float th1_a, float th1_b, float mid_m,
-                          int skip_sfo, int qam16)
+                          int skip_sfo, unsigned bpsc)
 {
     int64_t acc_re[OFDM_MRC_MAX_ANTS][56];
     int64_t acc_im[OFDM_MRC_MAX_ANTS][56];
@@ -2727,8 +2738,12 @@ static int mrc_hdd_refine(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
     memset(acc_re, 0, sizeof(acc_re));
     memset(acc_im, 0, sizeof(acc_im));
     memset(x2_acc, 0, sizeof(x2_acc));
-    const double boundary16 = 0.6324555320336759; /* 2/sqrt(10) of per-tone combined power */
-    const int64_t dd_scale = qam16 ? 103622LL : 23170LL; /* sqrt(10) vs 1/sqrt(2), Q15 */
+    const int top = highest_level(bpsc);
+    const int64_t k2 = point_power(bpsc);
+    const double k = sqrt((double)k2);
+    const int64_t k_q15 = llrint(k * 32768.0);
+    double to_units[56];
+    for (size_t i = 0; i < 56u; i++) to_units[i] = rx->mrc_tone_p[i] > 0.0 ? k / rx->mrc_tone_p[i] : 0.0;
 
     const int16_t *sin_lut = ofdm_tbl_sin_q15();
     const int16_t *cos_lut = ofdm_tbl_cos_q15();
@@ -2750,23 +2765,16 @@ static int mrc_hdd_refine(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
         int16_t c0 = cos_lut[cidx];
         int16_t s0 = sin_lut[cidx];
 
+        int32_t lev_r[56], lev_i[56];
+        for (size_t i = 0; i < n_data_tones; i++) {
+            lev_r[i] = nearest_level((double)rx->mrc_re[m][i] * to_units[i], top);
+            lev_i[i] = bpsc == 1u ? 0 : nearest_level((double)rx->mrc_im[m][i] * to_units[i], top);
+            x2_acc[i] += (int64_t)(lev_r[i] * lev_r[i] + lev_i[i] * lev_i[i]);
+        }
         for (uint8_t a = 0; a < n_ants; a++) {
             if (w_q[a] == 0) continue;
             for (size_t i = 0; i < n_data_tones; i++) {
-                int32_t sr, si;
-                if (!qam16) {
-                    sr = rx->mrc_re[m][i] >= 0 ? 1 : -1;
-                    si = rx->mrc_im[m][i] >= 0 ? 1 : -1;
-                } else {
-                    /* 16-QAM hard slicer: {-3,-1,+1,+3} with per-tone boundary |Z| = 2*p_tone/sqrt(10). */
-                    int64_t zr = rx->mrc_re[m][i], zi = rx->mrc_im[m][i];
-                    double thr = boundary16 * ((i < 56u) ? rx->mrc_tone_p[i] : 0.0);
-                    sr = (zr >= 0) ? 1 : -1;
-                    si = (zi >= 0) ? 1 : -1;
-                    if ((double)(zr >= 0 ? zr : -zr) > thr) sr *= 3;
-                    if ((double)(zi >= 0 ? zi : -zi) > thr) si *= 3;
-                    if (a == 0u) x2_acc[i] += (int64_t)(sr * sr + si * si);
-                }
+                const int32_t sr = lev_r[i], si = lev_i[i];
                 int32_t yr = q15_mul(rx->mrc_fft_re[a][m][i], c0) - q15_mul(rx->mrc_fft_im[a][m][i], s0);
                 int32_t yi = q15_mul(rx->mrc_fft_re[a][m][i], s0) + q15_mul(rx->mrc_fft_im[a][m][i], c0);
                 if (!skip_sfo) {
@@ -2785,22 +2793,14 @@ static int mrc_hdd_refine(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
         }
     }
 
-    const int64_t denom_qpsk = (int64_t)(4u + actual_syms);
     for (uint8_t a = 0; a < n_ants; a++) {
         if (w_q[a] == 0) continue;
         for (size_t i = 0; i < n_data_tones; i++) {
             int b = data_idx[i];
-            int64_t ddr = (acc_re[a][i] * dd_scale + 16384LL) >> 15;
-            int64_t ddi = (acc_im[a][i] * dd_scale + 16384LL) >> 15;
-            int64_t nr, ni;
-            if (qam16) {
-                int64_t d16 = 40LL + (x2_acc[i] > 0 ? x2_acc[i] : (int64_t)actual_syms * 10LL);
-                nr = ((int64_t)h_re_a[a][b] * 40LL + ddr) / d16;
-                ni = ((int64_t)h_im_a[a][b] * 40LL + ddi) / d16;
-            } else {
-                nr = ((int64_t)h_re_a[a][b] * 4LL + ddr) / denom_qpsk;
-                ni = ((int64_t)h_im_a[a][b] * 4LL + ddi) / denom_qpsk;
-            }
+            /* The estimate from the training symbols counts as 4 data symbols, as in the one-antenna path. */
+            const int64_t denom = 4 * k2 + x2_acc[i];
+            int64_t nr = ((int64_t)h_re_a[a][b] * 4 * k2 + ((acc_re[a][i] * k_q15 + 16384LL) >> 15)) / denom;
+            int64_t ni = ((int64_t)h_im_a[a][b] * 4 * k2 + ((acc_im[a][i] * k_q15 + 16384LL) >> 15)) / denom;
             if (nr > 32767) nr = 32767; else if (nr < -32767) nr = -32767;
             if (ni > 32767) ni = 32767; else if (ni < -32767) ni = -32767;
             h_re_a[a][b] = (int16_t)nr;
@@ -3289,7 +3289,7 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
             const int hrc = mrc_hdd_refine(rx, sigs, h_re_a, h_im_a, sigma2, n_ants,
                                            hs_re, hs_im, w_q, &llr_gain2,
                                            actual_syms, n_data_tones, data_idx, k_arr,
-                                           th1_a, th1_b, mid_m, skip_sfo, qam16);
+                                           th1_a, th1_b, mid_m, skip_sfo, md.bpsc);
             if (hrc == 0) {
                 llr_pos = mrc_llr_pass(rx, actual_syms, &md, k_arr, th1_a, th1_b, mid_m, skip_sfo, llr_gain2, 0);
             }

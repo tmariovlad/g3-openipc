@@ -30,6 +30,14 @@ struct ofdm_ant_shared {
 
 #define OFDM_MAX_DATA_SYMS      1264u   /* 4096 bytes at MCS 0 and the padding of two symbols */
 
+#define OFDM_MCS_NONE           0xFFu
+
+/* 16-QAM and up: more than one level on an axis */
+static inline int ofdm_mcs_is_qam(uint8_t mcs)
+{
+    return mcs != OFDM_MCS_NONE && mcs >= 3u;
+}
+
 /* Fixed pre-allocated workspace inside ofdm_rx (zero per-packet malloc/free). */
 struct ofdm_rx {
     ofdm_cfg_t         cfg;
@@ -76,8 +84,8 @@ struct ofdm_rx {
     int32_t  last_cfo_hz;
     int32_t  last_pre_shift_hz;
     int32_t  last_snr_db_x10;   /* post-equalization SNR estimate (tenths of dB) */
-    uint8_t  last_mcs;          /* last decoded HT-SIG MCS (1..4) */
-    uint8_t  last_htsig_mcs;    /* HT-SIG MCS decoded in current burst (0 if none) */
+    uint8_t  last_mcs;          /* last decoded HT-SIG MCS, OFDM_MCS_NONE before the first */
+    uint8_t  last_htsig_mcs;    /* HT-SIG MCS decoded in current burst (OFDM_MCS_NONE if none) */
     uint8_t  last_pa_compressed;/* 1 if interior burst kurtosis < 1.55 (PA saturation) */
     uint8_t  used_pa_postdist;  /* 1 if current burst ran through PA post-distorter */
     float    last_kurtosis;     /* measured 4th-moment kurtosis E[|z|^4]/E[|z|^2]^2 */
@@ -172,6 +180,7 @@ const int16_t *ofdm_tbl_lltf_td_re_s16(void);
 const int16_t *ofdm_tbl_lltf_td_im_s16(void);
 const uint8_t *ofdm_tbl_deint_48(void);
 const uint8_t *ofdm_tbl_deint_96(void);
+const uint8_t *ofdm_tbl_deint_52(void);  /* positions of the real parts among 52 pairs */
 const uint8_t *ofdm_tbl_deint_104(void);
 const uint8_t *ofdm_tbl_deint_208(void);
 const int16_t *ofdm_tbl_sin_q15(void);
