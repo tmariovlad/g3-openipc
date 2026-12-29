@@ -36,7 +36,7 @@ extern "C" {
 #define OFDM_MAX_CODED_BITS     34000u
 #define OFDM_MAX_INFO_BITS      18000u
 
-/* 802.11a L-SIG 4-bit RATE for 18 Mbps QPSK 3/4; legacy 10 MHz demod accepts this only. */
+/* 802.11a L-SIG 4-bit RATE for QPSK 3/4 (9 Mbps at 10 MHz, 18 Mbps at 20 MHz); legacy 10 MHz demod accepts this only. */
 #define OFDM_LSIG_RATE_QPSK_34  0x0Eu
 
 typedef enum {

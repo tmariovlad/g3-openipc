@@ -24,7 +24,8 @@ commit `6511e516c225375950d3e0d9d5ceb6f2df4fd497`
 - **Delivery limits:** not every decoded frame reaches `read()` or the callback.
   HT MCS outside 1–4 and PSDUs longer than 2048 bytes are rejected in the OFDM
   decoder. Legacy 802.11a 10 MHz is demodulated only as 48-tone QPSK 3/4 (L-SIG
-  rate `0x0E`, 18 Mbps); other legacy L-SIG rates are rejected before data
+  rate `0x0E`, 9 Mbps at 10 MHz; the same rate code is 18 Mbps at 20 MHz);
+  other legacy L-SIG rates are rejected before data
   demodulation (BPSK, QPSK 1/2, 16-QAM, and 64-QAM will not deliver). On the
   goggles, bursts are dropped when the 48-slot burst queue is
   full (real-time path). After decode, bursts that arrive too late for the
