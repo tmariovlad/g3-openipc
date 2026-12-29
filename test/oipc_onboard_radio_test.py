@@ -22,6 +22,15 @@ FIRST_10 = "4f444a490f000000400000000f0000007e0f0000ac040000"
 MORE_10 = "4f444a490f000000400000000f0000007e0f0000ae040000"
 LAST_10 = "4f444a490f000000010000000f0000007e0f0000aa040000"
 
+HOOK_PROTO = 0x4F490001
+PING = struct.pack("<6I", HOOK_MAGIC, 1, 0, 0, 0, 0).hex()
+F_CONTINUE = 0x2
+F_KEEP = 0x4
+F_NCO_500K = 0x20000000
+# One antenna, 30.72 MS/s, 8 + 8 bits, wide filters, the O4 search held.
+FLAGS_20 = 0x10200529
+SAMPLES_20 = 15864
+
 
 def stream_request(frames: int, antennas: int, samples: int, flags: int) -> str:
     return struct.pack("<6I", HOOK_MAGIC, CMD_STREAM, frames, antennas, samples, flags).hex()
@@ -40,6 +49,9 @@ class Run:
         self.analog_hook = self.mods / "analog/assets/radio_hook.bin"
         self.analog_hook.parent.mkdir(parents=True)
         self.analog_hook.write_bytes(bytes(4096))
+        self.own_hook = self.mods / "openipc/assets/openipc_radio_hook.bin"
+        self.own_hook.parent.mkdir(parents=True)
+        self.own_hook.write_bytes(bytes(4096))
         self.analog = self.root / "analog"
         self.analog.mkdir()
         run = self.root / "run"
@@ -47,6 +59,8 @@ class Run:
         (run / "analog").mkdir()
         (run / "analog/status").write_text(f"pid={os.getpid()}\n")
         self.width = width
+        if width == 20:
+            env.setdefault("ping", HOOK_PROTO)
         self.env = dict(os.environ, FALCON_ANALOG_DIR=str(self.analog), TG_RUN_ROOT=str(run),
                         TG_RUN_DIR=str(run / "openipc"), OIPC_FAKE_RADIO_LOG=str(self.log_path))
         self.env.update({"OIPC_FAKE_RADIO_" + k.upper(): str(v) for k, v in env.items()})
@@ -164,9 +178,166 @@ def test_10_missing_hook(binary: Path, tmp: str) -> None:
     assert run.log() == [], run.log()
 
 
+def requests_20(antenna: int = 2, nco: bool = False) -> tuple[str, str, str]:
+    """The first request, the one that continues and the one that ends the stream."""
+    flags = FLAGS_20 | (F_NCO_500K if nco else 0)
+    mask = 1 << antenna
+    return (stream_request(48, mask, SAMPLES_20, flags | F_KEEP),
+            stream_request(48, mask, SAMPLES_20, flags | F_KEEP | F_CONTINUE),
+            stream_request(1, mask, SAMPLES_20, flags | F_CONTINUE))
+
+
+def loaded_20(run: Run) -> list[str]:
+    return [f"load {run.own_hook}", "open", f"bulk {PING}"]
+
+
+def test_20_requests(binary: Path, tmp: str) -> None:
+    run = Run(binary, tmp, 20)
+    run.env["FALCON_RADIO_HOOK_PATH"] = str(run.analog_hook)  # names the Analog mod's program: not for this stream
+    run.start().wait_outs(8)
+    assert run.end(stop=True) == 0, run.err
+    check_requests(run.outs(), *requests_20())
+    assert steps(run) == loaded_20(run) + ["tune 5745 MHz -5 dB", "put back 0"], steps(run)
+    assert run.stat("usb_lost") == 0 and run.stat("ant") == 2 and run.stat("agc") == 0, run.err
+
+
+def test_20_choices(binary: Path, tmp: str) -> None:
+    """The antenna, the radio's 500 kHz shift and the gain can be set for a test on the bench."""
+    run = Run(binary, tmp, 20)
+    run.env.update(FALCON_SDR_ANT="1", OIPC_ONBOARD_NCO="1", FALCON_GAIN_DB="12")
+    run.start().wait_outs(4)
+    assert run.end(stop=True) == 0, run.err
+    check_requests(run.outs(), *requests_20(antenna=1, nco=True))
+    assert "tune 5745 MHz 12 dB" in steps(run), steps(run)
+    assert "antenna 1, 500 kHz shift on, gain 12 dB fixed" in run.err, run.err
+
+
+def test_20_wrong_program(binary: Path, tmp: str) -> None:
+    for answer in (0x4F490002, 0x4F440001, 0):
+        run = Run(binary, tmp, 20, ping=answer)
+        assert run.start().end() == 1, run.err
+        assert f"answers 0x{answer:08x}" in run.err, run.err
+        assert run.log() == loaded_20(run) + ["put back 0"], run.log()
+
+
+def test_20_missing_hook(binary: Path, tmp: str) -> None:
+    run = Run(binary, tmp, 20)
+    run.own_hook.unlink()
+    assert run.start().end() == 1
+    assert "openipc_radio_hook.bin" in run.err and "analog mod missing" not in run.err, run.err
+    assert run.log() == [], run.log()
+
+
+def test_20_guards(binary: Path, tmp: str) -> None:
+    """What keeps the 10 MHz receiver away from the radio does so at 20 MHz too."""
+    for why, message in (("flying", "O4 aircraft armed"), ("no analog", "Analog FPV mod must be on"),
+                         ("size", "hook size out of bounds")):
+        for width in (10, 20):
+            run = Run(binary, tmp, width)
+            if why == "flying":
+                (run.analog / "flying").touch()
+            elif why == "no analog":
+                (run.root / "run/analog/status").unlink()
+            else:
+                (run.own_hook if width == 20 else run.analog_hook).write_bytes(bytes(0x6001))
+            assert run.start().end() == 1
+            assert message in run.err, run.err
+            assert run.log() == [], run.log()
+
+
+def test_20_wrong_format(binary: Path, tmp: str) -> None:
+    run = Run(binary, tmp, 20, fault="format").start()
+    assert run.end() == 1
+    assert "does not send 8-bit samples at 30.72 MS/s (format 6)" in run.err, run.err
+    assert run.outs().count(requests_20()[0]) == 1, "asked again for what this program does not have"
+    assert steps(run)[-1] == "put back 0", steps(run)
+
+
+def test_20_faults(binary: Path, tmp: str) -> None:
+    for fault in ("refused", "length", "magic", "count", "short", "stall"):
+        expect_stream_failure(Run(binary, tmp, 20, fault=fault), requests_20()[0])
+    expect_stream_failure(Run(binary, tmp, 20, shifts="9"), requests_20()[0])
+
+
+def test_20_lost(binary: Path, tmp: str) -> None:
+    run = Run(binary, tmp, 20, fault="lost").start()
+    run.wait_outs(6)
+    assert run.end(stop=True) == 0, run.err
+    assert run.stat("usb_lost") >= 1000 and run.stat("usb_lost") % 1000 == 0, run.err
+
+
+def test_20_gain(binary: Path, tmp: str) -> None:
+    """With the gain control on, the level is the one before packing: a frame that names full scale and whose small
+    shift hides it still turns the gain down. Off, the gain stays."""
+    run = Run(binary, tmp, 20, peak=127, shifts="3", level=32767, us=100)
+    run.env["FALCON_SDR_AGC"] = "1"
+    check_gain(run.start(), requests_20()[1])
+    run = Run(binary, tmp, 20, peak=127, us=100).start()
+    run.wait_outs(40)
+    assert run.end(stop=True) == 0, run.err
+    check_requests(run.outs(), *requests_20())
+
+
+def capture(name: str) -> Path:
+    return Path(sys.argv[2]) / name
+
+
+def decoded(run: Run) -> int:
+    """Good packets, once the whole capture went through."""
+    samples = Path(run.env["OIPC_FAKE_RADIO_IQ"]).stat().st_size // (2 if run.width == 20 else 8)
+    chunk = 48 * SAMPLES_20 if run.width == 20 else 64 * 3966
+    run.start().wait_outs(samples // chunk + 4)
+    assert run.end(stop=True) == 0, run.err
+    return run.stat("fcs_ok")
+
+
+PACKETS = 40
+
+
+def test_10_decodes(binary: Path, tmp: str) -> None:
+    run = Run(binary, tmp, 10, iq=capture("mcs2.four"), us=700)
+    assert decoded(run) == PACKETS, run.err
+
+
+def test_20_decodes(binary: Path, tmp: str) -> None:
+    """HT20 at 30.72 MS/s has the samples of half-clocked HT10 at 15.36 MS/s, with every frequency twice as high."""
+    names = ("mcs1", "mcs2", "mcs3", "mcs4", "centred", "up", "down", "up_far", "down_far")
+    runs = [Run(binary, tmp, 20, iq=capture(name + ".one"), us=1500) for name in names]
+    with ThreadPoolExecutor(3) as pool:
+        for name, run, good in zip(names, runs, pool.map(decoded, runs)):
+            assert good == PACKETS, f"{name}: {run.err}"
+            assert run.stat("ant") == 2, "packets are told to come from another antenna"
+
+
+def test_20_shift_changes(binary: Path, tmp: str) -> None:
+    """The radio picks a packing shift per frame; within a packet the level must not jump."""
+    run = Run(binary, tmp, 20, iq=capture("low.one"), us=1500, shifts="8 6")
+    assert decoded(run) == PACKETS, run.err
+
+
+def test_20_switched_off(binary: Path, tmp: str) -> None:
+    """The build for a decoder without 20 MHz says so before it touches the radio; 10 MHz is as ever."""
+    binary = Path(sys.argv[3])
+    run = Run(binary, tmp, 20)
+    assert run.start().end() == 2
+    assert "this build cannot decode 20 MHz yet" in run.err, run.err
+    assert run.log() == [], run.log()
+    run = Run(binary, tmp, 10).start()
+    run.wait_outs(4)
+    assert run.end(stop=True) == 0, run.err
+    check_requests(run.outs(), FIRST_10, MORE_10, LAST_10)
+
+
+def test_20_recovers(binary: Path, tmp: str) -> None:
+    """One failed stream costs its samples only."""
+    run = Run(binary, tmp, 20, iq=capture("mcs2.one"), us=1500, fault="magic", faulty=1)
+    assert decoded(run) > PACKETS // 3, run.err
+    assert run.outs().count(requests_20()[0]) == 2, run.outs()
+
+
 def main() -> int:
     binary = Path(sys.argv[1])
-    only = sys.argv[2:]
+    only = sys.argv[4:]
     tests = {n: f for n, f in globals().items() if n.startswith("test_") and (not only or n in only)}
     bad = 0
     with tempfile.TemporaryDirectory(dir=binary.parent) as tmp, ThreadPoolExecutor(6) as pool:

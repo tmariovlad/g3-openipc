@@ -876,6 +876,11 @@ int iqcap_radio_open_hooked(int *ep_in, int *ep_out, const volatile sig_atomic_t
     return fd;
 }
 
+int iqcap_radio_ping(int fd, int ep_in, int ep_out, uint32_t *proto)
+{
+    return hook_cmd(fd, ep_in, ep_out, CMD_PING, 0, proto);
+}
+
 int iqcap_radio_park_and_tune(int fd, int ep_in, int ep_out, uint32_t freq_mhz, int gain_db,
                               const volatile sig_atomic_t *stop, char *errbuf, size_t errlen)
 {
@@ -1055,6 +1060,11 @@ int  iqcap_radio_load_unmodified(const char *hook_path, const volatile sig_atomi
 int  iqcap_radio_open_hooked(int *ep_in, int *ep_out, const volatile sig_atomic_t *stop)
 {
     (void)ep_in; (void)ep_out; (void)stop;
+    return -1;
+}
+int  iqcap_radio_ping(int fd, int ep_in, int ep_out, uint32_t *proto)
+{
+    (void)fd; (void)ep_in; (void)ep_out; (void)proto;
     return -1;
 }
 int  iqcap_radio_park_and_tune(int fd, int ep_in, int ep_out, uint32_t freq_mhz, int gain_db,

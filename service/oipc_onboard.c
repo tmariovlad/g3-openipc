@@ -10,6 +10,11 @@
 #include <string.h>
 #include <unistd.h>
 
+/* Whether the decoder takes 20 MHz: HT20 at 30.72 MS/s. 0 refuses --width 20 before the radio is touched. */
+#ifndef OIPC_ONBOARD_20MHZ
+#define OIPC_ONBOARD_20MHZ 1
+#endif
+
 typedef struct {
     oipc_onboard_fwd *fwd;
     uint32_t channel_id;
@@ -78,7 +83,7 @@ static void usage(const char *prog)
 {
     const char *name = (prog != NULL && prog[0] != '\0') ? prog : "oipc_onboard";
     fprintf(stderr,
-            "usage: %s --channel-id HEX --wifi-channel N --width 10 --udp-port PORT\n"
+            "usage: %s --channel-id HEX --wifi-channel N --width 10|20 --udp-port PORT\n"
             "       [--iq-file PATH]\n"
             "  wifi-channel must map to Sparrow2 Band-4 (5470..5969 MHz, e.g. channels 94..193).\n",
             name);
@@ -140,8 +145,12 @@ int main(int argc, char **argv)
         fprintf(stderr, "oipc_onboard: invalid --udp-port\n");
         return 2;
     }
-    if (width_mhz != 10) {
-        fprintf(stderr, "oipc_onboard: onboard radio is 10 MHz only (--width %d)\n", width_mhz);
+    if (strcmp(width_str, "10") != 0 && strcmp(width_str, "20") != 0) {
+        fprintf(stderr, "oipc_onboard: onboard radio is 10 or 20 MHz only (--width %s)\n", width_str);
+        return 2;
+    }
+    if (width_mhz == 20 && !OIPC_ONBOARD_20MHZ) {
+        fprintf(stderr, "oipc_onboard: this build cannot decode 20 MHz yet\n");
         return 2;
     }
     if (!onboard_wifi_channel_ok(wifi_channel)) {
@@ -172,7 +181,7 @@ int main(int argc, char **argv)
     memset(&opts, 0, sizeof(opts));
     opts.source = iq_file;
     opts.channel = wifi_channel;
-    opts.bw_mhz = 10;
+    opts.bw_mhz = width_mhz;
     opts.onboard_frame_cb = on_frame;
     opts.onboard_frame_user = &run;
     opts.stop = &g_stop;

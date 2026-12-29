@@ -41,6 +41,8 @@
 #include <unistd.h>
 
 #ifdef __ANDROID__
+#include "oipc_radio_hook.h"
+
 #include <dirent.h>
 #include <linux/usbdevice_fs.h>
 #include <poll.h>
@@ -67,6 +69,8 @@
 #define SP2_GUARD_TIER2_DEPTH 32u
 #define SP2_LAT_RING          256u
 #define SP2_DEFAULT_GAIN_DB   (-5)
+/* At 20 MHz the radio sends one antenna. 2 is the one its program prefers and OpenOFDM's recorder falls back to. */
+#define SP2_ONE_ANT_DEFAULT   2
 #define SP2_ANT_HEALTHY_RATE  50.0
 #define SP2_ANT_HEALTHY_RATIO 0.50
 #define SP2_ANT_LOSS_RATE     20.0
@@ -242,6 +246,9 @@ typedef struct {
     int th_workers_started;
 
 #ifdef __ANDROID__
+    const struct sp2_stream *stream;
+    uint32_t stream_flags;
+    int one_ant;                /* the antenna a one-antenna stream has, -1 when all four come */
     char analog_dir[256];
     char run_root[256];
     char hook_path[512];
@@ -532,8 +539,11 @@ static void sp2_on_burst_common(sp2_ctx_t *s,
 static void sp2_on_burst(const int8_t *i_raw, const int8_t *q_raw,
                          size_t n_raw, uint8_t ant_used, void *user)
 {
-    sp2_on_burst_common((sp2_ctx_t *)user, i_raw, q_raw, NULL, NULL, NULL,
-                        n_raw, ant_used, 0xFFu);
+    sp2_ctx_t *s = (sp2_ctx_t *)user;
+#ifdef __ANDROID__
+    if (s->one_ant >= 0) ant_used = (uint8_t)s->one_ant;    /* the squelch counts it as the first */
+#endif
+    sp2_on_burst_common(s, i_raw, q_raw, NULL, NULL, NULL, n_raw, ant_used, 0xFFu);
 }
 
 static void sp2_on_burst2(const int8_t *i1, const int8_t *q1,
@@ -787,20 +797,24 @@ static void sp2_squelch_flush(sp2_ctx_t *s, ofdm_rx_t *sq_rx, uint8_t fmt)
 #ifdef __ANDROID__
 
 #define SP2_URBS            128
-#define SP2_CHUNK_FRAMES    64u
 #define SP2_RADIO_FRAME_MAX 32768u
 #define SP2_HOOK_MAGIC      0x494a444fu
 #define SP2_IQP_MAGIC       0x31505149u
 #define SP2_IQP_STATS_MAGIC 0x53505149u
 #define SP2_IQP_FMT_IQ8X4   4u
+#define SP2_IQP_FMT_IQ88    12u
 #define SP2_IQP_FMT_MASK    0x0fu
+#define SP2_IQP_F_IQ88      0x0001u      /* with OFDM30: 8 bits instead of 4 */
 #define SP2_IQP_F_CONTINUE  0x0002u
 #define SP2_IQP_F_KEEP      0x0004u
 #define SP2_IQP_F_CACHED    0x0008u
 #define SP2_IQP_F_HOLD      0x0020u
 #define SP2_IQP_F_FOUR      0x0080u
 #define SP2_IQP_F_BW(c)     (((uint32_t)(c) & 15u) << 8)
-#define SP2_IQP_F_STRIDE(w) (((uint32_t)(w) & 15u) << 12)
+#define SP2_IQP_F_OFDM30    0x00200000u  /* one antenna's 30.72 MS/s as they are */
+#define SP2_IQP_F_WIDE_RF   0x10000000u  /* filters of +/-16.5 MHz instead of about +/-9.5 MHz */
+#define SP2_IQP_F_NCO_500K  0x20000000u
+#define SP2_IQP_SHIFT_FULL  8u           /* the packing shift that keeps the top 8 bits of a 16-bit sample */
 #define SP2_STATUS_N(st)    ((st) & 0xffffu)
 #define SP2_STATUS_FMT(st)  (((st) >> 16) & 0xffu)
 #define SP2_CMD_STREAM      15u
@@ -822,6 +836,29 @@ struct sp2_iqp_stats {
     uint32_t magic, frames, samples, lost, ticks;
     uint32_t pack_cycles_lo, pack_cycles_hi, cycles_per_tick, ccr, max_backlog;
     uint32_t usb_cycles_lo, usb_cycles_hi, paused, pauses;
+};
+
+#define SP2_IQP_STATS_MAX   256u
+
+/*
+ * What the radio is asked for. The requests and frames are those of OpenOFDM's iq_pack.h and view/radio.c.
+ *
+ * 20 MHz: 31744-byte frames of 15864 samples, 0.516 ms each and 61.4 MB/s, 48 to a request. The transfers stay 32 KiB,
+ * one packet more than the frame, so that the empty packet after a frame ends the frame's own transfer.
+ */
+struct sp2_stream {
+    uint32_t fmt, bytes_per_sample, frame_samples, chunk_frames, flags;
+    uint8_t iq_fmt;             /* for the squelch */
+};
+
+static const struct sp2_stream SP2_STREAM_10 = {
+    SP2_IQP_FMT_IQ8X4, 8u, (SP2_RADIO_FRAME_MAX - 1024u - (unsigned)sizeof(struct sp2_iqp_hdr)) / 8u, 64u,
+    SP2_IQP_F_CACHED | SP2_IQP_F_HOLD | SP2_IQP_F_FOUR | SP2_IQP_F_BW(4u), FIQ1_FMT_IQ8X4
+};
+static const struct sp2_stream SP2_STREAM_20 = {
+    SP2_IQP_FMT_IQ88, 2u, (SP2_RADIO_FRAME_MAX - 1024u - (unsigned)sizeof(struct sp2_iqp_hdr)) / 2u, 48u,
+    SP2_IQP_F_CACHED | SP2_IQP_F_HOLD | SP2_IQP_F_BW(5u) | SP2_IQP_F_OFDM30 | SP2_IQP_F_WIDE_RF | SP2_IQP_F_IQ88,
+    FIQ1_FMT_IQ8
 };
 
 /* File-scope URB arrays avoid clang -Wgnu-variable-sized-type-not-at-end. */
@@ -928,14 +965,17 @@ static int sp2_read_exact(sp2_usb_t *u, void *dst, unsigned n, const volatile in
 
 /* Unconditional raw-ADC peak/saturation sensing across raw USB IQ frames.
  * Runs regardless of squelch burst detection so heavy saturation can never blind AGC. */
-static void sp2_sample_raw_adc(sp2_ctx_t *s, const uint8_t *iq8x4, uint32_t n_samps)
+static void sp2_sample_raw_adc(sp2_ctx_t *s, const uint8_t *iq, uint32_t n_samps)
 {
-    const int8_t *samples = (const int8_t *)iq8x4;
+    const int8_t *samples = (const int8_t *)iq;
+    const size_t stride = s->stream->bytes_per_sample;
     const uint32_t sn = (n_samps > 256u) ? 256u : n_samps;
     if (sn == 0u) return;
 
     int start_a = 0, end_a = 4;
-    if (s->forced_ant >= 0) {
+    if (s->one_ant >= 0) {
+        end_a = 1;
+    } else if (s->forced_ant >= 0) {
         start_a = s->forced_ant & 3;
         end_a = start_a + 1;
     }
@@ -954,8 +994,8 @@ static void sp2_sample_raw_adc(sp2_ctx_t *s, const uint8_t *iq8x4, uint32_t n_sa
         uint64_t sum_sq = 0, sat_cnt = 0;
         uint32_t peak = 0;
         for (uint32_t i = 0; i < sn; i++) {
-            int32_t iv = samples[(size_t)i * 8u + off];
-            int32_t qv = samples[(size_t)i * 8u + off + 1u];
+            int32_t iv = samples[(size_t)i * stride + off];
+            int32_t qv = samples[(size_t)i * stride + off + 1u];
             si += iv;
             sq += qv;
             sum_sq += (uint64_t)(iv * iv + qv * qv);
@@ -995,6 +1035,17 @@ static void sp2_sample_raw_adc(sp2_ctx_t *s, const uint8_t *iq8x4, uint32_t n_sa
     if (f_peak >= 120u) {
         __atomic_store_n(&s->last_clip_us, sp2_now_us(), __ATOMIC_RELEASE);
     }
+}
+
+/* A frame's 8 bits are bits [shift+7 : shift] of its 16-bit samples: v stands for (2v+1) << (shift-1). The radio picks
+ * the shift per frame, so the level would jump inside a packet. Bring all to the scale of the largest one, which is also
+ * that of the four-antenna stream: the squelch, the burst levels and the gain control then mean the same at both
+ * widths. The low bits that a smaller shift adds are lost. */
+static void sp2_level_frame(int8_t *iq, uint32_t n_samps, uint32_t shift)
+{
+    const uint32_t down = SP2_IQP_SHIFT_FULL - shift;
+    if (down == 0u) return;
+    for (uint32_t i = 0; i < n_samps * 2u; i++) iq[i] = (int8_t)(iq[i] >> down);
 }
 
 static void sp2_resolve_hook_path(char *out, size_t cap)
@@ -1091,25 +1142,48 @@ static int sp2_stream_chunk(sp2_ctx_t *s, sp2_usb_t *u, const sp2_req_t *q, cons
     }
     uint32_t nf = SP2_STATUS_N(r.status);
     uint32_t fmt = SP2_STATUS_FMT(r.status);
-    uint32_t fbytes = nf * 8u + (uint32_t)sizeof(struct sp2_iqp_hdr);
-    if (fmt != SP2_IQP_FMT_IQ8X4 || fbytes > SP2_RADIO_FRAME_MAX) return -1;
+    const struct sp2_stream *st_want = s->stream;
+    const uint32_t bps = st_want->bytes_per_sample;
+    uint32_t fbytes = nf * bps + (uint32_t)sizeof(struct sp2_iqp_hdr);
+    if (st_want->fmt == SP2_IQP_FMT_IQ88 && nf > 0u && fmt != SP2_IQP_FMT_IQ88) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "the radio's program does not send 8-bit samples at 30.72 MS/s (format %u)", fmt);
+        sp2_fatal(s, EPROTO, msg);
+        return -1;
+    }
+    if (fmt != st_want->fmt || fbytes > SP2_RADIO_FRAME_MAX) return -1;
+    /* The 20 MHz program's statistics are longer and may grow; only their beginning is used. */
+    uint32_t more_stats = 0;
+    if (st_want->fmt == SP2_IQP_FMT_IQ88) {
+        const uint32_t stats = r.len - q->a[0] * fbytes;
+        if (stats < sizeof(struct sp2_iqp_stats) || stats > SP2_IQP_STATS_MAX) return -1;
+        more_stats = stats - (uint32_t)sizeof(struct sp2_iqp_stats);
+    }
     if (next && sp2_ask(u, next) < 0) return -1;
 
     for (uint32_t i = 0; i < q->a[0]; i++) {
         if (sp2_read_exact(u, fbuf, fbytes, &s->stop) < 0) return -1;
         struct sp2_iqp_hdr fh;
         memcpy(&fh, fbuf, sizeof(fh));
-        if (fh.magic != SP2_IQP_MAGIC || (fh.fmt & SP2_IQP_FMT_MASK) != SP2_IQP_FMT_IQ8X4 ||
-            (uint32_t)fh.n * 8u + (uint32_t)sizeof(fh) > fbytes) {
+        if (fh.magic != SP2_IQP_MAGIC || (fh.fmt & SP2_IQP_FMT_MASK) != st_want->fmt ||
+            (uint32_t)fh.n * bps + (uint32_t)sizeof(fh) > fbytes) {
             return -1;
         }
-        const uint8_t *iq = fbuf + sizeof(fh);
+        uint8_t *iq = fbuf + sizeof(fh);
+        if (st_want->fmt == SP2_IQP_FMT_IQ88) {
+            if (fh.shift > SP2_IQP_SHIFT_FULL) return -1;
+            sp2_level_frame((int8_t *)iq, fh.n, fh.shift);
+            /* The peak before packing: with a small shift the samples saturate below full scale. */
+            if ((uint32_t)fh.peak >> SP2_IQP_SHIFT_FULL > s->agc_raw_peak) {
+                s->agc_raw_peak = (uint32_t)fh.peak >> SP2_IQP_SHIFT_FULL;
+            }
+        }
         /* Unconditional raw-ADC peak/saturation sensing every 4th USB frame (never burst-gated). */
         if (((s->raw_frame_ctr++) & 3u) == 0u && fh.n >= 64u) {
             sp2_sample_raw_adc(s, iq, fh.n);
         }
-        /* Zero-copy inline NEON SDOT squelch with per-burst 4-ant non-clipping selection. */
-        sp2_squelch_feed(s, sq_rx, (const int8_t *)iq, fh.n, FIQ1_FMT_IQ8X4);
+        /* Zero-copy inline NEON SDOT squelch; four antennas: with per-burst non-clipping selection. */
+        sp2_squelch_feed(s, sq_rx, (const int8_t *)iq, fh.n, st_want->iq_fmt);
         (*frames_good)++;
         sp2_fed(s);
     }
@@ -1120,7 +1194,7 @@ static int sp2_stream_chunk(sp2_ctx_t *s, sp2_usb_t *u, const sp2_req_t *q, cons
         return -1;
     }
     __atomic_fetch_add(&s->usb_lost, st.lost, __ATOMIC_RELAXED);
-    return 0;
+    return more_stats > 0u ? sp2_read_exact(u, fbuf, more_stats, &s->stop) : 0;
 }
 
 static int sp2_send_gapless_gain(sp2_ctx_t *s, sp2_usb_t *u, int db)
@@ -1133,6 +1207,24 @@ static int sp2_send_gapless_gain(sp2_ctx_t *s, sp2_usb_t *u, int db)
     sp2_rsp_t grsp;
     if (sp2_read_exact(u, &grsp, (unsigned)sizeof(grsp), &s->stop) < 0 ||
         grsp.magic != SP2_HOOK_MAGIC || grsp.cmd != 8u || grsp.status != 19u || grsp.len != 0u) {
+        return -1;
+    }
+    return 0;
+}
+
+/* The 20 MHz stream needs this mod's own program in the radio. A program that was there before answers PING too, and a
+ * wrong one would take the request for something else: ask before anything is written or tuned. */
+static int sp2_check_program(const sp2_ctx_t *s, const sp2_usb_t *u, char *err, size_t errlen)
+{
+    uint32_t proto = 0;
+    if (s->stream->fmt != SP2_IQP_FMT_IQ88) return 0;
+    if (iqcap_radio_ping(u->fd, u->ep_in, u->ep_out, &proto) < 0) {
+        snprintf(err, errlen, "the program in the radio does not answer -- restoring O4");
+        return -1;
+    }
+    if (proto != OIPC_HOOK_PROTO) {
+        snprintf(err, errlen, "the program in the radio answers 0x%08x, not 0x%08x: it is not " IQCAP_OWN_HOOK_NAME
+                 " -- restoring O4", proto, OIPC_HOOK_PROTO);
         return -1;
     }
     return 0;
@@ -1184,7 +1276,8 @@ static void *sp2_usb_feeder_thread(void *arg)
     u->ep_out = ep_out;
 
     char err[160] = "";
-    if (iqcap_radio_park_and_tune(u->fd, u->ep_in, u->ep_out, s->freq_mhz, s->gain_db, &s->stop_sig,
+    if (sp2_check_program(s, u, err, sizeof(err)) < 0 ||
+        iqcap_radio_park_and_tune(u->fd, u->ep_in, u->ep_out, s->freq_mhz, s->gain_db, &s->stop_sig,
                                   err, sizeof(err)) < 0) {
         close(u->fd);
         free(u->buf);
@@ -1196,10 +1289,8 @@ static void *sp2_usb_feeder_thread(void *arg)
     }
 
     /* Fixed manual gain ONLY: IQP_F_FAST_GAIN OFF and IQP_F_CP_OFFLOAD OFF. */
-    uint32_t flags = SP2_IQP_F_CACHED | SP2_IQP_F_HOLD | SP2_IQP_F_FOUR |
-                     SP2_IQP_F_BW(s->bw_code) | SP2_IQP_F_KEEP;
-    if (s->bw_code == 5u) flags |= SP2_IQP_F_STRIDE(4u);
-    uint32_t samps_per_frame = (SP2_RADIO_FRAME_MAX - 1024u - (unsigned)sizeof(struct sp2_iqp_hdr)) / 8u;
+    const uint32_t flags = s->stream_flags | SP2_IQP_F_KEEP;
+    const uint32_t ant_mask = s->one_ant >= 0 ? 1u << s->one_ant : 0x0fu;
 
     int tries = 0;
     sp2_agc_t agc;
@@ -1231,7 +1322,8 @@ static void *sp2_usb_feeder_thread(void *arg)
         for (unsigned i = 0; i < SP2_URBS; i++) {
             if (sp2_submit_in(u, i) < 0) { ok = 0; break; }
         }
-        sp2_req_t first = { SP2_HOOK_MAGIC, SP2_CMD_STREAM, { SP2_CHUNK_FRAMES, 0x0fu, samps_per_frame, flags } };
+        sp2_req_t first = { SP2_HOOK_MAGIC, SP2_CMD_STREAM, { s->stream->chunk_frames, ant_mask,
+                                                             s->stream->frame_samples, flags } };
         sp2_req_t more = first;
         more.a[3] |= SP2_IQP_F_CONTINUE;
         sp2_req_t last = first;
@@ -1305,7 +1397,7 @@ static void *sp2_usb_feeder_thread(void *arg)
     }
 
     if (!__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
-        sp2_squelch_flush(s, sq_rx, FIQ1_FMT_IQ8X4);
+        sp2_squelch_flush(s, sq_rx, s->stream->iq_fmt);
     }
     close(u->fd);
     /* Free URB buffer strictly after close(fd) so kernel cannot DMA into freed memory. */
@@ -1450,7 +1542,18 @@ static int sp2_take_radio(sp2_ctx_t *s, const volatile sig_atomic_t *stop, char 
     sp2_env_path(s->run_root, sizeof(s->run_root), "TG_RUN_ROOT", "/data/tinkerglass/run");
     snprintf(own, sizeof(own), "%s/openipc", s->run_root);
     sp2_env_path(run_dir, sizeof(run_dir), "TG_RUN_DIR", own);
-    sp2_resolve_hook_path(s->hook_path, sizeof(s->hook_path));
+    if (s->stream->fmt == SP2_IQP_FMT_IQ88) {
+        char exe[512];
+        const ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1u);
+        exe[n > 0 ? n : 0] = '\0';
+        if (iqcap_resolve_own_hook_path(exe, s->hook_path, sizeof(s->hook_path)) != 0) {
+            snprintf(err, errlen, "the radio program for 20 MHz is missing: %.200s", s->hook_path);
+            errno = ENOENT;
+            return -1;
+        }
+    } else {
+        sp2_resolve_hook_path(s->hook_path, sizeof(s->hook_path));
+    }
 
     errno = 0;
     if (oipc_radio_claim(&s->radio, run_dir, s->run_root, OIPC_RADIO_CLAIM_MS, stop, err, errlen) != 0) return -1;
@@ -1496,7 +1599,9 @@ static int sparrow2_open(falcon_rx_transport_t *t, falcon_rx_transport_opts_t *o
     const char *env_gain = getenv("FALCON_GAIN_DB");
     if (env_gain && *env_gain) init_gain = iqcap_clamp_gain_db((int)strtol(env_gain, NULL, 10));
 
-    int init_agc = 1;
+    /* At 20 MHz the gain stays where it is set until it was seen to follow packets there: they last half as long, and
+     * a change of gain can stop the radio at this rate (OpenOFDM saw it with four antennas). */
+    int init_agc = bw_mhz != 20;
     if (opts && opts->agc_set) init_agc = opts->agc_en ? 1 : 0;
     const char *env_agc = getenv("FALCON_SDR_AGC");
     if (env_agc && *env_agc) init_agc = (strtol(env_agc, NULL, 10) != 0);
@@ -1522,6 +1627,23 @@ static int sparrow2_open(falcon_rx_transport_t *t, falcon_rx_transport_opts_t *o
     s->live_gain_db = init_gain;
     s->agc_en = init_agc;
     s->forced_ant = init_ant;
+#ifdef __ANDROID__
+    s->stream = bw_mhz == 20 ? &SP2_STREAM_20 : &SP2_STREAM_10;
+    s->stream_flags = s->stream->flags;
+    s->one_ant = -1;
+    if (bw_mhz == 20) {
+        /* The tuner's steps lie 500 kHz above the channels, and the radio can move the samples back. Off by default: the
+         * decoder follows that much offset, whether it is there or not, and it takes the tuner's own leak away only
+         * while that is at 0 Hz. */
+        const char *env_nco = getenv("OIPC_ONBOARD_NCO");
+        const int nco = env_nco && *env_nco && strtol(env_nco, NULL, 10) != 0;
+        if (nco) s->stream_flags |= SP2_IQP_F_NCO_500K;
+        s->one_ant = s->forced_ant >= 0 ? s->forced_ant : SP2_ONE_ANT_DEFAULT;
+        s->forced_ant = s->one_ant;
+        fprintf(stderr, "oipc_onboard: 20 MHz, antenna %d, 500 kHz shift %s, gain %d dB %s\n", s->one_ant,
+                nco ? "on" : "off", init_gain, init_agc ? "automatic" : "fixed");
+    }
+#endif
     if (opts) {
         s->onboard_frame_cb = opts->onboard_frame_cb;
         s->onboard_frame_user = opts->onboard_frame_user;

@@ -27,7 +27,39 @@ build() { # output directory, extra flags
     service/oipc_onboard_fwd.c service/oipc_onboard.c service/oipc_wire.c \
     test/onboard/fake_radio.c "${WRAP[@]}" -lm -lpthread -o "$dir/mods/openipc/bin/oipc_onboard"
 }
-build on
+build on &
+built=$!
+build off -DOIPC_ONBOARD_20MHZ=0
+wait "$built"
 
-timeout 170 python3 -u test/oipc_onboard_radio_test.py "$work/on/mods/openipc/bin/oipc_onboard"
+# 40 packets each, for four antennas (.four) and the third antenna alone (.one). The generator's offsets are those at
+# 10 MHz: 43.5 ppm of 5745 MHz is 250 kHz there and 500 kHz at 20 MHz, 63.5 ppm is 730 kHz.
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+mkdir "$work/iq"
+synth() { # name, generator options
+  local name="$1"
+  shift
+  python3 tools/onboard_ofdm_forensics.py --synth --flc - --phy ht10 --multipath 0.08 --duty 0.68 --max-packets 40 \
+    --seed 77 --out "$work/iq/$name.fiq1" "$@" >"$work/iq/$name.log" || { cat "$work/iq/$name.log"; return 1; }
+  python3 - "$work/iq/$name" <<'PY'
+import sys
+import numpy as np
+name = sys.argv[1]
+four = np.fromfile(name + ".fiq1", np.int8, offset=64)
+four.tofile(name + ".four")
+four.reshape(-1, 4, 2)[:, 2].tofile(name + ".one")
+PY
+}
+jobs=()
+for mcs in 1 2 3 4; do synth "mcs$mcs" --mcs "$mcs" --snr 28 & jobs+=($!); done
+synth centred --mcs 2 --snr 24 --cfo-ppm 0 & jobs+=($!)
+synth up --mcs 2 --snr 24 --cfo-ppm 43.5 & jobs+=($!)
+synth down --mcs 2 --snr 24 --cfo-ppm -43.5 & jobs+=($!)
+synth up_far --mcs 2 --snr 24 --cfo-ppm 63.5 & jobs+=($!)
+synth down_far --mcs 2 --snr 24 --cfo-ppm -63.5 & jobs+=($!)
+synth low --mcs 4 --snr 30 --amp-scale 9 & jobs+=($!)
+for job in "${jobs[@]}"; do wait "$job"; done
+
+timeout 170 python3 -u test/oipc_onboard_radio_test.py "$work/on/mods/openipc/bin/oipc_onboard" "$work/iq" \
+  "$work/off/mods/openipc/bin/oipc_onboard"
 echo "lane-o-onb-radio: ok"
