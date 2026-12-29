@@ -20,7 +20,7 @@ immediately below.
 
 OpenIPC firmware at [c8bbce9e37310ce42a6b93bdbf8662ae033520de](https://github.com/OpenIPC/firmware/commit/c8bbce9e37310ce42a6b93bdbf8662ae033520de).
 
-The shipped `wfb.yaml` fixes **20 MHz** channel width and broadcast PHY indices ([`wfb.yaml`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wfb.yaml) lines 1–12):
+The shipped `wfb.yaml` fixes **20 MHz** channel width and broadcast PHY indices ([`wfb.yaml`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wfb.yaml) lines 1–13):
 
 ```yaml
 wireless:
@@ -36,7 +36,7 @@ broadcast:
   link_id: 7669206
 ```
 
-Stock **`link_id`** is **7669206** ([`wfb.yaml`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wfb.yaml) line 13, quoted above). `load_config` merges YAML into shell variables via `wfb_yaml` ([`wifibroadcast`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wifibroadcast) lines 10–16, 20–22):
+Stock **`link_id`** is **7669206** ([`wfb.yaml`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wfb.yaml) line 13, quoted above). `load_config` merges YAML into shell variables via `wfb_yaml` ([`wifibroadcast`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wifibroadcast) lines 10–16, 20–23):
 
 ```sh
 wfb_yaml() {
@@ -50,7 +50,22 @@ wfb_yaml() {
 }
 ```
 
-On **first boot** when `/etc/system.ok` is absent, `start()` calls `video_settings()` ([`wifibroadcast`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wifibroadcast) lines 212–228), which may raise **STBC 1** and **LDPC 1** for **88XXau** / **8812eu** USB IDs (lines 152–165):
+`video_settings()` may write **STBC 1** and **LDPC 1** into `/etc/wfb.yaml` for **88XXau** / **8812eu** on first boot ([`wifibroadcast`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wifibroadcast) lines 152–165):
+
+```sh
+			"0bda:8812" | "0bda:881a" | "0b05:17d2" | "2357:0101" | "2604:0012")
+				...
+				wifibroadcast cli -s .broadcast.stbc 1
+				wifibroadcast cli -s .broadcast.ldpc 1
+				;;
+
+			"0bda:a81a")
+				...
+				wifibroadcast cli -s .broadcast.stbc 1
+				wifibroadcast cli -s .broadcast.ldpc 1
+```
+
+On **first boot** when `/etc/system.ok` is absent, `start()` calls `load_config`, then later `video_settings()`, then `start_broadcast` ([`wifibroadcast`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wifibroadcast) lines 212–228):
 
 ```sh
 start() {
@@ -67,22 +82,12 @@ start() {
 
 	stop
 	start_broadcast
+	start_tunnel
+	start_telemetry
+}
 ```
 
-(lines 218–225 excerpt; full `start()` through `start_telemetry` is lines 212–228. `video_settings` STBC/LDPC bodies are quoted under **Stock OpenIPC** above and **`8733bu`** below.)
-
-```sh
-			"0bda:8812" | "0bda:881a" | "0b05:17d2" | "2357:0101" | "2604:0012")
-				...
-				wifibroadcast cli -s .broadcast.stbc 1
-				wifibroadcast cli -s .broadcast.ldpc 1
-				;;
-
-			"0bda:a81a")
-				...
-				wifibroadcast cli -s .broadcast.stbc 1
-				wifibroadcast cli -s .broadcast.ldpc 1
-```
+(lines 212–228.) `load_config` runs once at the top of `start()` and is **not** called again after `video_settings`. `start_broadcast` passes `-S "$stbc" -L "$ldpc"` from those shell variables ([`wifibroadcast`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wifibroadcast) lines 114–115), so the **first** `wfb_tx` on the first-boot `start` invocation still uses **STBC/LDPC 0** from the initial `load_config`; `video_settings` persists **1** in `/etc/wfb.yaml` for **later** service starts. Force **stbc 0** and **ldpc 0** for Falcon decode either way ( **`8733bu`** branch quoted under **`8733bu`** below).
 
 The `load_interface` function maps `width` only to **`HT20`** or **`HT40+`** for `iw` — no 10 MHz branch (lines 95–99):
 
@@ -228,8 +233,8 @@ Efuse bandwidth caps include **10 MHz** ([`rtw_efuse.c`](https://github.com/svpc
 |-----------|---------------|--------|
 | MCS index | **2** | `mcs_index: 2` in [`wfb.yaml`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wfb.yaml) line 7 (quoted above) |
 | Channel width | **20 MHz** (→ HT20 via `iw`) | `width: 20`; `load_interface` HT20/HT40+ quotes above |
-| STBC | **0** in `wfb.yaml`; **1** on first boot for **88XXau** / **8812eu** | `stbc: 0`; `video_settings` quotes above |
-| LDPC | **0** in `wfb.yaml`; **1** on first boot for **88XXau** / **8812eu** | `ldpc: 0`; same `video_settings` quotes |
+| STBC | **0** in `wfb.yaml`; **88XXau** / **8812eu** get **1** written to `/etc/wfb.yaml` on first boot (`video_settings`); **first** `start_broadcast` on that boot still passes **0** (no reload) | `stbc: 0`; `video_settings` and `start()` order above |
+| LDPC | same pattern as STBC | `ldpc: 0`; same sources |
 | Guard interval | **Long** (`short_gi = 0`; no `-G` on stock `wfb_tx`) | See wfb-ng quotes below |
 
 OpenIPC pins **wfb-ng** at [ae2122c1fb70cd215bbc2e1b517b7b91f9401220](https://github.com/svpcom/wfb-ng/commit/ae2122c1fb70cd215bbc2e1b517b7b91f9401220) ([`wifibroadcast-ng.mk`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/wifibroadcast-ng.mk) line 7):
@@ -351,9 +356,9 @@ On Sparrow2 capture the transport enables **`mac_filter = 1`** ([`transport_spar
 | **MCS 3 / 4** | **Supported** (MCS gate) with PSDU **≤ 2048 B** only ([`ofdm_types.h`](../service/onboard/ofdm_types.h) line 35; [`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c) line 573). |
 | **MCS 0, 5–7, VHT** | **Unsupported** (HT MCS gate above; no VHT path in `ofdm_fft_eq.c`). |
 | **STBC 0** (`wfb.yaml` or forced) | **Required** for reliable BCC decode (no STBC combiner). |
-| **STBC 1** (first-boot `video_settings` on 88XXau / 8812eu) | **Turn off** before onboard decode — not decoded ([`ofdm_viterbi.c`](../service/onboard/ofdm_viterbi.c) lines 2–9). |
+| **STBC 1** (persisted by first-boot `video_settings` on later starts) | **Turn off** before onboard decode — not decoded ([`ofdm_viterbi.c`](../service/onboard/ofdm_viterbi.c) lines 2–9). |
 | **LDPC 0** | **Required**. |
-| **LDPC 1** (first-boot `video_settings` on 88XXau / 8812eu) | **Turn off** — no LDPC decoder ([`ofdm_viterbi.c`](../service/onboard/ofdm_viterbi.c) lines 2–9). |
+| **LDPC 1** (same persistence as STBC 1) | **Turn off** — no LDPC decoder ([`ofdm_viterbi.c`](../service/onboard/ofdm_viterbi.c) lines 2–9). |
 | **Long GI** (wfb-ng default) | **Compatible** with fixed 10 MHz demod timing. |
 | **Short GI** (`wfb_tx -G short`) | **Untested** — HT-SIG short-GI bit ignored ([`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c) lines 569–576); timing assumes long GI. |
 | **wfb-ng MAC header** | **Dropped** for **stock** `link_id` / `radio_port` while Falcon MAC filter is on; matches after step 3's **`-i 4604236 -p 2`** (see above). |
