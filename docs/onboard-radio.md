@@ -33,9 +33,24 @@ broadcast:
   ...
   stbc: 0
   ldpc: 0
+  link_id: 7669206
 ```
 
-On **first boot** when `/etc/system.ok` is absent, `start()` calls `video_settings()` ([`wifibroadcast`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wifibroadcast) lines 212–221), which may raise **STBC 1** and **LDPC 1** for **88XXau** / **8812eu** USB IDs (lines 152–165):
+Stock **`link_id`** is **7669206** ([`wfb.yaml`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wfb.yaml) line 13, quoted above). `load_config` merges YAML into shell variables via `wfb_yaml` ([`wifibroadcast`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wifibroadcast) lines 10–16, 20–22):
+
+```sh
+wfb_yaml() {
+	if [ -e "$1" ]; then
+		while IFS=: read -r key value; do
+			key=$(eval echo "$key")
+			value=$(eval echo "$value")
+			export "$key=$value"
+		done < "$1"
+	fi
+}
+```
+
+On **first boot** when `/etc/system.ok` is absent, `start()` calls `video_settings()` ([`wifibroadcast`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wifibroadcast) lines 212–228), which may raise **STBC 1** and **LDPC 1** for **88XXau** / **8812eu** USB IDs (lines 152–165):
 
 ```sh
 start() {
@@ -54,7 +69,7 @@ start() {
 	start_broadcast
 ```
 
-(lines 212–226 excerpt; full function continues with `start_tunnel` / `start_telemetry`. `video_settings` STBC/LDPC bodies are quoted under **88XXau** / **`8733bu`**.)
+(lines 218–225 excerpt; full `start()` through `start_telemetry` is lines 212–228. `video_settings` STBC/LDPC bodies are quoted under **Stock OpenIPC** above and **`8733bu`** below.)
 
 ```sh
 			"0bda:8812" | "0bda:881a" | "0b05:17d2" | "2357:0101" | "2604:0012")
@@ -172,7 +187,7 @@ Do **not** assume **`8733bu`** shares the rtl88x2eu 10 MHz path — it is a sepa
 
 ### Related: [svpcom/rtl8812au](https://github.com/svpcom/rtl8812au) @ [3577999972f350a2213e7509ae1f371b99fc96ab](https://github.com/svpcom/rtl8812au/commit/3577999972f350a2213e7509ae1f371b99fc96ab) (not necessarily the OpenIPC `88XXau` binary)
 
-Report path (lines 4958–4961):
+Report path in [`ioctl_cfg80211.c`](https://github.com/svpcom/rtl8812au/blob/3577999972f350a2213e7509ae1f371b99fc96ab/os_dep/linux/ioctl_cfg80211.c) (lines 4958–4961):
 
 ```c
       case CHANNEL_WIDTH_10:
@@ -375,7 +390,7 @@ These follow from the sources above; none were exercised on hardware for this do
 
 2. **Align wfb-ng with 10 MHz practice** on rtl88x2eu-class hardware: keep **`-B 20`** (or try **`-B 10`**) while **`iw` is on 10 MHz** ([rtl88x2eu `rtw_proc.c`](https://github.com/libc0607/rtl88x2eu-20230815/blob/12977e4013ecafbae993b3b08d46bff87d6d7c67/os_dep/linux/rtw_proc.c) lines 1609–1612). For **8812EU** monitor centre frequency, **`monitor_chan_override`** may be required (same file, lines 1604–1612). **Unverified** on every OpenIPC board + module combination.
 
-3. **Set the Falcon-compatible address tuple** if MAC filtering stays enabled: configure **`link_id` = `4604236`** (decimal; **do not** pass `0x46414C` — see **Falcon MAC filter vs wfb-ng frames**) and **`radio_port` = `2`**, so `channel_id = 0x46414C02` (`57:42:46:41:4C:02`) on both sides. On the air unit, edit the `wifibroadcast` script **`start_broadcast`** line to pass **`-p 2`** to `wfb_tx` (stock lines 112–115 pass `-i` only; default `radio_port` is **0** in [`tx.cpp`](../third_party/wfb-ng/src/tx.cpp) lines 1594, 1650–1651). Set `wfb.yaml` / CLI **`link_id`** to **`4604236`** for `-i "$link_id"`. Start goggles **`oipc_rx`** with **`-i 4604236 -p 2`** ([`oipc_rx.c`](../service/oipc_rx.c) lines 799–803, 819; [`wifibroadcast.hpp`](../third_party/wfb-ng/src/wifibroadcast.hpp) lines 176–177, 189–193; [`tx.cpp`](../third_party/wfb-ng/src/tx.cpp) line 1803).
+3. **Set the Falcon-compatible address tuple** if MAC filtering stays enabled: configure **`link_id` = `4604236`** (decimal; **do not** pass `0x46414C` — see **Falcon MAC filter vs wfb-ng frames**) and **`radio_port` = `2`**, so `channel_id = 0x46414C02` (`57:42:46:41:4C:02`) on both sides. On the air unit, edit the `wifibroadcast` script **`start_broadcast`** line to pass **`-p 2`** to `wfb_tx` (stock lines 112–115 pass `-i` only; default `radio_port` is **0** in [`tx.cpp`](../third_party/wfb-ng/src/tx.cpp) lines 1594, 1650–1651). Set **`broadcast.link_id`** in `/etc/wfb.yaml` (or `wifibroadcast cli -s .broadcast.link_id 4604236`) to **`4604236`** so `load_config` exports **`link_id`** for `-i "$link_id"` — stock ships **`link_id: 7669206`** ([`wfb.yaml`](https://github.com/OpenIPC/firmware/blob/c8bbce9e37310ce42a6b93bdbf8662ae033520de/wifibroadcast-ng/files/wfb.yaml) line 13; `wfb_yaml` export quoted under **Stock OpenIPC**). Start goggles **`oipc_rx`** with **`-i 4604236 -p 2`** ([`oipc_rx.c`](../service/oipc_rx.c) lines 799–803, 819; [`wifibroadcast.hpp`](../third_party/wfb-ng/src/wifibroadcast.hpp) lines 176–177, 189–193; [`tx.cpp`](../third_party/wfb-ng/src/tx.cpp) line 1803).
 
 4. **Set `broadcast.mcs_index` to 2, 3, or 4** and **cap PSDU size**: keep air-unit frames **≤ about 2005 B PSDU at MCS 2**, and **≤ 2048 B at MCS 3 or 4** (decoder hard limit — [`ofdm_types.h`](../service/onboard/ofdm_types.h) line 35; [`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c) lines 500, 573). MCS 1 is Falcon-compatible but only with smaller payloads (~1330 B PSDU at 10 MHz; see **Frame-length limits at 10 MHz**) (`mcs_index: 2` in `wfb.yaml`; MCS gate [`ofdm_fft_eq.c`](../service/onboard/ofdm_fft_eq.c) lines 1427–1431). wfb-ng accepts **UDP video payload** up to **`MAX_PAYLOAD_SIZE`** (not the **`WIFI_MTU` 4045** injected-packet ceiling):
 
@@ -418,10 +433,10 @@ Lower **`mlink`** / **`rtsp.naluSize`** (via `wifibroadcast cli` or `/etc/wfb.ya
 - **8812EU** narrowband firmware swap (`CONFIG_NARROWBAND_SUPPORTING`, `hal8822e_fw_10M`) for AP/STA — [rtl88x2eu README](https://github.com/libc0607/rtl88x2eu-20230815/blob/12977e4013ecafbae993b3b08d46bff87d6d7c67/README.md) lines 113–120 — not required for monitor/injection path but **not tested** here.
 - Whether **legacy 11a-only** wfb-ng (no HT-SIG) interoperates with OpenIPC defaults (stock uses **HT MCS 2**, not pure 11a).
 - **USB path** vs **onboard** simultaneous operation.
-- **Goggles MAC-filter / porting** work needed before wfb-ng frames reach `openipc_rx` on path B.
+- **Goggles MAC-filter / porting** work needed before wfb-ng frames reach `oipc_rx` on path B.
 
 ---
 
 ## USB receive path (context)
 
-Path **A** uses **devourer** in userspace on an RTL8812EU USB adapter (**no kernel mac80211 module** on the goggles), then **`openipc_rx`** for decrypt/FEC and RTP to the player ([root `README.md`](../README.md) lines 16–26). Forwarder semantics match **`third_party/wfb-ng/`** (`wrxfwd_t` + wfb packet over loopback UDP). That path does **not** run Falcon’s Sparrow2 OFDM demodulator; PHY/MCS constraints in this document apply to **onboard** path **B** only. Hardware discovery: [`docs/usb-probe.md`](usb-probe.md).
+Path **A** uses **devourer** in userspace on an RTL8812EU USB adapter (**no kernel mac80211 module** on the goggles), then **`oipc_rx`** for decrypt/FEC and RTP to the player ([root `README.md`](../README.md) lines 16–26). Forwarder semantics match **`third_party/wfb-ng/`** (`wrxfwd_t` + wfb packet over loopback UDP). That path does **not** run Falcon’s Sparrow2 OFDM demodulator; PHY/MCS constraints in this document apply to **onboard** path **B** only. Hardware discovery: [`docs/usb-probe.md`](usb-probe.md).
