@@ -97,6 +97,14 @@ for unit in bins.values():
         p = os.path.join(os.path.dirname(mod_path), src)
         assert os.path.isfile(p), "mod.json names a missing file: " + src
 
+# Programs for the radio's own cores. The builder gives them no include directories and no flags.
+images = mod["build"].get("images", {})
+assert "openipc_radio_hook.bin" in images, "missing build.images.openipc_radio_hook.bin: the loader looks for that name"
+for name, img in images.items():
+    for key in ("src", "ld"):
+        assert os.path.isfile(os.path.join(mod_dir, img[key])), f"build.images.{name}: no such file: {img[key]}"
+    assert isinstance(img.get("max"), int) and img["max"] > 0, f"build.images.{name}: max must be a size in bytes"
+
 assert os.path.isfile(doc_path), "docs/device-build.md must document NDK limits"
 doc = open(doc_path).read()
 assert "oipc_usb" in doc and "cannot" in doc.lower(), "device-build.md must state oipc_usb limits"
@@ -109,6 +117,7 @@ if os.path.isfile(wf):
 
 print("check_build: manifest ok")
 print(f"  binaries: {', '.join(required)}")
+print(f"  images:   {', '.join(images)}")
 print(f"  devourer: {fetch['devourer']['commit']}")
 print(f"  libusb:   {fetch['libusb']['commit']} ({fetch['libusb'].get('tag', '')})")
 print(f"  budget:   {3 * 1024 * 1024} bytes code (tinkerglass build.ts BUDGET_BYTES)")
