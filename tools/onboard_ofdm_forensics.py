@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""ofdm_forensics.py — Synthetic 15.36 MS/s FIQ1 generator & real Sparrow2 .iq analyzer.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 Falcon Project Contributors
+"""onboard_ofdm_forensics.py — Synthetic 15.36 MS/s FIQ1 generator & Sparrow2 .iq analyzer.
 
 Pure Python 3 (zero mandatory third-party deps; NumPy not required).
 Matches src/ofdm/ exact IEEE 802.11 10 MHz HT-MF (52-tone MCS1/2 QPSK, MCS3/4 16-QAM)
 and Legacy 802.11a (48-tone QPSK 3/4) modulation.
 
 Usage:
-  python3 scripts/ofdm_forensics.py --synth --flc build/demo.flc --out build/synth_ht10.iq \
+  python3 tools/onboard_ofdm_forensics.py --synth --flc build/demo.flc --out build/synth_ht10.iq \
       --phy ht10 --snr 22 --cfo-ppm 8 --multipath 0.10 --duty 0.68 --max-packets 160
-  python3 scripts/ofdm_forensics.py --inspect build/synth_ht10.iq
+  python3 tools/onboard_ofdm_forensics.py --inspect build/synth_ht10.iq
 """
 import argparse
 import cmath
+import json
 import math
 import random
 import struct
@@ -426,6 +429,13 @@ def synth_payload_packets(max_packets, payload_bytes):
 
 def cmd_synth(args):
     rng = random.Random(args.seed)
+    bad_fcs = set()
+    if getattr(args, "bad_fcs_indexes", ""):
+        for tok in str(args.bad_fcs_indexes).split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            bad_fcs.add(int(tok))
     if args.flc and args.flc != "-":
         flc_pkts = read_flc(args.flc, args.max_packets)
     else:
@@ -469,6 +479,7 @@ def cmd_synth(args):
 
     total_samples = 0
     out_buf = bytearray()
+    frame_map = []
     # Leading dead-air floor so adaptive squelch initializes cleanly
     lead_gap = 640
     for _ in range(lead_gap):
@@ -486,7 +497,11 @@ def cmd_synth(args):
             chunk = sbi[off:off + 1280]
             if not chunk:
                 continue
-            psdu = build_mpdu(chunk, idx, sa=mac_sa)
+            pkt_id = len(frame_map)
+            psdu = bytearray(build_mpdu(chunk, idx, sa=mac_sa))
+            if pkt_id in bad_fcs:
+                psdu[-1] ^= 0x01
+            psdu = bytes(psdu)
             sig10 = modulate_packet_10m(psdu, is_ht, seed=0x13 + ((idx * 7) % 100),
                                         mcs=getattr(args, "mcs", 2),
                                         data_gain=getattr(args, "data_gain", 1.0))
@@ -510,6 +525,7 @@ def cmd_synth(args):
             # Apply mild multipath + CFO + random packet phase
             ph0 = phase + rng.uniform(0.0, 2.0 * math.pi)
             n_s = len(sig15)
+            pkt_start = total_samples
             for n in range(n_s):
                 s = sig15[n]
                 if mp > 0.0 and n >= mp_delay:
@@ -526,6 +542,17 @@ def cmd_synth(args):
                     out_buf.append(clamp_i8(vi) & 0xFF)
                     out_buf.append(clamp_i8(vq) & 0xFF)
             total_samples += n_s
+            pkt_end = total_samples
+            frame_map.append({
+                "packet_index": pkt_id,
+                "source_record": idx,
+                "source_offset": off,
+                "payload_len": len(chunk),
+                "psdu_len": len(psdu),
+                "bad_fcs": pkt_id in bad_fcs,
+                "start_sample": pkt_start,
+                "end_sample": pkt_end,
+            })
             phase = ph0 + cfo_inc * n_s
 
             # Realistic dead-air gap matching target duty cycle
@@ -548,11 +575,26 @@ def cmd_synth(args):
     with open(args.out, "wb") as f:
         f.write(hdr)
         f.write(out_buf)
+    if args.frame_map:
+        bps = 8
+        body_off = 64
+        for fr in frame_map:
+            fr["start_byte"] = body_off + fr["start_sample"] * bps
+            fr["end_byte"] = body_off + fr["end_sample"] * bps
+        with open(args.frame_map, "w", encoding="utf-8") as mf:
+            json.dump({
+                "file": args.out,
+                "sample_rate_hz": RATE_IN,
+                "bytes_per_sample": bps,
+                "header_bytes": body_off,
+                "frames": frame_map,
+            }, mf, indent=2)
+            mf.write("\n")
 
     print(f"SYNTH OK: {args.out} | phy={args.phy} mcs={getattr(args, 'mcs', 2)} scale={args.amp_scale:g} | flc_records={len(flc_pkts)} | "
           f"samples={total_samples} ({total_samples / RATE_IN * 1000:.2f} ms) | "
           f"size={len(hdr) + len(out_buf)} B | snr={args.snr} dB | cfo={cfo_hz:.0f} Hz | "
-          f"mp={mp:.2f} | duty={args.duty:.2f}")
+          f"mp={mp:.2f} | duty={args.duty:.2f} | bad_fcs={len(bad_fcs)}")
 
 
 def _stf_autocorr_ratio(samples_c, lag):
@@ -820,6 +862,10 @@ def main():
     ap.add_argument("--packet-bytes", type=int, default=1280,
                     help="Synthetic payload size when --flc is '-'")
     ap.add_argument("--out", type=str, default="build/synth_ht10.iq")
+    ap.add_argument("--frame-map", type=str, default="",
+                    help="optional JSON output describing per-packet sample/byte spans")
+    ap.add_argument("--bad-fcs-indexes", type=str, default="",
+                    help="comma-separated emitted packet indexes whose FCS bytes are intentionally corrupted")
     ap.add_argument("--phy", choices=["ht10", "11a10"], default="ht10")
     ap.add_argument("--snr", type=float, default=22.0)
     ap.add_argument("--cfo-ppm", type=float, default=8.0)

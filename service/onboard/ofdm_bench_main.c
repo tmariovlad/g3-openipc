@@ -14,6 +14,7 @@
 #include "ofdm_types.h"
 
 #include <math.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,14 +23,49 @@
 
 typedef struct {
     uint64_t mpdu_delivered;
+    uint64_t mpdu_bytes;
+    uint64_t phy_ht10;
+    uint64_t phy_11a10;
+    uint64_t mcs1;
+    uint64_t mcs2;
+    uint64_t mcs3;
+    uint64_t mcs4;
+    uint64_t rate_0a;
+    uint64_t meta_missing;
+    uint8_t ant_mask;
+    int32_t snr_min_x10;
+    int32_t snr_max_x10;
+    int have_snr;
 } bench_sink_t;
 
 static void on_mpdu(const uint8_t *psdu, size_t len, const ofdm_pkt_meta_t *meta, void *user)
 {
     (void)psdu;
-    (void)meta;
     bench_sink_t *s = (bench_sink_t *)user;
-    if (len >= 28u) s->mpdu_delivered++;
+    s->mpdu_delivered++;
+    s->mpdu_bytes += len;
+    if (!meta) {
+        s->meta_missing++;
+        return;
+    }
+    if (meta->phy == OFDM_DET_HT10) s->phy_ht10++;
+    else if (meta->phy == OFDM_DET_11A10) s->phy_11a10++;
+    if (meta->phy == OFDM_DET_11A10 && meta->mcs_or_rate == 0x0Au) s->rate_0a++;
+    if (meta->phy == OFDM_DET_HT10) {
+        if (meta->mcs_or_rate == 1u) s->mcs1++;
+        else if (meta->mcs_or_rate == 2u) s->mcs2++;
+        else if (meta->mcs_or_rate == 3u) s->mcs3++;
+        else if (meta->mcs_or_rate == 4u) s->mcs4++;
+    }
+    if (meta->ant_used <= 3u) s->ant_mask |= (uint8_t)(1u << meta->ant_used);
+    if (!s->have_snr) {
+        s->snr_min_x10 = meta->snr_db_x10;
+        s->snr_max_x10 = meta->snr_db_x10;
+        s->have_snr = 1;
+    } else {
+        if (meta->snr_db_x10 < s->snr_min_x10) s->snr_min_x10 = meta->snr_db_x10;
+        if (meta->snr_db_x10 > s->snr_max_x10) s->snr_max_x10 = meta->snr_db_x10;
+    }
 }
 
 /* ---- Multi-thread burst dispatch queue (Stage A on main, Stages B+C+D+E on workers) ---- */
@@ -435,6 +471,8 @@ int main(int argc, char **argv)
     double sig_dur_s = (double)n_samples / (double)hdr.sample_rate_hz;
     bench_sink_t sink;
     memset(&sink, 0, sizeof(sink));
+    sink.snr_min_x10 = INT_MAX;
+    sink.snr_max_x10 = INT_MIN;
 
     ofdm_ant_shared_t *ant_shared = NULL;
     if (ant_sel == OFDM_ANT_AUTO) {
@@ -594,6 +632,19 @@ int main(int argc, char **argv)
            (unsigned long long)tot_stats.mrc_fast_retries,
            (unsigned long long)tot_stats.mrc_hdd_recovered);
     printf("OIPC: mpdu_delivered=%llu\n", (unsigned long long)sink.mpdu_delivered);
+    printf("META: bytes=%llu ant_mask=0x%02x snr_min_x10=%d snr_max_x10=%d ht10_meta=%llu 11a10_meta=%llu mcs1_meta=%llu mcs2_meta=%llu mcs3_meta=%llu mcs4_meta=%llu rate_0a_meta=%llu meta_missing=%llu\n",
+           (unsigned long long)sink.mpdu_bytes,
+           sink.ant_mask,
+           sink.have_snr ? sink.snr_min_x10 : 0,
+           sink.have_snr ? sink.snr_max_x10 : 0,
+           (unsigned long long)sink.phy_ht10,
+           (unsigned long long)sink.phy_11a10,
+           (unsigned long long)sink.mcs1,
+           (unsigned long long)sink.mcs2,
+           (unsigned long long)sink.mcs3,
+           (unsigned long long)sink.mcs4,
+           (unsigned long long)sink.rate_0a,
+           (unsigned long long)sink.meta_missing);
     ofdm_ant_shared_destroy(ant_shared);
     free(samples);
     return 0;

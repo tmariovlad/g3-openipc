@@ -154,6 +154,8 @@ typedef struct {
     int live_gain_db;
     int agc_en;
     int forced_ant; /* -1 = auto, 0..3 = manual lock */
+    oipc_onboard_frame_cb onboard_frame_cb;
+    void *onboard_frame_user;
 
     volatile int stop;
     volatile sig_atomic_t stop_sig;
@@ -533,8 +535,10 @@ static void sp2_on_mpdu(const uint8_t *psdu, size_t len,
                         const ofdm_pkt_meta_t *meta, void *user)
 {
     sp2_worker_cb_t *cb = (sp2_worker_cb_t *)user;
-    (void)meta;
-    if (!psdu || len < 28u || len > SP2_OUT_MAX_BYTES) return;
+    if (!psdu || len == 0u || len > SP2_OUT_MAX_BYTES) return;
+    if (meta && cb->s->onboard_frame_cb) {
+        cb->s->onboard_frame_cb(psdu, len, meta, cb->s->onboard_frame_user);
+    }
     memcpy(cb->pay, psdu, len);
     cb->pay_len = len;
     cb->got_mpdu = 1;
@@ -1484,6 +1488,10 @@ static int sparrow2_open(falcon_rx_transport_t *t, falcon_rx_transport_opts_t *o
     s->live_gain_db = init_gain;
     s->agc_en = init_agc;
     s->forced_ant = init_ant;
+    if (opts) {
+        s->onboard_frame_cb = opts->onboard_frame_cb;
+        s->onboard_frame_user = opts->onboard_frame_user;
+    }
 #ifdef __ANDROID__
     s->reorder_hold_ns = SP2_REORDER_HOLD_NS;
 #else

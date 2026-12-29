@@ -16,6 +16,8 @@
 #ifndef FALCON_RX_TRANSPORT_H
 #define FALCON_RX_TRANSPORT_H
 
+#include "oipc_onboard.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -44,6 +46,8 @@ typedef struct {
     int agc_set;           /* sparrow2_sdr: 1 if agc_en explicitly provided */
     int ant_sel;           /* sparrow2_sdr: -1 = auto, 0..3 = manual antenna lock */
     int ant_set;           /* sparrow2_sdr: 1 if ant_sel explicitly provided */
+    oipc_onboard_frame_cb onboard_frame_cb;   /* optional per-MPDU metadata callback */
+    void *onboard_frame_user;                 /* user pointer for onboard_frame_cb */
 } falcon_rx_transport_opts_t;
 
 typedef struct {

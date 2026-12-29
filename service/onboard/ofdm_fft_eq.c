@@ -1796,6 +1796,7 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
     meta->mcs_or_rate = mcs_or_rate;
     meta->psdu_len = psdu_len;
     meta->scrambler_seed = seed;
+    meta->snr_db_x10 = rx->last_snr_db_x10;
     if (is_ht) rx->stats.pkts_ht10++; else rx->stats.pkts_11a10++;
     rx->stats.pkts_decoded++;
     return 0;

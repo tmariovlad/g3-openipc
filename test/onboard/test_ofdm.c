@@ -783,42 +783,92 @@ static void on_fcs_probe(const uint8_t *psdu, size_t len,
     g_fcs_bad_cb_calls++;
 }
 
-static void test_fcs_bad_not_delivered(void)
+typedef struct {
+    uint64_t bursts_detected;
+    uint64_t fcs_ok;
+    uint64_t fcs_bad;
+    int cb_calls;
+} fcs_probe_result_t;
+
+static int run_fcs_probe(const char *cap_path, fcs_probe_result_t *out)
 {
-    /* fcs_bad MPDUs must not invoke on_mpdu (receive path delivers only good FCS). */
-    g_fcs_bad_cb_calls = 0;
+    if (!cap_path || !out) return -1;
+    FILE *fp = fopen(cap_path, "rb");
+    if (!fp) return -1;
+    fiq1_hdr_t hdr;
+    if (fread(&hdr, 1, sizeof(hdr), fp) != sizeof(hdr) || fiq1_hdr_validate(&hdr) != 0) {
+        fclose(fp);
+        return -1;
+    }
+    size_t bps = fiq1_bytes_per_sample(hdr.fmt);
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return -1;
+    }
+    long fsz = ftell(fp);
+    if (fsz < (long)sizeof(hdr)) {
+        fclose(fp);
+        return -1;
+    }
+    size_t data_bytes = (size_t)fsz - sizeof(hdr);
+    size_t n_samps = data_bytes / bps;
+    if (fseek(fp, (long)sizeof(hdr), SEEK_SET) != 0) {
+        fclose(fp);
+        return -1;
+    }
+    int8_t *buf = (int8_t *)malloc(n_samps * bps);
+    if (!buf) {
+        fclose(fp);
+        return -1;
+    }
+    if (fread(buf, bps, n_samps, fp) != n_samps) {
+        free(buf);
+        fclose(fp);
+        return -1;
+    }
+    fclose(fp);
+
     ofdm_cfg_t cfg = { .phy_mode = OFDM_PHY_AUTO, .ant_sel = OFDM_ANT_BEST, .mac_filter = 0,
                        .on_mpdu = on_fcs_probe };
     ofdm_rx_t *rx = ofdm_rx_create(&cfg);
     assert(rx != NULL);
-    const char *iq_env = getenv("OIPC_ONBOARD_SYNTH_HT10");
-    const char *cap_path = iq_env ? iq_env : "build/synth_ht10.iq";
-    FILE *fp = fopen(cap_path, "rb");
-    if (!fp) {
-        ofdm_rx_destroy(rx);
-        printf("[SKIP] fcs_bad delivery test (%s absent)\n", cap_path);
-        return;
-    }
-    fiq1_hdr_t hdr;
-    assert(fread(&hdr, 1, sizeof(hdr), fp) == sizeof(hdr) && fiq1_hdr_validate(&hdr) == 0);
-    size_t bps = fiq1_bytes_per_sample(hdr.fmt);
-    size_t n_samps = (size_t)hdr.total_samples;
-    if (n_samps > 76800u) n_samps = 76800u;
-    int8_t *buf = (int8_t *)malloc(n_samps * bps);
-    assert(buf && fread(buf, bps, n_samps, fp) == n_samps);
-    fclose(fp);
-    for (size_t i = 0; i < n_samps * bps; i++) {
-        buf[i] = (int8_t)(buf[i] ^ (int8_t)(0x55u ^ (i & 0xFFu)));
-    }
+    g_fcs_bad_cb_calls = 0;
     ofdm_rx_feed(rx, buf, n_samps, hdr.fmt);
     ofdm_rx_flush(rx);
     const ofdm_stage_stats_t *st = ofdm_rx_stats(rx);
-    assert(st->bursts_detected > 0);
-    assert(g_fcs_bad_cb_calls == 0);
-    assert(g_fcs_bad_cb_calls == (int)st->fcs_ok);
-    free(buf);
+    out->bursts_detected = st->bursts_detected;
+    out->fcs_ok = st->fcs_ok;
+    out->fcs_bad = st->fcs_bad;
+    out->cb_calls = g_fcs_bad_cb_calls;
     ofdm_rx_destroy(rx);
-    printf("[PASS] fcs_bad MPDUs are not delivered to on_mpdu\n");
+    free(buf);
+    return 0;
+}
+
+static void test_fcs_bad_not_delivered(void)
+{
+    const char *good_cap = getenv("OIPC_ONBOARD_SYNTH_FCS_GOOD");
+    if (!good_cap) good_cap = "build/synth_fcs_pair.iq";
+    const char *bad_cap = getenv("OIPC_ONBOARD_SYNTH_FCS_BAD");
+    if (!bad_cap) bad_cap = "build/synth_fcs_pair_bad.iq";
+    fcs_probe_result_t good = {0}, bad = {0};
+    if (run_fcs_probe(good_cap, &good) != 0 || run_fcs_probe(bad_cap, &bad) != 0) {
+        printf("[SKIP] fcs_bad delivery test (%s / %s absent)\n", good_cap, bad_cap);
+        return;
+    }
+    assert(good.bursts_detected > 0);
+    assert(good.fcs_ok > 0);
+    assert(good.fcs_bad == 0);
+    assert(good.cb_calls == (int)good.fcs_ok);
+    assert(bad.bursts_detected > 0);
+    assert(bad.fcs_ok > 0);
+    assert(bad.fcs_bad > 0);
+    assert(bad.fcs_ok < good.fcs_ok);
+    assert(bad.cb_calls == (int)bad.fcs_ok);
+    printf("[PASS] mixed good/bad FCS replay delivers only good MPDUs (good ok=%llu, bad ok=%llu bad=%llu)\n",
+           (unsigned long long)good.fcs_ok,
+           (unsigned long long)bad.fcs_ok,
+           (unsigned long long)bad.fcs_bad);
 }
 
 static void test_per_burst_4ant_nonclipping_selection(void)

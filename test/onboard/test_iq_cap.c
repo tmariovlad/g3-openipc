@@ -180,6 +180,8 @@ static void test_preflight_guards(void)
 
 static void test_gapless_gain_msg_bytes(void)
 {
+    /* Regression lock: these vectors intentionally freeze the current wire image so
+     * future refactors cannot silently change outbound register writes. */
     static const int k_dbs[3] = {-20, 0, 31};
     static const uint32_t k_addrs[5] = {
         0x71277468u, 0x712775a4u, 0x712776e0u, 0x7127781cu, 0x71277958u
@@ -220,7 +222,7 @@ static void test_gapless_gain_msg_bytes(void)
         memcpy(&ws, p, 4u); memcpy(&vs, p + 4u, 4u);
         assert(ws == 0x71248f40u && vs == 1u);
     }
-    printf("[PASS] gapless gain wire message matches mods/analog/view/radio.c byte-for-byte (-20/0/+31 dB)\n");
+    printf("[PASS] gapless gain wire-message regression vectors stable (-20/0/+31 dB)\n");
 }
 
 int main(void)
