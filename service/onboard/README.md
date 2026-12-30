@@ -106,7 +106,8 @@ tests is `test/onboard/fake_radio.c`; nothing has run on goggles.**
   `ofdm_squelch_feed_cb`. HT20 at 30.72 MS/s has the same samples as
   half-clocked HT10 at 15.36 MS/s, so the decoder is unchanged: every
   frequency it names (`cfo_hz`) is half the real one, every time twice the real
-  one. A burst holds 0.87 ms, so the PSDU limits per MCS are those of 10 MHz.
+  one. The longest burst (`OFDM_MAX_BURST_RAW` samples) lasts half as long, so the
+  PSDU limits per MCS are those of 10 MHz.
 - **Level.** The radio's samples are 12 bits, full scale 2047. Its program sends
   the top 8 (packing shift 4), the scale of the 10 MHz stream; the client passes
   them on as they are. Frames with another shift, as OpenOFDM's program sends

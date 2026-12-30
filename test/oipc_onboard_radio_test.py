@@ -465,9 +465,9 @@ def test_20_burst_too_full(binary: Path, tmp: str) -> None:
     raw = decoder_limit("OFDM_MAX_BURST_RAW")
     longest = decoder_limit("OFDM_MAX_PSDU_BYTES")
     most, most_bytes = raw // 1228 + 1, raw * 1625 // 6144
-    many = most_bytes // longest
+    many, rest = divmod(most_bytes, longest)
     for lengths, kept in (([40] * (most + 5), list(range(most))),
-                          ([longest] * (many + 2) + [32], [*range(many), many + 2]),
+                          ([longest] * many + [rest + 1, rest], [*range(many), many + 1]),
                           ([100, longest + 1, 100], [0, 2])):
         run, got = burst_of(binary, tmp, lengths, 8)
         assert got == [(p, k, lengths[k]) for p in range(0, PACKETS, 8) for k in kept], (got, run.err)
