@@ -68,6 +68,8 @@ typedef struct {
     int (*put_back)(void *ctx, int attempt);
     /* 1 once DJI's firmware answers, 0 when it did not in time. */
     int (*is_back)(void *ctx);
+    /* After oipc_radio_untouched(): only start DJI's service again, which was stopped for a reset that never came. */
+    void (*resume)(void *ctx);
     void *ctx;
     int load_ms, alive_ms;          /* limits below; 0: the defaults */
 } oipc_radio_ops;
@@ -80,6 +82,7 @@ typedef struct {
     int own_fd, analog_fd, pipe_fd;
     pid_t guardian;
     const oipc_radio_ops *ops;
+    int untouched;
     char marker[512];
 } oipc_radio;
 
@@ -95,6 +98,8 @@ int oipc_radio_begin(oipc_radio *r, const char *analog_dir, int analog_fd, const
 int oipc_radio_alive(oipc_radio *r);
 /* The same question without a sign of life: the time limit stays the one of the load. */
 int oipc_radio_guarded(const oipc_radio *r);
+/* The radio was not reset after all, and will not be: it must not be reset at the end either, as an aircraft may use it. */
+void oipc_radio_untouched(oipc_radio *r);
 /* The radio goes back to DJI. Returns at once: the guardian does it and then frees the locks. If the guardian is gone,
  * this process does it before it returns. Without a guardian (the radio was not touched) only the locks are freed. */
 void oipc_radio_end(oipc_radio *r);

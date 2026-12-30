@@ -185,9 +185,21 @@ int oipc_radio_claim(oipc_radio *r, const char *run_dir, const char *run_root, i
 static volatile sig_atomic_t g_told;
 static void on_term(int sig) { (void)sig; g_told = 1; }
 
-/* Until the radio has to go back. Leaves the process when it was never touched. */
-static void wait_for_end(int fd, const oipc_radio_ops *ops, pid_t receiver)
+#define UNTOUCHED 'u'       /* over the pipe; any other byte is a sign of life */
+
+/* As read(). */
+static ssize_t hear(int fd, int *untouched)
 {
+    char b[64];
+    const ssize_t n = read(fd, b, sizeof b);
+    if (n > 0 && memchr(b, UNTOUCHED, (size_t)n)) *untouched = 1;
+    return n;
+}
+
+/* Until the radio has to go back. 1 when it was never reset. */
+static int wait_for_end(int fd, const oipc_radio_ops *ops, pid_t receiver)
+{
+    int untouched = 0;
     const int load_ms = ops->load_ms ? ops->load_ms : OIPC_RADIO_LOAD_MS;
     const int alive_ms = ops->alive_ms ? ops->alive_ms : OIPC_RADIO_ALIVE_MS;
     int64_t last = mono_ms();
@@ -195,9 +207,8 @@ static void wait_for_end(int fd, const oipc_radio_ops *ops, pid_t receiver)
     while (!g_told) {
         struct pollfd p = { .fd = fd, .events = POLLIN };
         if (poll(&p, 1, POLL_MS) > 0) {
-            char b[64];
-            const ssize_t n = read(fd, b, sizeof b);
-            if (n == 0) return;                 /* ended, or died */
+            const ssize_t n = hear(fd, &untouched);
+            if (n == 0) return untouched;       /* ended, or died */
             if (n > 0) {
                 last = mono_ms();
                 limit = alive_ms;
@@ -211,10 +222,17 @@ static void wait_for_end(int fd, const oipc_radio_ops *ops, pid_t receiver)
     /* It may be in the middle of a load, and two must not work on the radio: not before it is gone. */
     if (getppid() == receiver) (void)kill(receiver, SIGKILL);
     for (const int64_t end = mono_ms() + GONE_MS; getppid() == receiver && mono_ms() < end;) usleep(1000);
+    while (hear(fd, &untouched) > 0) { }        /* what it still said */
+    return untouched;
 }
 
-static int restore(const oipc_radio_ops *ops, const char *marker)
+static int restore(const oipc_radio_ops *ops, int untouched, const char *marker)
 {
+    if (untouched) {
+        ops->resume(ops->ctx);
+        (void)unlink(marker);
+        return 0;
+    }
     for (int i = 0; i < RESTORE_TRIES; i++) {
         if (ops->put_back(ops->ctx, i) == 0 && ops->is_back(ops->ctx)) {
             (void)unlink(marker);
@@ -279,8 +297,8 @@ int oipc_radio_begin(oipc_radio *r, const char *analog_dir, int analog_fd, const
         signal(SIGPIPE, SIG_IGN);
         sigprocmask(SIG_SETMASK, &old, NULL);
         close(p[1]);
-        wait_for_end(p[0], ops, receiver);
-        _exit(restore(ops, r->marker) == 0 ? 0 : 1);
+        const int untouched = wait_for_end(p[0], ops, receiver);
+        _exit(restore(ops, untouched, r->marker) == 0 ? 0 : 1);
     }
     sigprocmask(SIG_SETMASK, &old, NULL);
     close(p[0]);
@@ -309,6 +327,13 @@ int oipc_radio_guarded(const oipc_radio *r)
     return r->pipe_fd >= 0 && poll(&p, 1, 0) >= 0 && !(p.revents & (POLLERR | POLLHUP | POLLNVAL)) ? 0 : -1;
 }
 
+void oipc_radio_untouched(oipc_radio *r)
+{
+    const char word = UNTOUCHED;
+    r->untouched = 1;
+    if (r->pipe_fd >= 0) (void)!write(r->pipe_fd, &word, 1);
+}
+
 /* A closed pipe alone does not say that it cannot reset the radio any more: only its exit status does. */
 static int guardian_dead(pid_t guardian)
 {
@@ -325,7 +350,7 @@ void oipc_radio_end(oipc_radio *r)
 {
     if (r->pipe_fd >= 0 && oipc_radio_guarded(r) != 0) {
         fprintf(stderr, "radio: the guardian is gone, putting DJI's firmware back without it\n");
-        if (guardian_dead(r->guardian)) (void)restore(r->ops, r->marker);
+        if (guardian_dead(r->guardian)) (void)restore(r->ops, r->untouched, r->marker);
     }
     /* The guardian has copies of the locks, so they stay taken until it ends. */
     close_fd(&r->pipe_fd);

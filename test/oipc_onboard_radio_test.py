@@ -436,6 +436,37 @@ def test_20_requests(binary: Path, tmp: str) -> None:
     assert run.stat("usb_lost") == 0 and run.stat("ant") == 2 and run.stat("agc") == 0, run.err
 
 
+def test_warm_start(binary: Path, tmp: str) -> None:
+    """The watchdog stops at 82 C. A start needs less than 75, or it would run into that again and again."""
+    run = Run(binary, tmp, 20, soc=75000).start()
+    assert run.end() != 0 and run.log() == [] and "too warm to start (75 C" in run.err, (run.log(), run.err)
+    run = Run(binary, tmp, 20, soc=74900).start()
+    run.wait_outs(4)
+    assert run.end(stop=True) == 0, run.err
+
+
+def test_hot_while_loading(binary: Path, tmp: str) -> None:
+    run = Run(binary, tmp, 20, soc_then=82000).start()
+    assert run.end() == 1 and "got too hot (82 C)" in run.err, run.err
+    assert run.log() == [f"load {run.own_hook}", "put back 0"], run.log()
+
+
+def test_armed_while_the_service_stops(binary: Path, tmp: str) -> None:
+    """The radio is still DJI's and the aircraft uses it: no reset, neither for the load nor at the end."""
+    run = Run(binary, tmp, 20, armed=1).start()
+    assert run.end() != 0 and "O4 aircraft is armed" in run.err, run.err
+    assert run.log() == [f"load {run.own_hook}", "service on"], run.log()
+
+
+def test_guardian_killed(binary: Path, tmp: str) -> None:
+    """The receiver stops, in the middle of a load too, and puts the radio back itself."""
+    for when in ("load", "stream"):
+        run = Run(binary, tmp, 20, guardian=when).start()
+        assert run.end() == 1 and "guardian is gone" in run.err, run.err
+        assert steps(run)[-2:] == ["guardian killed", "put back 0 by the receiver"], (when, steps(run))
+        assert when == "stream" or len(run.log()) == 3, run.log()
+
+
 def test_20_choices(binary: Path, tmp: str) -> None:
     """The antenna, the radio's 500 kHz shift and the gain can be set for a test on the bench."""
     run = Run(binary, tmp, 20)

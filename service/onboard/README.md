@@ -88,9 +88,13 @@ commit `6511e516c225375950d3e0d9d5ceb6f2df4fd497`
     programs and kills them 3 s later) and when the receiver hangs for 15 s.
   - The processor's temperature comes from its own monitor (`omc`), not from log
     lines, none of which gives it. No reading, or none that changes for a minute,
-    stops the radio like 82 C does.
+    stops the radio like 82 C does. A start needs less than 75 C, so that a stop
+    for heat is not followed by the next start a degree lower. It is watched
+    during the load too.
   - No start while it cannot be known whether an O4 aircraft is armed. The Analog
-    mod writes that, so that mod must be installed and on.
+    mod writes that, so that mod must be installed and on. Looked at again right
+    before the reset; if one was armed since, DJI's service starts again and the
+    radio is not reset at all.
   - No start while OpenOFDM, fpvOS, Walksnail or Raven has the radio.
   - DJI's 2.4 GHz module is left alone for the first minute after power-on.
   - A radio that cannot be moved off O4's channels counts as a failed load, and

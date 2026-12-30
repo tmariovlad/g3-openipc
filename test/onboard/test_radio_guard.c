@@ -111,7 +111,13 @@ static int is_back(void *ctx)
     return 1;
 }
 
-static oipc_radio_ops g_ops = { put_back, is_back, NULL, 0, 0 };
+static void resume(void *ctx)
+{
+    (void)ctx;
+    event("service on");
+}
+
+static oipc_radio_ops g_ops = { put_back, is_back, resume, NULL, 0, 0 };
 
 static int analog_lock(void)
 {
@@ -483,6 +489,42 @@ static void test_guarded_is_no_sign_of_life(void)
     CHECK(wait_free(5000));
 }
 
+/* An aircraft was armed before the radio was reset: only DJI's service starts again. Also when tinkerglass stops the
+ * guardian, and when the guardian was killed. */
+static void test_untouched(void)
+{
+    enum { ENDS, GUARDIAN_TOLD, GUARDIAN_KILLED };
+    for (int how = ENDS; how <= GUARDIAN_KILLED; how++) {
+        int st;
+        fresh();
+        const pid_t a = fork();
+        if (a == 0) {
+            oipc_radio r;
+            char err[200];
+            signal(SIGPIPE, SIG_IGN);
+            oipc_radio_init(&r);
+            CHECK(oipc_radio_claim(&r, g_run, g_run_root, 1000, NULL, err, sizeof err) == 0);
+            CHECK(oipc_radio_begin(&r, g_analog, analog_lock(), &g_ops, err, sizeof err) == 0);
+            if (how == GUARDIAN_KILLED) {
+                CHECK(kill(r.guardian, SIGKILL) == 0);
+                for (int i = 0; i < 200 && oipc_radio_guarded(&r) == 0; i++) usleep(5000);
+            }
+            if (how == GUARDIAN_TOLD) CHECK(kill(r.guardian, SIGSTOP) == 0);
+            oipc_radio_untouched(&r);
+            if (how == GUARDIAN_TOLD) {
+                CHECK(kill(r.guardian, SIGTERM) == 0 && kill(r.guardian, SIGCONT) == 0);
+                for (;;) pause();
+            }
+            oipc_radio_end(&r);
+            _exit(0);
+        }
+        CHECK(waitpid(a, &st, 0) == a && (how == GUARDIAN_TOLD ? WIFSIGNALED(st) : WIFEXITED(st) && WEXITSTATUS(st) == 0));
+        CHECK(wait_free(5000));
+        CHECK(strcmp(events(), "service on\n") == 0);
+        CHECK(!there(g_analog, "radio"));
+    }
+}
+
 /* The guardian kills a receiver that hangs, and touches the radio only once it is gone. */
 static void test_receiver_ends_late(void)
 {
@@ -556,6 +598,7 @@ int main(void)
     test_end_without_guardian();
     test_guarded_is_no_sign_of_life();
     test_receiver_ends_late();
+    test_untouched();
     char cmd[300];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", g_dir);
     CHECK(system(cmd) == 0);

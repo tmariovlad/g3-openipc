@@ -289,6 +289,12 @@ int iqcap_radio_put_back(void *ctx, int attempt)
     return 0;
 }
 
+void iqcap_radio_resume(void *ctx)
+{
+    (void)ctx;
+    (void)agent_set(SDRS_AGENT, SDRS_AGENT_SVC, 1, 0);
+}
+
 int iqcap_radio_is_back(void *ctx)
 {
     (void)ctx;
@@ -421,8 +427,8 @@ static int boot_put(uint32_t at, const uint8_t *b, size_t n, void *ctx)
     return fb_send(boot->usb, NULL, b, n) < 0 ? -1 : console_cmd(boot->tty, o, sizeof(o), cmd);
 }
 
-int iqcap_radio_load_unmodified(const char *hook_path, iqcap_second_t *second, const volatile sig_atomic_t *stop,
-                                char *errbuf, size_t errlen)
+int iqcap_radio_load_unmodified(const char *hook_path, iqcap_second_t *second, iqcap_may_cb may, void *ctx,
+                                const volatile sig_atomic_t *stop, char *errbuf, size_t errlen)
 {
     if (errbuf && errlen) errbuf[0] = '\0';
 
@@ -431,14 +437,23 @@ int iqcap_radio_load_unmodified(const char *hook_path, iqcap_second_t *second, c
     if (!hook || n < IQCAP_HOOK_MIN_BYTES) {
         free(hook);
         if (errbuf && errlen) snprintf(errbuf, errlen, "cannot load hook %s", hook_path);
-        return -1;
+        return IQCAP_UNTOUCHED;
     }
     n = (n + 3u) & ~(size_t)3u;
 
+    if (may(ctx, 1, errbuf, errlen) != 0) {
+        free(hook);
+        return IQCAP_UNTOUCHED;
+    }
     if (agent_set(SDRS_AGENT, SDRS_AGENT_SVC, 0, AGENT_TIMEOUT_MS) < 0) {
         free(hook);
         if (errbuf && errlen) snprintf(errbuf, errlen, "failed stopping stock service (%s)", SDRS_AGENT);
-        return -1;
+        return IQCAP_UNTOUCHED;
+    }
+    /* Again: the service may have taken seconds to stop, and an aircraft armed since then loses its picture for good. */
+    if (may(ctx, 1, errbuf, errlen) != 0) {
+        free(hook);
+        return IQCAP_UNTOUCHED;
     }
     if (radio_reset(2000) < 0) {
         free(hook);
@@ -492,6 +507,7 @@ int iqcap_radio_load_unmodified(const char *hook_path, iqcap_second_t *second, c
             if (errbuf && errlen) snprintf(errbuf, errlen, "aborted by signal before stage %s", STAGES[i].part);
             goto fail;
         }
+        if (may(ctx, 0, errbuf, errlen) != 0) goto fail;
         size_t sn = 0;
         uint8_t *sb = slurp(STAGES[i].file, 0xfffffu, &sn);
         if (!sb) {
@@ -1122,10 +1138,11 @@ void iqcap_gfsk_back(void) {}
 int  iqcap_gfsk_quiet(void) { return 0; }
 int  iqcap_radio_put_back(void *ctx, int attempt) { (void)ctx; (void)attempt; return -1; }
 int  iqcap_radio_is_back(void *ctx) { (void)ctx; return 0; }
-int  iqcap_radio_load_unmodified(const char *hook_path, iqcap_second_t *second, const volatile sig_atomic_t *stop,
-                                 char *errbuf, size_t errlen)
+void iqcap_radio_resume(void *ctx) { (void)ctx; }
+int  iqcap_radio_load_unmodified(const char *hook_path, iqcap_second_t *second, iqcap_may_cb may, void *ctx,
+                                 const volatile sig_atomic_t *stop, char *errbuf, size_t errlen)
 {
-    (void)hook_path; (void)second; (void)stop;
+    (void)hook_path; (void)second; (void)may; (void)ctx; (void)stop;
     if (errbuf && errlen) snprintf(errbuf, errlen, "hardware capture unavailable on host build");
     return -1;
 }

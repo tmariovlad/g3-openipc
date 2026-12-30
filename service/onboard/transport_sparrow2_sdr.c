@@ -1613,12 +1613,50 @@ static void sparrow2_close(falcon_rx_transport_t *t)
 }
 
 #ifdef __ANDROID__
-static const oipc_radio_ops SP2_RADIO_OPS = { iqcap_radio_put_back, iqcap_radio_is_back, NULL, 0, 0 };
+static const oipc_radio_ops SP2_RADIO_OPS = { iqcap_radio_put_back, iqcap_radio_is_back, iqcap_radio_resume, NULL, 0, 0 };
 
 static void sp2_env_path(char *out, size_t cap, const char *name, const char *fallback)
 {
     const char *v = getenv(name);
     snprintf(out, cap, "%s", v && *v ? v : fallback);
+}
+
+/* No O4 aircraft may be armed, and the goggles have to be cooler than where the watchdog stops: a radio that was just
+ * stopped for its heat must not start again a degree below that. */
+static int sp2_may_start(const sp2_ctx_t *s, char *err, size_t errlen)
+{
+    const oipc_aircraft air = oipc_aircraft_state(s->analog_dir, s->run_root);
+    if (air != OIPC_AIRCRAFT_NONE) {
+        snprintf(err, errlen, "%s", air == OIPC_AIRCRAFT_ARMED ? "an O4 aircraft is armed"
+                 : "cannot tell whether an O4 aircraft is armed: the Analog FPV mod must be on");
+        return -1;
+    }
+    int milli[OIPC_SOC_SENSORS];
+    const int sensors = oipc_soc_read(OIPC_SOC_MONITOR, milli);
+    for (int i = 0; i < sensors; i++) {
+        if (milli[i] / 1000 >= IQCAP_THERMAL_WARN_C) {
+            snprintf(err, errlen, "the goggles are too warm to start (%d C, not below %d)", milli[i] / 1000, IQCAP_THERMAL_WARN_C);
+            return -1;
+        }
+    }
+    if (sensors == 0) snprintf(err, errlen, "the processor's temperature cannot be read");
+    return sensors > 0 ? 0 : -1;
+}
+
+/* iqcap_may_cb */
+static int sp2_may_load(void *ctx, int reset_next, char *err, size_t errlen)
+{
+    sp2_ctx_t *s = (sp2_ctx_t *)ctx;
+    if (oipc_radio_guarded(&s->radio) != 0) {
+        snprintf(err, errlen, "the radio's guardian is gone");
+        return -1;
+    }
+    if (reset_next) return sp2_may_start(s, err, errlen);
+    const oipc_heat heat = oipc_heat_step(&s->heat, sp2_uptime_ms());
+    if (heat != OIPC_HEAT_HOT && heat != OIPC_HEAT_UNKNOWN) return 0;
+    snprintf(err, errlen, heat == OIPC_HEAT_HOT ? "the goggles got too hot (%d C)" : "the processor's temperature is not measured any more, last %d C",
+             s->heat.c);
+    return -1;
 }
 
 /* Every reason not to touch the radio, then the guardian, then the load. After a failure oipc_radio_end() does what is
@@ -1649,22 +1687,7 @@ static int sp2_take_radio(sp2_ctx_t *s, const volatile sig_atomic_t *stop, char 
     if (oipc_radio_claim(&s->radio, run_dir, s->run_root, OIPC_RADIO_CLAIM_MS, stop, err, errlen) != 0) return -1;
     if (iqcap_check_live_preflight(s->analog_dir, s->hook_path, &analog_fd, err, errlen) != 0) return -1;
     s->radio.analog_fd = analog_fd;
-    if (oipc_aircraft_state(s->analog_dir, s->run_root) != OIPC_AIRCRAFT_NONE) {
-        snprintf(err, errlen, "cannot tell whether an O4 aircraft is armed: the Analog FPV mod must be on");
-        return -1;
-    }
-    int milli[OIPC_SOC_SENSORS];
-    const int sensors = oipc_soc_read(OIPC_SOC_MONITOR, milli);
-    for (int i = 0; i < sensors; i++) {
-        if (milli[i] / 1000 >= IQCAP_THERMAL_CUTOFF_C) {
-            snprintf(err, errlen, "the goggles are too hot (%d C)", milli[i] / 1000);
-            return -1;
-        }
-    }
-    if (sensors == 0) {
-        snprintf(err, errlen, "the processor's temperature cannot be read");
-        return -1;
-    }
+    if (sp2_may_start(s, err, errlen) != 0) return -1;
     if (oipc_radio_begin(&s->radio, s->analog_dir, analog_fd, &SP2_RADIO_OPS, err, errlen) != 0) return -1;
     iqcap_second_t second = { .path = "" };
     if (s->four) {
@@ -1672,8 +1695,10 @@ static int sp2_take_radio(sp2_ctx_t *s, const volatile sig_atomic_t *stop, char 
         snprintf(second.path, sizeof(second.path), "%.*s" IQCAP_OWN_SECOND_NAME,
                  slash ? (int)(slash + 1 - s->hook_path) : 0, s->hook_path);
     }
-    int loaded = iqcap_radio_load_unmodified(s->hook_path, s->four ? &second : NULL, stop, err, errlen);
-    if (loaded == IQCAP_LOAD_AGAIN) loaded = iqcap_radio_load_unmodified(s->hook_path, NULL, stop, err, errlen);
+    oipc_heat_init(&s->heat, OIPC_SOC_MONITOR, IQCAP_THERMAL_WARN_C, IQCAP_THERMAL_CUTOFF_C, sp2_uptime_ms());
+    int loaded = iqcap_radio_load_unmodified(s->hook_path, s->four ? &second : NULL, sp2_may_load, s, stop, err, errlen);
+    if (loaded == IQCAP_UNTOUCHED) oipc_radio_untouched(&s->radio);
+    if (loaded == IQCAP_LOAD_AGAIN) loaded = iqcap_radio_load_unmodified(s->hook_path, NULL, sp2_may_load, s, stop, err, errlen);
     if (loaded != 0) return -1;
     if (s->four && !second.loaded) sp2_one_antenna(s, second.why);
     oipc_heat_init(&s->heat, OIPC_SOC_MONITOR, IQCAP_THERMAL_WARN_C, IQCAP_THERMAL_CUTOFF_C, sp2_uptime_ms());

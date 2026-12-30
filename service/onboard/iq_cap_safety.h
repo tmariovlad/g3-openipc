@@ -114,6 +114,7 @@ typedef struct {
 } iqcap_second_io_t;
 
 #define IQCAP_LOAD_AGAIN 1
+#define IQCAP_UNTOUCHED  2
 /* Puts it where the second core will find it, after the firmware's words were verified and before any core is started. The
  * core runs it only through its idle loop's word, so that is written last, once the whole image was read back and
  * the shared page is clear, and only over DJI's word. image has n bytes and 3 more, or is NULL.
@@ -160,9 +161,14 @@ int    iqcap_gfsk_quiet(void);
 /* The two halves of a restore, for oipc_radio_ops. */
 int    iqcap_radio_put_back(void *ctx, int attempt);
 int    iqcap_radio_is_back(void *ctx);
-/* second: the second core's program too, or NULL. 0, -1, or IQCAP_LOAD_AGAIN: call it again with NULL there. */
-int    iqcap_radio_load_unmodified(const char *hook_path, iqcap_second_t *second, const volatile sig_atomic_t *stop,
-                                   char *errbuf, size_t errlen);
+void   iqcap_radio_resume(void *ctx);
+/* Whether a load may go on: 0, or the reason not to in err. reset_next: the radio is still DJI's, and is reset right
+ * after this, or once DJI's service has stopped; else it is ours already. */
+typedef int (*iqcap_may_cb)(void *ctx, int reset_next, char *err, size_t errlen);
+/* second: the second core's program too, or NULL. 0, -1, IQCAP_LOAD_AGAIN: call it again with NULL there, or
+ * IQCAP_UNTOUCHED: it failed before this call reset the radio, though DJI's service may be stopped. */
+int    iqcap_radio_load_unmodified(const char *hook_path, iqcap_second_t *second, iqcap_may_cb may, void *ctx,
+                                   const volatile sig_atomic_t *stop, char *errbuf, size_t errlen);
 int    iqcap_radio_open_hooked(int *ep_in, int *ep_out, const volatile sig_atomic_t *stop);
 /* What the program in the radio answers to a PING: its protocol number, and `cap` words about its state at most.
  * The number of words, or -1 without an answer. */

@@ -25,6 +25,10 @@
  *   OIPC_FAKE_RADIO_IDLE_THEN the same after the check of the firmware's words (default: no change)
  *   OIPC_FAKE_RADIO_FOUR   what goes wrong with streams of four antennas: refused, unflagged, or silent: the second core
  *                          stops in the middle of one and never answers again
+ *   OIPC_FAKE_RADIO_SOC    the processor's temperature in millidegrees before a start (default 45000), and
+ *   OIPC_FAKE_RADIO_SOC_THEN the same afterwards
+ *   OIPC_FAKE_RADIO_ARMED  an O4 aircraft is armed while DJI's service stops
+ *   OIPC_FAKE_RADIO_GUARDIAN when the guardian is killed: load, or stream
  *   OIPC_FAKE_RADIO_FRAMES the lengths of the frames, checksum included, that the decoder finds where there is one, e.g.
  *                          "300 60": a burst of several without a capture of it. The real one decides when it is found
  *   OIPC_FAKE_RADIO_EVERY  only in every so many packets, by their sequence number; the others vanish (default 1)
@@ -47,6 +51,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -122,6 +127,29 @@ static void note_bytes(const char *what, const void *data, size_t len)
     if (len * 2u >= sizeof(hex)) abort();
     for (size_t i = 0; i < len; i++) snprintf(hex + 2u * i, 3, "%02x", ((const uint8_t *)data)[i]);
     note("%s %s", what, hex);
+}
+
+/* ---- the guardian ---- */
+
+static pid_t g_receiver, g_guardian;
+
+pid_t __real_fork(void);
+pid_t __wrap_fork(void)
+{
+    g_receiver = getpid();
+    const pid_t pid = __real_fork();
+    if (pid > 0) g_guardian = pid;
+    return pid;
+}
+
+static void kill_guardian(const char *when)
+{
+    const char *v = getenv("OIPC_FAKE_RADIO_GUARDIAN");
+    siginfo_t si;
+    if (!v || strcmp(v, when) != 0 || !g_guardian) return;
+    if (kill(g_guardian, SIGKILL) != 0 || waitid(P_PID, (id_t)g_guardian, &si, WEXITED | WNOWAIT) != 0) abort();
+    g_guardian = 0;
+    note("guardian killed");
 }
 
 /* ---- one stream ---- */
@@ -278,6 +306,7 @@ static int submit(struct usbdevfs_urb *u)
     }
     if (u->endpoint != EP_OUT || (size_t)u->buffer_length < sizeof(req_t) || g_jobs_n == MAX_JOBS) abort();
     note_bytes("out", u->buffer, (size_t)u->buffer_length);
+    if (g_frames_sent > 0u) kill_guardian("stream");
     job_t j;
     memcpy(&j.q, u->buffer, sizeof(j.q));
     if (j.q.magic != HOOK_MAGIC || (j.q.cmd != CMD_WRITE && j.q.cmd != CMD_STREAM)) abort();
@@ -512,10 +541,21 @@ static int firmware_word(uint32_t addr, uint32_t *out, void *ctx)
     return 0;
 }
 
-int __wrap_iqcap_radio_load_unmodified(const char *hook_path, iqcap_second_t *second, const volatile sig_atomic_t *stop,
-                                       char *errbuf, size_t errlen)
+int __wrap_iqcap_radio_load_unmodified(const char *hook_path, iqcap_second_t *second, iqcap_may_cb may, void *ctx,
+                                       const volatile sig_atomic_t *stop, char *errbuf, size_t errlen)
 {
+    if (may(ctx, 1, errbuf, errlen) != 0) return IQCAP_UNTOUCHED;
     note("load %s", hook_path);
+    if (getenv("OIPC_FAKE_RADIO_ARMED")) {
+        char flying[512];
+        snprintf(flying, sizeof(flying), "%s/flying", getenv("FALCON_ANALOG_DIR"));
+        close(open(flying, O_WRONLY | O_CREAT | O_CLOEXEC, 0644));
+    }
+    if (may(ctx, 1, errbuf, errlen) != 0) return IQCAP_UNTOUCHED;
+    for (int stage = 0; stage < 3; stage++) {
+        if (may(ctx, 0, errbuf, errlen) != 0) return -1;
+        if (stage == 0) kill_guardian("load");
+    }
     FILE *f = fopen(hook_path, "rb");
     if (!f) abort();
     g_program_len = fread(g_program, 1, sizeof(g_program), f);
@@ -551,21 +591,27 @@ int __wrap_iqcap_radio_load_unmodified(const char *hook_path, iqcap_second_t *se
 }
 
 int __wrap_iqcap_gfsk_quiet(void) { return 0; }
-int __wrap_iqcap_radio_put_back(void *ctx, int attempt) { (void)ctx; note("put back %d", attempt); return 0; }
+int __wrap_iqcap_radio_put_back(void *ctx, int attempt)
+{
+    (void)ctx;
+    note("put back %d%s", attempt, getpid() == g_receiver ? " by the receiver" : "");
+    return 0;
+}
+void __wrap_iqcap_radio_resume(void *ctx) { (void)ctx; note("service on"); }
 int __wrap_iqcap_radio_is_back(void *ctx) { (void)ctx; return 1; }
 
 int __wrap_oipc_soc_read(const char *dir, int milli[OIPC_SOC_SENSORS])
 {
     (void)dir;
-    milli[0] = 45000;
+    milli[0] = (int)env_num("OIPC_FAKE_RADIO_SOC", 45000);
     return 1;
 }
 
 oipc_heat __wrap_oipc_heat_step(oipc_heat_watch *w, int64_t now_ms)
 {
     (void)now_ms;
-    w->c = 45;
-    return OIPC_HEAT_OK;
+    w->c = (int)env_num("OIPC_FAKE_RADIO_SOC_THEN", 45000) / 1000;
+    return w->c >= w->hot_c ? OIPC_HEAT_HOT : OIPC_HEAT_OK;
 }
 
 /* ---- the decoder's hand-over ---- */
