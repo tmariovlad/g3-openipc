@@ -147,6 +147,13 @@ start all_arrive joined_4ant 4 4 --mcs 2 --joined 80 --bytes 1400
 start all_arrive after_block_ack 4 1 --mcs 2 --block-ack 80
 start all_arrive after_block_ack_4ant 4 4 --mcs 4 --block-ack 80
 
+# Signals not much stronger than the noise: the squelch has to see them begin, and must not see them end too early.
+start all_arrive weak_mcs0 8 1 --mcs 0 --snr 7 --level 5
+start all_arrive weak_mcs0_4ant 8 4 --mcs 0 --snr 5 --level 14
+start all_arrive weak_mcs1_4ant 8 4 --mcs 1 --snr 5 --level 14
+# Noise louder than any signal elsewhere: after a while it has to count as noise all the same.
+start all_arrive loud_noise 4 1 --mcs 1 --snr 8 --level 60 --lead 500000
+
 # Two symbols of 16-QAM: the preamble must not decide what the amplifier does.
 start all_arrive short_mcs4 24 1 --mcs 4 --bytes 30
 

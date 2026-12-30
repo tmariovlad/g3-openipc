@@ -1145,7 +1145,7 @@ static inline void llr64(double w, double bnd, int8_t out[3])
     const double a = fabs(w), over1 = fmax(0.0, a - bnd), over2 = fmax(0.0, a - 2.0 * bnd), over3 = fmax(0.0, a - 3.0 * bnd);
     const double sign = a + over1 + over2 + over3;
     const double l[3] = {w < 0.0 ? -sign : sign, 2.0 * bnd - a + fmax(0.0, bnd - a) - over3, bnd - fabs(a - 2.0 * bnd)};
-    for (int b = 0; b < 3; b++) out[b] = (int8_t)lrint(fmin(7.0, fmax(-7.0, l[b])));
+    for (int b = 0; b < 3; b++) out[b] = (int8_t)floor(fmin(7.0, fmax(-7.0, l[b])) + 0.5);
 }
 
 #if defined(__ARM_FEATURE_QRDMX) && defined(__ARM_NEON)

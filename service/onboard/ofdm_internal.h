@@ -111,6 +111,7 @@ struct ofdm_rx {
 
     /* Adaptive noise floor (mean per-sample I^2+Q^2 in int8 units, Q8 fixed-point) */
     uint32_t noise_q8;
+    uint32_t floor_min, floor_blocks; /* least power of a block, and the blocks seen, since the floor was last raised to it */
     int      noise_init;
     uint32_t sq_pwr_hist[4];
     int      sq_hist_pos;

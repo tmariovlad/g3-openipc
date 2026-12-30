@@ -232,11 +232,13 @@ def make_psdu(length: int, seq: int, good: bool = True) -> bytes:
 
 
 def receive(rng, frames, antennas: int, snr_db: float, echo: float = 0.0, ppm: float = 0.0,
-            echo_delay: float = 2.0) -> np.ndarray:
+            echo_delay: float = 2.0, level: float = 28.0,
+            lead: int = 3000) -> np.ndarray:
     """What the radio samples at 192/125 of the channel's rate, [antennas, n, 2] int8. Every chain reaches every antenna with
-    its own phase and, with echo > 0, one echo of that amplitude so many samples later. ppm: how much faster the sender's clock is."""
+    its own phase and, with echo > 0, one echo of that amplitude so many samples later. ppm: how much faster the sender's clock is.
+    level: rms of the samples during a frame. lead: samples of noise before the first."""
     fs_ratio = 192 / 125
-    parts = [np.zeros((antennas, 3000), complex)]
+    parts = [np.zeros((antennas, lead), complex)]
     for w in frames:
         n = 125 * -(-(w.shape[1] + 125) // 125)
         spec = np.fft.fft(w, n, axis=1)
@@ -259,7 +261,7 @@ def receive(rng, frames, antennas: int, snr_db: float, echo: float = 0.0, ppm: f
     x = np.concatenate(parts, 1)
     noise = 10 ** (-snr_db / 20) / np.sqrt(2) * np.sqrt(fs_ratio)
     x = x + noise * (rng.normal(size=x.shape) + 1j * rng.normal(size=x.shape))
-    x *= 28.0 / np.sqrt(1 + echo * echo + 2 * noise * noise)
+    x *= level / np.sqrt(1 + echo * echo + 2 * noise * noise)
     return np.clip(np.rint(np.stack((x.real, x.imag), -1)), -127, 127).astype(np.int8)
 
 
@@ -290,6 +292,8 @@ def main() -> int:
     ap.add_argument("--l-sig-length", type=int)
     ap.add_argument("--bad-fcs", action="store_true")
     ap.add_argument("--ht-sig", action="append", default=[], metavar="BIT=VALUE", help="change a bit of HT-SIG only")
+    ap.add_argument("--level", type=float, default=28.0, help="rms of the samples during a frame")
+    ap.add_argument("--lead", type=int, default=3000, help="samples of noise before the first frame")
     ap.add_argument("--seed", type=int, default=5)
     a = ap.parse_args()
     rng = np.random.default_rng(a.seed)
@@ -304,7 +308,7 @@ def main() -> int:
         frames = [joined([block_ack(f.shape[0]), f], a.block_ack) for f in frames]
     if a.joined is not None:
         frames = [joined(frames, a.joined)]
-    write_capture(a.out, receive(rng, frames, a.antennas, a.snr, a.echo, a.ppm, a.echo_delay))
+    write_capture(a.out, receive(rng, frames, a.antennas, a.snr, a.echo, a.ppm, a.echo_delay, a.level, a.lead))
     return 0
 
 
