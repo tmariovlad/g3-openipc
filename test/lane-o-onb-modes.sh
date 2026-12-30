@@ -122,6 +122,25 @@ NEED=ht_sgi start all_arrive sgi_long_slow 2 1 --sgi --stbc --mcs 1 --bytes 4053
 NEED=ht_sgi start all_arrive sgi_joined 4 1 --sgi --mcs 2 --joined 80
 NEED=mrc_ok start all_arrive sgi_rescued 8 4 --sgi --mcs 3 --snr 10
 
+# What one real unit sends with the settings -B 20 -M 7 -S 1 -L 1
+NEED=ht_ldpc start all_arrive unit_mcs7 4 1 --stbc --ldpc --mcs 7 --bytes 2468 --echo 0.3 --snr 34
+NEED=ht_ldpc start all_arrive unit_mcs7_4ant 4 4 --stbc --ldpc --mcs 7 --bytes 2468 --echo 0.3 --snr 34
+
+# 64-QAM: MCS 5 to 7, at rates 2/3, 3/4 and 5/6
+for mcs in 5 6 7; do
+  start all_arrive "qam64_mcs$mcs" 4 1 --mcs "$mcs" --echo 0.3 --snr 34
+  start all_arrive "qam64_sgi_mcs$mcs" 4 1 --sgi --mcs "$mcs" --echo 0.3 --snr 34
+  start all_arrive "qam64_stbc_mcs$mcs" 4 1 --stbc --mcs "$mcs" --echo 0.3 --snr 34
+  start all_arrive "qam64_ldpc_mcs$mcs" 4 1 --ldpc --mcs "$mcs" --echo 0.3 --snr 34
+  start all_arrive "qam64_4ant_mcs$mcs" 4 4 --mcs "$mcs" --echo 0.3 --snr 34
+  start all_arrive "qam64_all_mcs$mcs" 4 4 --stbc --sgi --ldpc --mcs "$mcs" --echo 0.3 --snr 34
+  start all_arrive "qam64_long_mcs$mcs" 2 1 --mcs "$mcs" --bytes 4053 --ppm 40 --snr 34
+  start all_arrive "qam64_short_mcs$mcs" 12 1 --mcs "$mcs" --bytes 30 --snr 34
+done
+# Too weak for one antenna, although the others would call this a clean signal
+NEED=mrc_ok start all_arrive qam64_rescued_mcs5 8 4 --mcs 5 --snr 16.5 --bytes 1400 --echo 0.97 --echo-delay 1.5
+NEED=mrc_ok start all_arrive qam64_rescued_mcs7 8 4 --mcs 7 --snr 21 --bytes 1400 --echo 0.97 --echo-delay 1.5
+
 # Too little silence for the squelch to end the burst: 4 us at 20 MHz. A frame of another station may come first.
 start all_arrive joined 4 1 --mcs 2 --joined 80
 start all_arrive joined_4ant 4 4 --mcs 2 --joined 80 --bytes 1400

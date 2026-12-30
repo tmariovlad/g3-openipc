@@ -568,14 +568,14 @@ float ofdm_atan2f(float y, float x)
 typedef struct {
     uint8_t  is_ht;
     uint8_t  mcs_or_rate;  /* as in ofdm_pkt_meta_t */
-    uint8_t  bpsc;         /* coded bits on a tone: 1 = BPSK, 2 = QPSK, 4 = 16-QAM */
+    uint8_t  bpsc;         /* coded bits on a tone: 1 = BPSK, 2 = QPSK, 4 = 16-QAM, 6 = 64-QAM */
     uint8_t  rate;         /* ofdm_code_rate_t */
     uint8_t  stbc;
     uint16_t psdu_len;
     uint8_t  ldpc;
     uint8_t  sym_n;        /* samples of a data symbol: the FFT and a guard interval of 16, or of 8 when it is short */
     const int8_t  *tones;
-    const uint8_t *deint;  /* where in a symbol each coded bit is, for the convolutional code only */
+    const uint8_t *deint;  /* where in a symbol each coded bit is, for the convolutional code only; not for 64-QAM */
     size_t   n_tones, n_cbps, n_dbps, n_syms, info_bits;
     ofdm_ldpc_plan_t plan; /* with ldpc */
 } data_mode_t;
@@ -657,7 +657,6 @@ static int parse_htsig(ofdm_rx_t *rx, const uint8_t bits[48], data_mode_t *md)
     rx->stats.ht_stbc += stbc != 0u;
     rx->stats.ht_ldpc += ldpc;
     rx->stats.ht_sgi += sgi;
-    if (mcs > 4u) return -1;
     if (len < 14u || len > OFDM_MAX_PSDU_BYTES) return -1;
 
     memset(md, 0, sizeof(*md));
@@ -959,13 +958,13 @@ static inline void compute_sfo_lut(int16_t sfo_re[56], int16_t sfo_im[56],
  * this one. BPSK leaves the other axis empty. */
 static inline int highest_level(unsigned bpsc)
 {
-    return bpsc == 4u ? 3 : 1;
+    return bpsc == 6u ? 7 : bpsc == 4u ? 3 : 1;
 }
 
 /* Mean power of the points in the same units */
 static inline int point_power(unsigned bpsc)
 {
-    return bpsc == 4u ? 10 : (int)bpsc;
+    return bpsc == 6u ? 42 : bpsc == 4u ? 10 : (int)bpsc;
 }
 
 /* Soft-bit steps from one unit of those to the next, on a carrier of mean power. The soft bits hold +-7: a fixed scale that
@@ -1140,10 +1139,40 @@ static void compute_hdd_from_derotated(ofdm_rx_t *rx, size_t actual_syms,
     }
 }
 
+/* Max-log soft bits of one axis of 64-QAM. w: the received value, bnd: two units, where the inner points part (|x| = 2). */
+static inline void llr64(double w, double bnd, int8_t out[3])
+{
+    const double a = fabs(w), over1 = fmax(0.0, a - bnd), over2 = fmax(0.0, a - 2.0 * bnd), over3 = fmax(0.0, a - 3.0 * bnd);
+    const double sign = a + over1 + over2 + over3;
+    const double l[3] = {w < 0.0 ? -sign : sign, 2.0 * bnd - a + fmax(0.0, bnd - a) - over3, bnd - fabs(a - 2.0 * bnd)};
+    for (int b = 0; b < 3; b++) out[b] = (int8_t)lrint(fmin(7.0, fmax(-7.0, l[b])));
+}
+
+#if defined(__ARM_FEATURE_QRDMX) && defined(__ARM_NEON)
+/* The same for eight tones, with w and bnd in eighths */
+static inline void llr64_vec8(int16x8_t w, int16x8_t bnd, int8x8_t out[3])
+{
+    const int16x8_t z = vdupq_n_s16(0), n7 = vdupq_n_s16(-7), p7 = vdupq_n_s16(7);
+    const int16x8_t a = vqabsq_s16(w), b2 = vqaddq_s16(bnd, bnd), b3 = vqaddq_s16(b2, bnd);
+    const int16x8_t over1 = vmaxq_s16(z, vqsubq_s16(a, bnd)), over2 = vmaxq_s16(z, vqsubq_s16(a, b2));
+    const int16x8_t over3 = vmaxq_s16(z, vqsubq_s16(a, b3));
+    const int16x8_t sign = vqaddq_s16(vqaddq_s16(a, over1), vqaddq_s16(over2, over3));
+    const int16x8_t l[3] = {
+        vbslq_s16(vcltq_s16(w, z), vnegq_s16(sign), sign),
+        vqsubq_s16(vqaddq_s16(vqsubq_s16(b2, a), vmaxq_s16(z, vqsubq_s16(bnd, a))), over3),
+        vqsubq_s16(bnd, vqabsq_s16(vqsubq_s16(a, b2))),
+    };
+    for (int b = 0; b < 3; b++) out[b] = vmovn_s16(vminq_s16(vmaxq_s16(vrshrq_n_s16(l[b], 3), n7), p7));
+}
+#endif
+
 /* The soft bits of one symbol, tone by tone, to the order of the code. LDPC frames are not interleaved. */
 static inline void store_llrs(int8_t *out, const int8_t *sym_raw, const data_mode_t *md)
 {
-    if (!md->ldpc) {
+    if (!md->ldpc && md->bpsc == 6u) {
+        const uint16_t *deint = ofdm_tbl_deint_312();
+        for (size_t k = 0; k < md->n_cbps; k++) out[k] = sym_raw[deint[k]];
+    } else if (!md->ldpc) {
         const uint8_t *deint = md->deint;
         for (size_t k = 0; k < md->n_cbps; k++) out[k] = sym_raw[deint[k]];
     } else if (md->bpsc == 1u) {
@@ -1164,7 +1193,7 @@ static size_t eq_llr_deint_pass(ofdm_rx_t *rx, size_t actual_syms,
                                 int apply_cpe_sfo_inplace, double snr)
 {
     const size_t n_data_tones = md->n_tones, n_cbps = md->n_cbps;
-    const int qam16 = md->bpsc == 4u;
+    const int qam = md->bpsc >= 4u, qam64 = md->bpsc == 6u;
     double h2_sum = 0.0;
     int16_t h_max = 1;
     for (size_t i = 0; i < n_data_tones; i++) {
@@ -1200,7 +1229,8 @@ static size_t eq_llr_deint_pass(ofdm_rx_t *rx, size_t actual_syms,
 
     /* QPSK: dynamic Q15 gain. 16-QAM: single Q31 gain = steps*sqrt(10) * 2^31 / mean|H_sc|^2,
      * so widening 32-bit E = Y*conj(H_sc) maps directly to the soft metric
-     * (b0 = Re, b1 = 2*steps - |Re|, b2 = Im, b3 = 2*steps - |Im|) with 1/sqrt(10) baked in. */
+     * (b0 = Re, b1 = 2*steps - |Re|, b2 = Im, b3 = 2*steps - |Im|) with 1/sqrt(10) baked in. 64-QAM keeps three more
+     * bits until the end: its outer boundaries are multiples of this one, and so would be the rounding error. */
     const double steps = level_steps(rx, md->bpsc, snr);
     const double gain = steps * sqrt((double)point_power(md->bpsc));
     int32_t gain_q15 = 1;
@@ -1209,7 +1239,7 @@ static size_t eq_llr_deint_pass(ofdm_rx_t *rx, size_t actual_syms,
     int32_t bnd31 = 1;
     double h2_scaled = h2_mean * ldexp(1.0, sh_h);
     if (!(h2_scaled > 1.0)) h2_scaled = 1.0;
-    if (!qam16) {
+    if (!qam) {
         double m_gain = gain * 32768.0 / h2_scaled;
         while (m_gain >= 1.0 && rshift > -15) { m_gain *= 0.5; rshift--; }
         while (m_gain < 0.5 && rshift < 15)   { m_gain *= 2.0; rshift++; }
@@ -1218,14 +1248,15 @@ static size_t eq_llr_deint_pass(ofdm_rx_t *rx, size_t actual_syms,
         if (g_tmp < 1) g_tmp = 1;
         gain_q15 = (int16_t)g_tmp;
     } else {
-        double gd = gain * 2147483648.0 / h2_scaled;
+        const double finer = qam64 ? 8.0 : 1.0;
+        double gd = finer * gain * 2147483648.0 / h2_scaled;
         int64_t gq = (int64_t)llrint(gd);
         if (gq > 2147483647LL) gq = 2147483647LL;
         if (gq < 1) gq = 1;
         gain31 = (int32_t)gq;
         double h2_scaled2 = h2_mean * ldexp(1.0, 2.0 * sh_h);
         if (!(h2_scaled2 > 1.0)) h2_scaled2 = 1.0;
-        int64_t bq = (int64_t)llrint((2.0 * steps) * 2147483648.0 / h2_scaled2);
+        int64_t bq = (int64_t)llrint(finer * (2.0 * steps) * 2147483648.0 / h2_scaled2);
         if (bq > 2147483647LL) bq = 2147483647LL;
         if (bq < 1) bq = 1;
         bnd31 = (int32_t)bq;
@@ -1253,8 +1284,8 @@ static size_t eq_llr_deint_pass(ofdm_rx_t *rx, size_t actual_syms,
             s0 = sin_lut[cidx];
         }
 
-        int8_t sym_raw[224] __attribute__((aligned(16)));
-        if (!qam16) { /* BPSK takes the real parts of what QPSK would be */
+        int8_t sym_raw[336] __attribute__((aligned(16)));
+        if (!qam) { /* BPSK takes the real parts of what QPSK would be */
 #if defined(__ARM_FEATURE_QRDMX) && defined(__ARM_NEON)
             const int16x8_t vc0 = vdupq_n_s16(c0);
             const int16x8_t vs0 = vdupq_n_s16(s0);
@@ -1384,6 +1415,16 @@ static size_t eq_llr_deint_pass(ofdm_rx_t *rx, size_t actual_syms,
                 int32x4_t hh_hi = vmlal_high_s16(vmull_high_s16(hr, hr), hi, hi);
                 int32x4_t bd_lo = vqrdmulhq_s32(hh_lo, vb31);
                 int32x4_t bd_hi = vqrdmulhq_s32(hh_hi, vb31);
+                if (qam64) {
+                    const int16x8_t bnd = vqmovn_high_s32(vqmovn_s32(bd_lo), bd_hi);
+                    int8x8_t bi[3], bq[3];
+                    llr64_vec8(vqmovn_high_s32(vqmovn_s32(wr_lo), wr_hi), bnd, bi);
+                    llr64_vec8(vqmovn_high_s32(vqmovn_s32(wi_lo), wi_hi), bnd, bq);
+                    int8x16x3_t six;
+                    for (int b = 0; b < 3; b++) six.val[b] = vcombine_s8(vzip1_s8(bi[b], bq[b]), vzip2_s8(bi[b], bq[b]));
+                    vst3q_s8(sym_raw + 6u * i, six);
+                    continue;
+                }
                 /* Exact max-log 16-QAM Gray LLRs:
                  *   l_msb = (|w| <= bnd) ? w : (2*w - sign(w)*bnd)
                  *   l_lsb = bnd - |w|
@@ -1452,6 +1493,11 @@ static size_t eq_llr_deint_pass(ofdm_rx_t *rx, size_t actual_syms,
                 int64_t wi = ((int64_t)ei * gain31 + (1LL << 30)) >> 31;
                 int32_t hh = hr * hr + hi * hi;
                 int64_t bnd = ((int64_t)hh * bnd31 + (1LL << 30)) >> 31;
+                if (qam64) {
+                    llr64((double)wr * 0.125, (double)bnd * 0.125, sym_raw + 6u * i);
+                    llr64((double)wi * 0.125, (double)bnd * 0.125, sym_raw + 6u * i + 3u);
+                    continue;
+                }
                 int64_t awr = (wr < 0) ? -wr : wr;
                 int64_t awi = (wi < 0) ? -wi : wi;
                 int64_t l0 = (awr <= bnd) ? wr : (2 * wr - (wr >= 0 ? bnd : -bnd));
@@ -1515,6 +1561,19 @@ static void match_gain(const ofdm_rx_t *rx, size_t actual_syms, size_t n_data_to
 
 enum { PAYLOAD_NONE = 0, PAYLOAD_BAD = 1, PAYLOAD_GOOD = 2 };
 
+/* Rates 2/3 and 5/6: soft zeros where the sender left coded bits out. Fills need values. */
+static void depuncture(const int8_t *in, size_t n_in, unsigned rate, int8_t *out, size_t need)
+{
+    static const uint8_t sent_23[4] = {1, 1, 1, 0}, sent_56[10] = {1, 1, 1, 0, 0, 1, 1, 0, 0, 1};
+    const uint8_t *sent = rate == OFDM_RATE_23 ? sent_23 : sent_56;
+    const size_t period = rate == OFDM_RATE_23 ? sizeof(sent_23) : sizeof(sent_56);
+    for (size_t i = 0, k = 0, p = 0; i < need; i++) {
+        out[i] = sent[p] && k < n_in ? in[k] : 0;
+        k += sent[p];
+        if (++p == period) p = 0;
+    }
+}
+
 /* rx->llrs -> rx->psdu for an LDPC frame; as ofdm_descramble_and_pack. */
 static int decode_ldpc(ofdm_rx_t *rx, size_t llr_pos, const data_mode_t *md, uint8_t *seed)
 {
@@ -1539,6 +1598,9 @@ static int decode_payload(ofdm_rx_t *rx, size_t llr_pos, const data_mode_t *md, 
         const size_t need = md->info_bits * 2u;
         if (llr_pos < need) memset(rx->llrs + llr_pos, 0, need - llr_pos);
         rc = ofdm_viterbi_decode_r12_ex(rx->llrs, md->info_bits, rx->vit_dec, rx->info_bits, 1);
+    } else if (md->rate != OFDM_RATE_34) {
+        depuncture(rx->llrs, llr_pos, md->rate, rx->depunc_llrs, md->info_bits * 2u);
+        rc = ofdm_viterbi_decode_r12_ex(rx->depunc_llrs, md->info_bits, rx->vit_dec, rx->info_bits, 1);
     } else {
         rc = ofdm_viterbi_decode_r34_ex(rx->llrs, llr_pos, md->info_bits, rx->vit_dec, rx->info_bits);
     }
@@ -1581,7 +1643,7 @@ static int finish_frame(ofdm_rx_t *rx, const data_mode_t *md, int result, uint8_
 /* May the primary's second attempt run? CPU-load guard: skipped, and counted, under queue pressure. */
 static int hdd_wanted(ofdm_rx_t *rx)
 {
-    if (!(rx->defer_hdd == 0 || (rx->defer_hdd == 2 && rx->last_snr_db_x10 >= 190))) return 0;
+    if (!(rx->defer_hdd == 0 || (rx->defer_hdd == 2 && rx->last_snr_db_x10 >= ofdm_clean_snr_x10(rx->last_htsig_mcs)))) return 0;
     if (rx->retry_budget_disabled || rx->hdd_budget_disabled) {
         rx->stats.hdd_skipped++;
         return 0;
@@ -1885,8 +1947,8 @@ static int demod_stbc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs, size_t n, const
     rx->stats.ns_fft_eq += ofdm_now_ns() - t_start;
     uint8_t seed = 0;
     int result = decode_payload(rx, llr_pos, md, &seed);
-    /* 19 dB: above it a bad frame is not the fault of the channel estimate, as in the other two paths */
-    if (result != PAYLOAD_GOOD && syms >= 8u && (n_ants == 1u || rx->last_snr_db_x10 < 190) && hdd_wanted(rx)) {
+    /* Above that SNR a bad frame is not the fault of the channel estimate, as in the other two paths */
+    if (result != PAYLOAD_GOOD && syms >= 8u && (n_ants == 1u || rx->last_snr_db_x10 < ofdm_clean_snr_x10(md->mcs_or_rate)) && hdd_wanted(rx)) {
         rx->stats.hdd_retries++;
         const uint64_t t = ofdm_now_ns();
         stbc_refine(rx, syms, md, ant, n_ants, h_eff);
@@ -2177,7 +2239,7 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
 
     const size_t n_data_tones = md.n_tones;
     const int8_t *data_idx = md.tones;
-    const int is_ht = md.is_ht, qam16 = md.bpsc == 4u;
+    const int is_ht = md.is_ht, qam = md.bpsc >= 4u;
 
     /* Post-equalization SNR estimate from the final channel and L-LTF noise residual. */
     double snr_acc_1 = 0.0;
@@ -2244,7 +2306,7 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
 
     float th1_a, th1_b, mid_m;
     fit_slope(rx, actual_syms, &th1_a, &th1_b, &mid_m);
-    smooth_phase(rx, actual_syms, qam16, th1_a, th1_b, mid_m);
+    smooth_phase(rx, actual_syms, qam, th1_a, th1_b, mid_m);
 
     /* Pack initial H and subcarrier indices k_arr[0..55]. */
     int16_t h_cur_re[56] __attribute__((aligned(16)));
@@ -2266,7 +2328,7 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
 
     /* Per-burst 16-QAM channel amplitude calibration (and phase smoothing on PA-compressed
      * bursts): removes ±40% LTF IMD3 ripple and any LTF-to-DATA gain offset cleanly. */
-    if (qam16 && actual_syms >= 8u) {
+    if (qam && actual_syms >= 8u) {
         if (rx->last_pa_compressed) {
             /* De-ramp linear delay slope, 5-tap complex MA, re-ramp to scrub LTF phase ripple. */
             float ar_adj = 0.0f, ai_adj = 0.0f;
@@ -2733,7 +2795,7 @@ static size_t mrc_llr_pass(ofdm_rx_t *rx, size_t actual_syms,
                            double mean_p, double snr, int store_derotated)
 {
     const size_t n_data_tones = md->n_tones, n_cbps = md->n_cbps;
-    const int qam16 = md->bpsc == 4u;
+    const int qam = md->bpsc >= 4u, qam64 = md->bpsc == 6u;
     const int16_t *sin_lut = ofdm_tbl_sin_q15();
     const int16_t *cos_lut = ofdm_tbl_cos_q15();
     const float rad_to_lut = (float)OFDM_TRIG_LUT_N / (float)(2.0 * M_PI);
@@ -2754,7 +2816,7 @@ static size_t mrc_llr_pass(ofdm_rx_t *rx, size_t actual_syms,
         int16_t c0 = cos_lut[cidx];
         int16_t s0 = sin_lut[cidx];
 
-        int8_t sym_raw[224];
+        int8_t sym_raw[336];
         for (size_t i = 0; i < n_data_tones; i++) {
             int32_t zr = rx->mrc_re[m][i], zi = rx->mrc_im[m][i];
             int32_t r1 = q15_mul_s32(zr, c0) - q15_mul_s32(zi, s0);
@@ -2769,7 +2831,7 @@ static size_t mrc_llr_pass(ofdm_rx_t *rx, size_t actual_syms,
                 rx->mrc_re[m][i] = r1;
                 rx->mrc_im[m][i] = i1;
             }
-            if (!qam16) {
+            if (!qam) {
                 double lr = (double)r1 * g_use;
                 double li = (double)i1 * g_use;
                 int vr = (int)lrint(lr), vi = (int)lrint(li);
@@ -2783,6 +2845,11 @@ static size_t mrc_llr_pass(ofdm_rx_t *rx, size_t actual_syms,
                 double wi = (double)i1 * g_use;
                 double p_tone = (i < 56u) ? rx->mrc_tone_p[i] : 0.0;
                 double bnd = 2.0 * steps * p_tone / mean_p;
+                if (qam64) {
+                    llr64(wr, bnd, sym_raw + 6u * i);
+                    llr64(wi, bnd, sym_raw + 6u * i + 3u);
+                    continue;
+                }
                 double awr = wr < 0 ? -wr : wr;
                 double awi = wi < 0 ? -wi : wi;
                 double m0 = (awr <= bnd) ? wr : (2.0 * wr - (wr >= 0.0 ? bnd : -bnd));
@@ -3219,7 +3286,7 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
 
     const size_t n_data_tones = md.n_tones;
     const int8_t *data_idx = md.tones;
-    const int is_ht = md.is_ht, qam16 = md.bpsc == 4u;
+    const int is_ht = md.is_ht, qam = md.bpsc >= 4u;
     if (mode_sizes(&md) != 0) {
         rx->stats.ns_fft_eq += ofdm_now_ns() - t_start;
         return -2;
@@ -3281,7 +3348,7 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
 
     float th1_a, th1_b, mid_m;
     fit_slope(rx, actual_syms, &th1_a, &th1_b, &mid_m);
-    smooth_phase(rx, actual_syms, qam16, th1_a, th1_b, mid_m);
+    smooth_phase(rx, actual_syms, qam, th1_a, th1_b, mid_m);
 
     int8_t k_arr[56];
     for (size_t i = 0; i < n_data_tones; i++) {
@@ -3304,12 +3371,12 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
     double snr_lin_est = snr_acc / (double)n_data_tones;
     meta->snr_db_x10 = (int32_t)lrint(100.0 * log10(snr_lin_est + 1e-9));
     /* Measured separation: synthetic 9-12 dB links estimate 13-16 dB; real clean captures
-     * estimate 22.7-32.7 dB. 19 dB keeps H_dd for weak/fading links and drops it on clean RF. */
-    const int allow_hdd = (snr_lin_est < 79.4328); /* < 19 dB */
+     * estimate 22.7-32.7 dB. 19 dB (more for 64-QAM) keeps H_dd for weak/fading links and drops it on clean RF. */
+    const int allow_hdd = meta->snr_db_x10 < ofdm_clean_snr_x10(is_ht ? md.mcs_or_rate : OFDM_MCS_NONE);
 
     /* 8. Attempt 1: common CPE/SFO derotation of int32 MRC symbols + 4-bit soft LLR. */
     const int skip_sfo = (fabsf(th1_a) < 0.0005f && fabsf(th1_b * (float)actual_syms) < 0.0005f);
-    if (qam16 && actual_syms >= 8u) {
+    if (qam && actual_syms >= 8u) {
         if (rx->last_pa_compressed) {
             /* Per-tone calibration on PA-compressed 16-QAM bursts. */
             double p_sum = 0.0;

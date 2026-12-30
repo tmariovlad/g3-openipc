@@ -38,6 +38,13 @@ static inline int ofdm_mcs_is_qam(uint8_t mcs)
     return mcs != OFDM_MCS_NONE && mcs >= 3u;
 }
 
+/* Tenths of a dB: above this SNR a bad frame is not put down to noise, so the retries that fight noise are left out.
+ * 64-QAM needs 18 to 25 dB where the others are long safe. */
+static inline int32_t ofdm_clean_snr_x10(uint8_t mcs)
+{
+    return mcs != OFDM_MCS_NONE && mcs >= 5u ? 300 : 190;
+}
+
 /* Fixed pre-allocated workspace inside ofdm_rx (zero per-packet malloc/free). */
 struct ofdm_rx {
     ofdm_cfg_t         cfg;
@@ -186,6 +193,7 @@ const uint8_t *ofdm_tbl_deint_96(void);
 const uint8_t *ofdm_tbl_deint_52(void);  /* positions of the real parts among 52 pairs */
 const uint8_t *ofdm_tbl_deint_104(void);
 const uint8_t *ofdm_tbl_deint_208(void);
+const uint16_t *ofdm_tbl_deint_312(void);
 const int16_t *ofdm_tbl_sin_q15(void);
 const int16_t *ofdm_tbl_cos_q15(void);
 const int16_t *ofdm_tbl_tw64_re(void);

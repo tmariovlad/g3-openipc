@@ -732,7 +732,7 @@ static int decode_frame_div(ofdm_rx_t *rx,
      * cheaper secondary-only retry, keeping clean-capture CPU overhead near zero. */
     const int primary_lsig_ok = (post1.lsig_ok > pre.lsig_ok);
     const int mrc_eligible = (rx->last_sync_valid && rx->last_snr_db_x10 > 0 &&
-                              rx->last_snr_db_x10 < 190);
+                              rx->last_snr_db_x10 < ofdm_clean_snr_x10(rx->last_htsig_mcs));
     rx->stats = pre;
     ofdm_pkt_meta_t mm;
     int fcs_m = 0;
@@ -1035,7 +1035,7 @@ static int decode_frame_div4(ofdm_rx_t *rx,
 
     const int primary_lsig_ok = (post1.lsig_ok > pre.lsig_ok);
     const int mrc_eligible = (rx->last_sync_valid && rx->last_snr_db_x10 > 0 &&
-                              rx->last_snr_db_x10 < 190);
+                              rx->last_snr_db_x10 < ofdm_clean_snr_x10(rx->last_htsig_mcs));
     rx->stats = pre;
     ofdm_pkt_meta_t mm;
     int fcs_m = 0;

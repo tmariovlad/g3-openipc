@@ -73,6 +73,7 @@ static int8_t  s_lltf_re[64], s_lltf_im[64];
 static int16_t s_lltf_re_s16[64] __attribute__((aligned(16)));
 static int16_t s_lltf_im_s16[64] __attribute__((aligned(16)));
 static uint8_t s_d48[48], s_d52[52], s_d96[96], s_d104[104], s_d208[208];
+static uint16_t s_d312[312];
 static int16_t s_sin[OFDM_TRIG_LUT_N], s_cos[OFDM_TRIG_LUT_N];
 static int16_t s_tw_re[64], s_tw_im[64];
 
@@ -143,6 +144,11 @@ static void build_tables(void)
         int j = 2 * (i / 2) + (i + 208 - (13 * i) / 208) % 2;
         s_d208[k] = (uint8_t)j;
     }
+    /* 64-QAM: 24 rows, s = 3 */
+    for (int k = 0; k < 312; k++) {
+        int i = 24 * (k % 13) + (k / 13);
+        s_d312[k] = (uint16_t)(3 * (i / 3) + (i + 312 - (13 * i) / 312) % 3);
+    }
 }
 
 void ofdm_tables_init(void)
@@ -160,6 +166,7 @@ const uint8_t *ofdm_tbl_deint_96(void)   { return s_d96; }
 const uint8_t *ofdm_tbl_deint_52(void)   { return s_d52; }
 const uint8_t *ofdm_tbl_deint_104(void)  { return s_d104; }
 const uint8_t *ofdm_tbl_deint_208(void)  { return s_d208; }
+const uint16_t *ofdm_tbl_deint_312(void) { return s_d312; }
 const int16_t *ofdm_tbl_sin_q15(void)    { return s_sin; }
 const int16_t *ofdm_tbl_cos_q15(void)    { return s_cos; }
 const int16_t *ofdm_tbl_tw64_re(void)    { return s_tw_re; }
