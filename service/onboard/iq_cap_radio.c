@@ -361,15 +361,19 @@ static int console_open(void)
     return fd;
 }
 
-static int console_read_prompt(int fd, char *o, size_t n, int ms)
+/* 1 once the prompt is there. After a command that only does something the prompt counts after 20 ms of silence: its echo may
+ * hold one too. word is the address of a read: its answer is known by its own line, so nothing is waited for after the prompt.
+ * More than 550 words are read at every start. */
+static int console_read_prompt(int fd, char *o, size_t n, int ms, const uint32_t *word)
 {
     size_t k = 0;
+    uint32_t v;
     uint64_t end = now_us() + (uint64_t)ms * 1000ULL;
     if (n > 0) o[0] = 0;
     while (now_us() < end) {
         struct pollfd p = { .fd = fd, .events = POLLIN };
         if (poll(&p, 1, 20) <= 0) {
-            if (k >= 2 && memcmp(o + k - 2, "] ", 2) == 0) return 1;
+            if (!word && k >= 2 && memcmp(o + k - 2, "] ", 2) == 0) return 1;
             continue;
         }
         ssize_t r = read(fd, o + k, n - 1 - k);
@@ -379,11 +383,12 @@ static int console_read_prompt(int fd, char *o, size_t n, int ms)
             k = 256;
         }
         o[k] = 0;
+        if (word && iqcap_word_answer(o, *word, &v)) return 1;
     }
     return 0;
 }
 
-static int console_cmd(int fd, char *o, size_t n, const char *cmd)
+static int console_ask(int fd, char *o, size_t n, const char *cmd, const uint32_t *word)
 {
     char line[256];
     int m = snprintf(line, sizeof(line), "%s\r", cmd);
@@ -391,20 +396,21 @@ static int console_cmd(int fd, char *o, size_t n, const char *cmd)
     tcflush(fd, TCIFLUSH);
     if (n > 0) o[0] = 0;
     if (write(fd, line, (size_t)m) != m) return -1;
-    return console_read_prompt(fd, o, n, 600) ? 0 : -1;
+    return console_read_prompt(fd, o, n, 600, word) ? 0 : -1;
+}
+
+static int console_cmd(int fd, char *o, size_t n, const char *cmd)
+{
+    return console_ask(fd, o, n, cmd, NULL);
 }
 
 static int tty_read_word(uint32_t addr, uint32_t *out_val, void *ctx)
 {
     int tty = *(int *)ctx;
-    char cmd[64], o[1024], at[16], *p;
+    char cmd[64], o[1024];
     snprintf(cmd, sizeof(cmd), "dw 0x%x 4", addr);
-    if (console_cmd(tty, o, sizeof(o), cmd) < 0) return -1;
-    snprintf(at, sizeof(at), "0x%08x:", addr);
-    for (char *q = o; *q; q++) if (*q >= 'A' && *q <= 'F') *q = (char)(*q + 32);
-    if (!(p = strstr(o, at))) return -1;
-    *out_val = (uint32_t)strtoul(p + strlen(at), NULL, 16);
-    return 0;
+    if (console_ask(tty, o, sizeof(o), cmd, &addr) < 0) return -1;
+    return iqcap_word_answer(o, addr, out_val) ? 0 : -1;
 }
 
 static int tty_set_word(int tty, uint32_t addr, uint32_t v)
@@ -492,7 +498,7 @@ int iqcap_radio_load_unmodified(const char *hook_path, iqcap_second_t *second, i
     int ok = 0, again = 0;
     for (int i = 0; i < 8 && !ok; i++) {
         if (write(tty, "\r", 1) != 1) break;
-        ok = console_read_prompt(tty, o, sizeof(o), 300);
+        ok = console_read_prompt(tty, o, sizeof(o), 300, NULL);
     }
     if (!ok) {
         if (errbuf && errlen) snprintf(errbuf, errlen, "no bootloader prompt on %s", PATH_RADIO_CONSOLE);

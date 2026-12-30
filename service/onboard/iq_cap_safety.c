@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -152,6 +153,23 @@ int iqcap_load_second(const iqcap_second_io_t *io, const uint8_t *image, size_t 
     snprintf(why, cap, "the second core's idle loop did not take its word");
     return io->set_word(IQCAP_CP_IDLE_PATCH_GLOB, IQCAP_CP_IDLE_ORIG_WORD, io->ctx) == 0 &&
            second_word_is(io, IQCAP_CP_IDLE_PATCH_GLOB, IQCAP_CP_IDLE_ORIG_WORD) ? 0 : IQCAP_LOAD_AGAIN;
+}
+
+int iqcap_word_answer(const char *text, uint32_t addr, uint32_t *out)
+{
+    char at[16];
+    const size_t k = strlen(text), len = (size_t)snprintf(at, sizeof(at), "0x%08x:", addr);
+    if (k < 2u || memcmp(text + k - 2u, "] ", 2) != 0) return 0;
+    for (const char *p = text; *p; p++) {
+        if (strncasecmp(p, at, len) != 0) continue;
+        const char *word = p + len + strspn(p + len, " \t");
+        if (strncasecmp(word, "0x", 2) == 0) word += 2;
+        const size_t digits = strspn(word, "0123456789abcdefABCDEF");
+        if (digits == 0u || digits > 8u) return 0;
+        *out = (uint32_t)strtoul(word, NULL, 16);
+        return 1;
+    }
+    return 0;
 }
 
 uint32_t iqcap_clamp_dur_ms(long req_ms)

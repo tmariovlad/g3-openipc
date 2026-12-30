@@ -12,6 +12,11 @@ cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-san
   -Iservice/onboard service/onboard/radio_guard.c test/onboard/test_radio_guard.c -Wl,--wrap=kill -o "$work/guard"
 "$work/guard"
 
+# The boot loader's console, which every load goes through.
+cc -std=gnu11 -Wall -Wextra -Werror -O1 -D__ANDROID__ -Itest/onboard/fake_android -Iservice/onboard \
+  test/onboard/test_radio_console.c service/onboard/iq_cap_safety.c -o "$work/console"
+"$work/console"
+
 # The real session changes the channel while a restore takes 3 s: the next receiver must not load before its end.
 cc -std=c11 -Wall -Wextra -Werror -D_GNU_SOURCE -Iinclude \
   service/oipc_session.c service/oipc_settings.c service/oipc_wire.c -o "$work/session"

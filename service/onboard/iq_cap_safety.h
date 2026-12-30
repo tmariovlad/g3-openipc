@@ -122,6 +122,10 @@ typedef struct {
  * IQCAP_LOAD_AGAIN: the boot loader or the idle word is in doubt. Do not start the radio: load it again without this. */
 int iqcap_load_second(const iqcap_second_io_t *io, const uint8_t *image, size_t n, iqcap_second_t *second);
 
+/* What the boot loader's console has answered so far to a read of one word: 1 with the word once its line and the prompt
+ * after it are there, 0 while anything is missing. The echo of the command may hold a prompt too: that one is not the end. */
+int iqcap_word_answer(const char *text, uint32_t addr, uint32_t *out);
+
 uint32_t iqcap_clamp_dur_ms(long req_ms);
 int      iqcap_clamp_gain_db(int req_db);
 uint64_t iqcap_needed_bytes(uint32_t dur_ms);

@@ -226,7 +226,8 @@ four side by side, and the decoder here combines them. **Tested against
   ready (the program clears the rest of the page both share), look at the idle word
   again, and only then replace it with the jump to the image. Until that last
   word nothing can run the image, whatever fails or dies before it. The read-back takes a console
-  command for each of 557 words, about 12 s more at each start.
+  command for each of 557 words. An answer counts as soon as its prompt is there,
+  which should make that 1 to 3 s at each start; the time is not measured yet.
 - **An idle word that is not DJI's.** The check of the ten firmware words, which
   is for one antenna too, then refuses the whole start and writes
   nothing. It does the same with our own word there: the second core could be
