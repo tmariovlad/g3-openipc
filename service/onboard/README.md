@@ -29,8 +29,10 @@ commit `6511e516c225375950d3e0d9d5ceb6f2df4fd497`
   the transport falls back to the `FALCON_SPARROW2_IQ_FILE` environment variable; that
   path is not exercised by host tests.
 - **Delivery limits:** not every decoded frame reaches `read()` or the callback.
-  HT MCS outside 1–4 and PSDUs longer than 2048 bytes are rejected in the OFDM
-  decoder. Legacy 802.11a 10 MHz is demodulated only as 48-tone QPSK 3/4 (L-SIG
+  HT frames of 40 MHz or with more than one spatial stream (MCS 8 and above) cannot
+  be received: the decoder counts them (`ht_wide`, `ht_streams`), and the transport
+  names the reason once on stderr when there are several and more of them than good
+  frames. Legacy 802.11a 10 MHz is demodulated only as 48-tone QPSK 3/4 (L-SIG
   rate `0x0E`, 9 Mbps at 10 MHz; the same rate code is 18 Mbps at 20 MHz);
   other legacy L-SIG rates are rejected before data
   demodulation (BPSK, QPSK 1/2, 16-QAM, and 64-QAM will not deliver). On the
@@ -44,9 +46,29 @@ commit `6511e516c225375950d3e0d9d5ceb6f2df4fd497`
   large as the longest burst can fill, in frames of one symbol and in bytes at
   the fastest rate; what does not fit is counted (`frame_drop`) and named once
   on stderr.
-- Frames whose HT-SIG announces STBC, LDPC or a short guard interval are refused and counted
-  (`ht_stbc`, `ht_ldpc`, `ht_sgi`); Falcon decoded them to a bad FCS. When there are several and more
-  of them than good frames, the transport names the setting once on stderr.
+- **More kinds of frames.** Falcon decodes MCS 1 to 4 with BCC and the long guard
+  interval, up to 2048 bytes. Added: MCS 0 and 5 to 7, LDPC (`ofdm_ldpc.c`), STBC, the
+  short guard interval, 4096 bytes. `ht_stbc`, `ht_ldpc` and `ht_sgi` count the frames
+  that have them.
+- **Weak signals.** The squelch measures the power of all samples, in 1/256 of a step
+  squared, and takes a burst from twice the noise when it begins with a preamble.
+  Falcon's needed four times the noise plus 16 steps squared, and could not follow
+  noise above that. The phase of the header comes from its 48 data tones and not from the
+  four pilots alone.
+- **Echoes.** Soft bits are scaled by the noise of the training symbols, so that the
+  carriers in a notch still count when the signal is good. The slope of the pilots over
+  the carriers is followed only as far as the difference of the clocks makes it grow.
+- **Noise in the channel estimate.** A sender with two antennas gives one training symbol
+  to learn the channel from, which costs about 3 dB. `smooth_channel()` describes the
+  channel by the few short delays that echoes have and drops the rest, as far as the
+  measured noise justifies it. It does so whatever the smoothing bit of HT-SIG says: the
+  window of delays is wide enough for the 400 ns between the antennas of one sender.
+- **Phase.** The phase of the data follows the pilots with a mean of five symbols in every
+  mode. Falcon laid one straight line over a 16-QAM frame; the phase in recordings of a
+  real unit strays 0.1 rad from any line, and four in ten of its MCS 3
+  packets were lost.
+- LDPC words get up to 20 iterations. A word that fits needs one or two; only one that is
+  nearly lost needs all.
 - The descrambler works on bytes, the FCS uses the CRC32 instructions where the CPU has them, and
   `atan2f` is a polynomial (`ofdm_atan2f`). `test_ofdm.c` compares each with a plain version.
 - `ofdm_bench_main.c`: adapted from Falcon's host offline replay benchmark to call
@@ -75,7 +97,10 @@ commit `6511e516c225375950d3e0d9d5ceb6f2df4fd497`
 - `test/lane-o-onb-radio.sh` runs the goggles build of the stream client against a
   radio behind faked USB calls: requests, faults, gain, stop, decoding.
 - Host tests: `test/lane-o-onb-port.sh` (unit tests, `iq_cap_safety`, synthetic
-  10 MHz replay for MCS1–MCS4 and 802.11a, noise/CFO/truncated/corrupt checks).
+  10 MHz replay for MCS1–MCS4 and 802.11a, noise/CFO/truncated/corrupt checks);
+  `test/lane-o-onb-modes.sh` (all modes, weak and joined frames, echoes, work per burst,
+  with `test/onboard_ht_modes.py` as the transmitter); `test/lane-o-onb-neon.sh` (the NEON code
+  against the plain one under qemu, skipped without an aarch64 compiler).
 - `test/onboard/test_ofdm.c`: Falcon MAC filter, salvage, and early-abort tests
   removed; added bad-FCS and synthetic replay cases wired through lane env vars.
 - **Host e2e (`test/oipc_onboard_e2e.py`):** an early version reported
@@ -85,6 +110,38 @@ commit `6511e516c225375950d3e0d9d5ceb6f2df4fd497`
   The transport replayed too few IQ bytes and the squelch path never saw a burst.
   Fixing the index restored non-zero `bursts` and full payload recovery in
   `test/lane-o-onb-wfb.sh`.
+
+## What each mode needs
+
+**Computer results only.** The figures are from before the smoothing of the channel and the phase
+of five symbols in 16-QAM and 64-QAM; they are due to be measured again. Until then read them as
+a guide: smoothing gains 1 to 2 dB with two sending
+antennas, the phase costs about 0.1 dB in plain noise.
+
+Signal: the signal-to-noise ratio in the channel at which at least 46 of 48 artificial packets
+arrive, with one receiving antenna. "Echoes": other echoes for every packet, two sending
+antennas. Processor: millions of cycles for one packet of 1468 bytes, by a model of the
+Cortex-A55, and the video rate that 3000 million cycles a second (2.5 cores of 1.2 GHz) can
+decode with FEC 8/12. USB, decryption and the player are not in it, and neither is the limit of
+the channel itself.
+
+| MCS | BCC, dB | LDPC, dB | LDPC + STBC, echoes, dB | BCC, cycles (Mb/s) | LDPC, cycles (Mb/s) | LDPC + STBC, cycles (Mb/s) |
+|---|---|---|---|---|---|---|
+| 0 | 4 | 4 | 8 | 4.4 (5.2) | 3.7 (6.1) | 4.0 (5.6) |
+| 1 | 6 | 5 | 9 | 3.0 (7.7) | 2.0 (11.2) | 2.3 (10.0) |
+| 2 | 8 | 6 | 12 | 2.3 (9.7) | 1.5 (15.5) | 1.6 (13.8) |
+| 3 | 12 | 10 | 16 | 2.6 (8.8) | 1.6 (14.2) | 1.8 (12.7) |
+| 4 | 14 | 12 | 19 | 2.1 (11.0) | 1.2 (18.9) | 1.3 (17.1) |
+| 5 | 18 | 17 | 22 | 2.5 (9.2) | 1.1 (21.0) | 1.2 (19.1) |
+| 6 | 19 | 17 | 24 | 1.9 (12.1) | 1.0 (23.1) | 1.0 (21.6) |
+| 7 | 21 | 19 | 26 | 2.3 (9.8) | 0.8 (27.5) | 0.9 (24.4) |
+
+- MCS 7 with LDPC, STBC and packets of 2468 bytes: 1.5 million cycles, 25.8 Mb/s.
+- MCS 2 with BCC: 2.5 million cycles with STBC, 2.3 with the short guard interval, 2.4 with four
+  receiving antennas.
+- LDPC costs less than BCC in every mode, as long as the signal is good enough for few
+  iterations. A weak one costs more. There is no separate limit for that: when bursts wait in the
+  queue, the second attempts are left out, whatever made the decoder slow.
 
 ## 20 MHz
 
@@ -104,10 +161,9 @@ tests is `test/onboard/fake_radio.c`; nothing has run on goggles.**
   of 31744 bytes with 15864 samples (0.516 ms), 48 frames to a request.
 - **What the decoder gets.** `FIQ1_FMT_IQ8` samples in stream order, through
   `ofdm_squelch_feed_cb`. HT20 at 30.72 MS/s has the same samples as
-  half-clocked HT10 at 15.36 MS/s, so the decoder is unchanged: every
-  frequency it names (`cfo_hz`) is half the real one, every time twice the real
-  one. The longest burst (`OFDM_MAX_BURST_RAW` samples) lasts half as long, so the
-  PSDU limits per MCS are those of 10 MHz.
+  half-clocked HT10 at 15.36 MS/s, so one decoder serves both. It is told the sample
+  rate only to name frequencies (`cfo_hz`) as they are. The longest burst
+  (`OFDM_MAX_BURST_RAW` samples) lasts half as long and holds the same 4096 bytes.
 - **Level.** The radio's samples are 12 bits, full scale 2047. Its program sends
   the top 8 (packing shift 4), the scale of the 10 MHz stream; the client passes
   them on as they are. Frames with another shift, as OpenOFDM's program sends

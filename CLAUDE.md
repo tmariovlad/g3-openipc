@@ -96,12 +96,12 @@ mode behind `tools/run_wfb_tx_guard.sh`, and `tools/make_ofdm_vectors.py` turns 
   libusb pins.
 - [docs/usb-probe.md](docs/usb-probe.md): `tools/usb_probe.sh`, which checks on the goggles whether the USB-C port can
   be a host (OTG) for the RTL8812EU adapter.
-- [docs/onboard-radio.md](docs/onboard-radio.md): what an OpenIPC air unit must transmit for the onboard decoder
-  (10 or 20 MHz, MCS 1-4, no STBC or LDPC); stock firmware does not.
+- [docs/onboard-radio.md](docs/onboard-radio.md): what an OpenIPC air unit transmits and what the onboard decoder
+  takes (10 or 20 MHz, MCS 0-7, BCC or LDPC, STBC, short guard interval; not 40 MHz or two streams).
 - [docs/air-unit-10mhz.md](docs/air-unit-10mhz.md): commands that set an OpenIPC air unit (RunCam WiFiLink, RTL8812EU) to
-  10 MHz, MCS 2, no STBC, LDPC or adaptive link, and back.
-- [docs/air-unit-20mhz.md](docs/air-unit-20mhz.md): the same for 20 MHz: safe settings for the first test (channel 161,
-  MCS 2, no STBC or LDPC, 4 Mb/s video), and back.
+  10 MHz, MCS 2, no adaptive link, and back.
+- [docs/air-unit-20mhz.md](docs/air-unit-20mhz.md): the same for 20 MHz: settings for the first test (channel 161,
+  MCS 2, 4 Mb/s video, no adaptive link), and back.
 - [docs/recordings.md](docs/recordings.md): record an air unit with a HackRF One or OpenOFDM's IQ recorder, then
   `tools/iq_recording.py analyse` (width, MCS, LDPC, STBC, guard interval, level, wrong settings) and `convert` to FIQ1
   for the decoder bench. When the decoder learns a mode, extend `DECODER` there; `lane-o-recordings.sh` checks it.

@@ -1,9 +1,9 @@
 # Setting an OpenIPC air unit for a first test at 20 MHz
 
-An OpenIPC air unit transmits 20 MHz by itself, so here the channel width stays as it is. What has to change is the kind
-of packet: the first start of the firmware switches STBC and LDPC on and picks a high bit rate. These steps set the
-**safest values for the first test**, the ones the receiver has handled longest. They are not a permanent limit: when
-the first picture is there, change one setting at a time and look at the result.
+An OpenIPC air unit transmits 20 MHz by itself, and the receiver decodes everything it can be set to on that width: MCS 0 to
+7, with or without STBC and LDPC. So the kind of packet stays as the first start of the firmware sets it. What changes is
+the bit rate, which is high there, and adaptive link, so that the first test always runs with the same values. They are
+not a permanent limit: when the first picture is there, change one setting at a time and look at the result.
 
 For units with an RTL8812EU radio (RunCam WiFiLink 1 and 2, for example). For 10 MHz use
 [air-unit-10mhz.md](air-unit-10mhz.md) instead.
@@ -31,10 +31,9 @@ cat /etc/wfb.yaml
 ```sh
 wifibroadcast cli -s .wireless.channel 161
 wifibroadcast cli -s .wireless.width 20
-wifibroadcast cli -s .wireless.mlink 1500
 wifibroadcast cli -s .broadcast.mcs_index 2
-wifibroadcast cli -s .broadcast.stbc 0
-wifibroadcast cli -s .broadcast.ldpc 0
+wifibroadcast cli -s .broadcast.stbc 1
+wifibroadcast cli -s .broadcast.ldpc 1
 cli -s .video0.bitrate 4000
 cli -s .video0.codec h265
 sed -i '/alink_drone/d' /etc/rc.local         # adaptive link changes MCS and bit rate by itself
@@ -48,10 +47,10 @@ reboot
 | channel | 161 | 161 | 5805 MHz, also the default of the mod |
 | width | 20 | 20 | 40 MHz is too wide for the goggles' radio |
 | `mcs_index` | 2 | 2 | 19.5 Mb/s on air, 13 Mb/s after the 8/12 error correction |
-| `stbc` | 1 | 0 | one plain stream, the simplest to receive |
-| `ldpc` | 1 | 0 | the older error correction (BCC), the cheapest to decode |
+| `stbc` | 1 | 1 | both antennas of the unit send the data: one of them in a bad place costs less |
+| `ldpc` | 1 | 1 | needs less signal than the older error correction (BCC), and less of the goggles' processor |
 | guard interval | long | long | the start script has no option for the short one; nothing to do |
-| `mlink` | 3994 | 1500 | the decoder takes packets up to about 2,000 bytes |
+| `mlink` | 3994 | 3994 | the decoder takes the longest packets there are |
 | `bitrate` | 8000 | 4000 | see below |
 
 **Bit rate.** The air could carry more than 4 Mb/s, but the goggles' processor has to decode it all. By our calculation
@@ -62,7 +61,7 @@ after a test in which the log shows no lost packets.
 
 ```sh
 iw dev wlan0 info                             # channel 161 (5805 MHz), width: 20 MHz
-ps | grep -v grep | grep wfb_tx               # the video one has -M 2 -B 20 -S 0 -L 0
+ps | grep -v grep | grep wfb_tx               # the video one has -M 2 -B 20 -S 1 -L 1
 ps | grep -v grep | grep alink_drone          # nothing
 ```
 

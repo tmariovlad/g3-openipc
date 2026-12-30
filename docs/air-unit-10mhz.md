@@ -1,9 +1,10 @@
 # Setting an OpenIPC air unit for the goggles' own radio
 
-The internal receiver of this mod decodes 10 MHz channels by default, MCS 1 to 4, without STBC and LDPC. (It can also be
-set to 20 MHz; the air unit then keeps its width, but STBC and LDPC still have to be off.) A stock OpenIPC
-air unit transmits 20 MHz, and its first start switches STBC and LDPC on. These steps change that. They are for units
-with an RTL8812EU radio (RunCam WiFiLink 1 and 2, for example); the USB adapter path does not need them.
+The internal receiver of this mod receives 10 MHz channels by default. A stock OpenIPC air unit transmits 20 MHz, and
+these steps change that. (The receiver can also be set to 20 MHz, and the air unit then keeps its width:
+[air-unit-20mhz.md](air-unit-20mhz.md).) Everything else the unit can be set to is decoded: MCS 0 to 7, with or without STBC
+and LDPC. The steps are for units with an RTL8812EU radio (RunCam WiFiLink 1 and 2, for example); the USB adapter path does
+not need them.
 
 **Not tried yet on an air unit or with goggles.** The commands follow the
 [start script of the OpenIPC firmware](https://github.com/OpenIPC/firmware/blob/215ffe18053e6c3886fa35dd0ad36376bd013855/general/package/wifibroadcast-ng/files/wifibroadcast)
@@ -28,10 +29,9 @@ cat /etc/wfb.yaml
 ```sh
 wifibroadcast cli -s .wireless.channel 161
 wifibroadcast cli -s .wireless.width 20       # stays 20: this is what wfb_tx is told
-wifibroadcast cli -s .wireless.mlink 1500
 wifibroadcast cli -s .broadcast.mcs_index 2
-wifibroadcast cli -s .broadcast.stbc 0
-wifibroadcast cli -s .broadcast.ldpc 0
+wifibroadcast cli -s .broadcast.stbc 1        # 1 is what the first start sets
+wifibroadcast cli -s .broadcast.ldpc 1        # the same
 cli -s .video0.bitrate 4000
 cli -s .video0.codec h265
 ```
@@ -39,7 +39,8 @@ cli -s .video0.codec h265
 | Setting | Why |
 |---|---|
 | channel 161 | the default of the mod; any from 94 up works if both sides have the same |
-| `mlink` 1500 | the decoder takes packets up to about 2,000 bytes at MCS 2; the first start sets 3994 |
+| `mlink` | stays at the 3994 of the first start: the decoder takes the longest packets there are |
+| STBC, LDPC | both decode, and both help a weak signal. LDPC also costs the goggles less than the older code |
 | MCS 2 | 9.75 Mb/s on air at 10 MHz, 6.5 Mb/s after the 8/12 error correction |
 | bitrate 4000 | leaves room for the peaks of the video and for telemetry |
 
@@ -59,7 +60,7 @@ If you use another channel, change it in both places.
 
 ```sh
 iw dev wlan0 info                             # channel 161 (5805 MHz), width: 10 MHz
-ps | grep -v grep | grep wfb_tx               # the video one has -M 2 -B 20 -S 0 -L 0
+ps | grep -v grep | grep wfb_tx               # the video one has -M 2 -B 20 -S 1 -L 1
 ps | grep -v grep | grep alink_drone          # nothing
 ```
 
@@ -73,7 +74,7 @@ about 9 MHz wide. If it is not, the driver has a second way, `monitor_chan_overr
 
 The goggles need the `gs.key` that belongs to the `drone.key` of the unit; put it in the mod's key slot. In the mod
 choose the source `onboard`, the same channel, and the `link_id` of `/etc/wfb.yaml` (7669206 unless changed). If the
-unit still sends STBC, LDPC or a short guard interval, the log of `oipc_onboard` says which.
+unit sends something that cannot be received (a 40 MHz channel, or MCS 8 and above), the log of `oipc_onboard` says which.
 
 ## Back to the old settings
 

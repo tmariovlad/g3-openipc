@@ -30,10 +30,12 @@ B: RTL8812EU on USB-C -> oipc_usb (C++, devourer) ------------+
   loaded for 10 MHz, and it knows whether an O4 aircraft is armed.
 - Channel width 10 MHz (the default) or 20 MHz, as set on the air unit. For
   20 MHz a radio program of this mod is loaded, which sends one antenna.
-- The air unit must transmit MCS 1 to 4, long guard interval, without STBC and
-  LDPC. OpenIPC's defaults differ:
+- Decodes all an air unit can send on these widths: MCS 0 to 7, BCC or LDPC, with
+  or without STBC, long or short guard interval, packets of any length:
   [docs/onboard-radio.md](docs/onboard-radio.md). How to set one up:
-  [docs/air-unit-10mhz.md](docs/air-unit-10mhz.md). **Unverified** with a real one.
+  [docs/air-unit-10mhz.md](docs/air-unit-10mhz.md) or
+  [docs/air-unit-20mhz.md](docs/air-unit-20mhz.md). Recordings of a real unit at
+  20 MHz were decoded on a computer; **unverified** on goggles.
 - What moving it onto the radio's DSP would take: [docs/onboard-dsp.md](docs/onboard-dsp.md).
 
 ### B: USB adapter (optional, not built yet)
