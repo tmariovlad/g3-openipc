@@ -497,71 +497,6 @@ static inline int8_t to_llr4_f(float v, float inv_scale)
     return (int8_t)lrintf(x);
 }
 
-/* What turns a symbol of the header back by the phase of its pilots. One angle for all tones: the header comes 80 to 240
- * samples after the training symbol of the channel estimate, too soon for the clocks to have moved the window, and a slope
- * read off four pilots of one symbol, one of them in a fade, turns the outer tones by up to a radian. */
-static void header_rotation(const int64_t zr[4], const int64_t zi[4], const int8_t exp_pol[4], float *c, float *s)
-{
-    float sr = 0.0f, si = 0.0f;
-    for (int i = 0; i < 4; i++) {
-        sr += (float)zr[i] * (float)exp_pol[i];
-        si += (float)zi[i] * (float)exp_pol[i];
-    }
-    const float ang = -ofdm_atan2f(si, sr);
-    *c = cosf(ang);
-    *s = sinf(ang);
-}
-
-/* Decode L-SIG (48 coded BPSK bits @ offset -> rate & length). Returns 0 if valid. */
-static int decode_lsig(ofdm_rx_t *rx, size_t sym_off, int8_t pol,
-                       uint8_t *out_rate, uint16_t *out_len)
-{
-    const uint8_t *d48 = ofdm_tbl_deint_48();
-    fft_symbol_scaled(rx, sym_off);
-
-    int64_t pr[4], pi[4];
-    int8_t ep[4] = {pol, pol, pol, (int8_t)(-pol)};
-    for (int i = 0; i < 4; i++) {
-        int b = g_ofdm_pilot_idx[i];
-        int64_t yr = rx->fft_re[b], yi = rx->fft_im[b];
-        int64_t hr = rx->h_re[b], hi = rx->h_im[b];
-        pr[i] = yr * hr + yi * hi;
-        pi[i] = yi * hr - yr * hi;
-    }
-    float ca, sa;
-    header_rotation(pr, pi, ep, &ca, &sa);
-
-    float zr[48], zabs = 0.0f;
-    for (int i = 0; i < 48; i++) {
-        int b = g_ofdm_data_idx_48[i];
-        float yr = (float)rx->fft_re[b], yi = (float)rx->fft_im[b];
-        float hr = (float)rx->h_re[b], hi = (float)rx->h_im[b];
-        float er = yr * hr + yi * hi;
-        float ei = yi * hr - yr * hi;
-        zr[i] = er * ca - ei * sa;
-        zabs += fabsf(zr[i]);
-    }
-    float inv_sc = zabs > 1.0f ? (4.5f * 48.0f / zabs) : 1.0f;
-    int8_t llr48[48];
-    for (int k = 0; k < 48; k++) {
-        llr48[k] = to_llr4_f(zr[d48[k]], inv_sc);
-    }
-    uint8_t bits[24];
-    uint64_t dec[24];
-    ofdm_viterbi_decode_r12(llr48, 24u, dec, bits, 1);
-
-    int par = 0;
-    for (int i = 0; i <= 17; i++) par ^= bits[i];
-    if (par != 0 || bits[4] != 0) return -1;
-    uint8_t rate = (uint8_t)(bits[0] | (bits[1] << 1) | (bits[2] << 2) | (bits[3] << 3));
-    uint16_t len = 0;
-    for (int i = 0; i < 12; i++) len |= (uint16_t)((bits[5 + i] & 1u) << i);
-    if (len < 14u || len > OFDM_MAX_PSDU_BYTES) return -1;
-    *out_rate = rate;
-    *out_len = len;
-    return 0;
-}
-
 /* arctan by the polynomial 4.4.49 of Abramowitz and Stegun */
 float ofdm_atan2f(float y, float x)
 {
@@ -687,59 +622,105 @@ static int parse_htsig(ofdm_rx_t *rx, const uint8_t bits[48], data_mode_t *md)
     return 1;
 }
 
-/* Check Q-BPSK rotation on HT-SIG1 and decode 48-bit HT-SIG if present.
- * Returns 1 if valid HT-SIG decoded, 0 if legacy 11a (BPSK), -1 if invalid HT-SIG. */
-static int check_and_decode_htsig(ofdm_rx_t *rx, size_t sym1_off, size_t sym2_off,
-                                  int force_ht, data_mode_t *md)
+/* One symbol of the header, every tone times the conjugate of its channel */
+typedef struct { float re[64], im[64]; } header_sym_t;
+
+static float header_phase(const header_sym_t *z, int8_t pol)
+{
+    float sr = 0.0f, si = 0.0f;
+    for (int i = 0; i < 4; i++) {
+        const int b = g_ofdm_pilot_idx[i];
+        const float p = (float)(i == 3 ? -pol : pol);
+        sr += p * z->re[b];
+        si += p * z->im[b];
+    }
+    return ofdm_atan2f(si, sr);
+}
+
+/* The 48 data tones in the order of the coded bits, turned back by phase. Returns the angle, -pi/2 to pi/2, between the
+ * line on which these BPSK symbols lie and the real axis. on_line: 1 when they are all on it, near 0 for QPSK. */
+static float header_tones(const header_sym_t *z, float phase, float re[48], float im[48], float *on_line)
 {
     const uint8_t *d48 = ofdm_tbl_deint_48();
-    int8_t llr96[96];
-    float re_e = 0.0f, im_e = 0.0f;
-
-    for (int s = 0; s < 2; s++) {
-        size_t off = (s == 0) ? sym1_off : sym2_off;
-        int8_t pol = g_ofdm_pilot_pol[1 + s];
-        fft_symbol_scaled(rx, off);
-        int64_t pr[4], pi[4];
-        int8_t ep[4] = {pol, pol, pol, (int8_t)(-pol)};
-        for (int i = 0; i < 4; i++) {
-            int b = g_ofdm_pilot_idx[i];
-            int64_t yr = rx->fft_re[b], yi = rx->fft_im[b];
-            int64_t hr = rx->h_re[b], hi = rx->h_im[b];
-            pr[i] = yr * hr + yi * hi;
-            pi[i] = yi * hr - yr * hi;
-        }
-        float ca, sa;
-        header_rotation(pr, pi, ep, &ca, &sa);
-
-        float zr[48], zi[48], zabs = 0.0f;
-        for (int i = 0; i < 48; i++) {
-            int b = g_ofdm_data_idx_48[i];
-            float yr = (float)rx->fft_re[b], yi = (float)rx->fft_im[b];
-            float hr = (float)rx->h_re[b], hi = (float)rx->h_im[b];
-            float er = yr * hr + yi * hi;
-            float ei = yi * hr - yr * hi;
-            zr[i] = er * ca - ei * sa;
-            zi[i] = er * sa + ei * ca;
-            if (s == 0) {
-                re_e += zr[i] * zr[i];
-                im_e += zi[i] * zi[i];
-            }
-            zabs += fabsf(zi[i]);
-        }
-        if (s == 0 && !force_ht && im_e <= re_e * 1.5f) {
-            return 0; /* Legacy 802.11a BPSK */
-        }
-        float inv_sc = zabs > 1.0f ? (4.5f * 48.0f / zabs) : 1.0f;
-        for (int k = 0; k < 48; k++) {
-            llr96[s * 48 + k] = to_llr4_f(zi[d48[k]], inv_sc);
-        }
+    const float c = cosf(phase), s = sinf(phase);
+    float a = 0.0f, b = 0.0f, power = 1e-9f;
+    for (int k = 0; k < 48; k++) {
+        const int t = g_ofdm_data_idx_48[d48[k]];
+        re[k] = z->re[t] * c + z->im[t] * s;
+        im[k] = z->im[t] * c - z->re[t] * s;
+        a += re[k] * re[k] - im[k] * im[k];
+        b += 2.0f * re[k] * im[k];
+        power += re[k] * re[k] + im[k] * im[k];
     }
+    *on_line = sqrtf(a * a + b * b) / power;
+    return 0.5f * ofdm_atan2f(b, a);
+}
 
+/* 48 BPSK symbols along the real axis -> soft bits */
+static void header_llrs(const float v[48], int8_t llr[48])
+{
+    float sum = 0.0f;
+    for (int k = 0; k < 48; k++) sum += fabsf(v[k]);
+    const float scale = sum > 1.0f ? (4.5f * 48.0f / sum) : 1.0f;
+    for (int k = 0; k < 48; k++) llr[k] = to_llr4_f(v[k], scale);
+}
+
+/* L-SIG (24 bits at rate 1/2). Returns 0 if valid. phase: how far the symbol has turned since the training symbols; from the
+ * data tones, for the four pilots alone are wrong by half a radian when some of them fade in a weak signal. */
+static int read_lsig(const header_sym_t *z, uint8_t *out_rate, uint16_t *out_len, float *phase)
+{
+    float re[48], im[48], on_line;
+    *phase = header_phase(z, g_ofdm_pilot_pol[0]);
+    *phase += header_tones(z, *phase, re, im, &on_line);
+    header_tones(z, *phase, re, im, &on_line);
+    int8_t llr48[48];
+    header_llrs(re, llr48);
+    uint8_t bits[24];
+    uint64_t dec[24];
+    ofdm_viterbi_decode_r12(llr48, 24u, dec, bits, 1);
+
+    int par = 0;
+    for (int i = 0; i <= 17; i++) par ^= bits[i];
+    if (par != 0 || bits[4] != 0) return -1;
+    const uint16_t len = (uint16_t)bits_lsb_first(bits + 5, 12u);
+    if (len < 14u || len > OFDM_MAX_PSDU_BYTES) return -1;
+    *out_rate = (uint8_t)bits_lsb_first(bits, 4u);
+    *out_len = len;
+    return 0;
+}
+
+/* The two symbols after L-SIG: HT-SIG is sent on the imaginary axis. phase: what read_lsig gave.
+ * Returns 1 if valid HT-SIG decoded, 0 if legacy 11a (BPSK), -1 if invalid HT-SIG. */
+static int read_htsig(ofdm_rx_t *rx, const header_sym_t z[2], int force_ht, float phase, data_mode_t *md)
+{
+    /* L-SIG lies 112 samples behind the middle of the training symbols, and the rotation goes on at the same rate. */
+    const float step = phase * (float)OFDM_SYM_N / 112.0f;
+    int8_t llr96[96];
+    for (int s = 0; s < 2; s++) {
+        float re[48], im[48], on_line;
+        phase += step;
+        const float line = header_tones(&z[s], phase, re, im, &on_line);
+        /* Legacy frames of other stations have data here: BPSK along the real axis, or no line at all. */
+        if (s == 0 && !force_ht && (on_line < 0.4f || fabsf(line) < (float)M_PI_4)) return 0;
+        /* The nearer end of the imaginary axis */
+        phase += line > 0.0f ? line - (float)M_PI_2 : line + (float)M_PI_2;
+        header_tones(&z[s], phase, re, im, &on_line);
+        header_llrs(im, llr96 + 48 * s);
+    }
     uint8_t bits[48];
     uint64_t dec[48];
     ofdm_viterbi_decode_r12(llr96, 48u, dec, bits, 1);
     return parse_htsig(rx, bits, md);
+}
+
+static void header_symbol(ofdm_rx_t *rx, size_t off, header_sym_t *z)
+{
+    fft_symbol_scaled(rx, off);
+    for (int b = 0; b < 64; b++) {
+        const float yr = (float)rx->fft_re[b], yi = (float)rx->fft_im[b], hr = (float)rx->h_re[b], hi = (float)rx->h_im[b];
+        z->re[b] = yr * hr + yi * hi;
+        z->im[b] = yi * hr - yr * hi;
+    }
 }
 
 /* 64-tap complex cross-correlation sum_{k=0..63} a[k] * conj(ltf[k]) using NEON vmlal_s16. */
@@ -2166,8 +2147,10 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
     /* 5. Decode L-SIG */
     uint8_t lsig_rate = 0;
     uint16_t lsig_len = 0;
-    if (decode_lsig(rx, lsig_sym_start + cp_off, g_ofdm_pilot_pol[0],
-                    &lsig_rate, &lsig_len) != 0) {
+    float phase = 0.0f;
+    header_sym_t sig[2];
+    header_symbol(rx, lsig_sym_start + cp_off, &sig[0]);
+    if (read_lsig(&sig[0], &lsig_rate, &lsig_len, &phase) != 0) {
         rx->stats.lsig_fail++;
         rx->stats.ns_fft_eq += ofdm_now_ns() - t_start;
         return -1;
@@ -2180,12 +2163,12 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
     size_t data_sym_start = lsig_sym_start + OFDM_SYM_N;
     size_t pilot_base = 1u;
 
-    if (rx->cfg.phy_mode != OFDM_PHY_11A10 &&
+    /* An HT frame always says 6 Mb/s in L-SIG, never the rate of the legacy frames taken here. */
+    if (rx->cfg.phy_mode != OFDM_PHY_11A10 && lsig_rate != OFDM_LSIG_RATE_QPSK_34 &&
         lsig_sym_start + OFDM_SYM_N * 4u <= n_10m) {
-        int hr = check_and_decode_htsig(rx,
-                                        lsig_sym_start + OFDM_SYM_N + cp_off,
-                                        lsig_sym_start + OFDM_SYM_N * 2u + cp_off,
-                                        rx->cfg.phy_mode == OFDM_PHY_HT10, &md);
+        header_symbol(rx, lsig_sym_start + OFDM_SYM_N + cp_off, &sig[0]);
+        header_symbol(rx, lsig_sym_start + OFDM_SYM_N * 2u + cp_off, &sig[1]);
+        const int hr = read_htsig(rx, sig, rx->cfg.phy_mode == OFDM_PHY_HT10, phase, &md);
         if (hr == 1) {
             rx->stats.htsig_ok++;
             note_ht_end(rx, lsig_sym_start, &md);
@@ -2702,100 +2685,17 @@ static void mrc_combine_symbol(const ofdm_mrc_sig_t *sigs,
     mrc_combine_symbol_cache(NULL, 0, NULL, 0, sigs, hs_re, hs_im, w_q, offset, z_re, z_im);
 }
 
-static int decode_lsig_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
-                           const int16_t hs_re[OFDM_MRC_MAX_ANTS][64],
-                           const int16_t hs_im[OFDM_MRC_MAX_ANTS][64],
-                           const int32_t w_q[OFDM_MRC_MAX_ANTS],
-                           size_t sym_off, int8_t pol,
-                           uint8_t *out_rate, uint16_t *out_len)
+static void header_symbol_mrc(const ofdm_mrc_sig_t *sigs,
+                              const int16_t hs_re[OFDM_MRC_MAX_ANTS][64],
+                              const int16_t hs_im[OFDM_MRC_MAX_ANTS][64],
+                              const int32_t w_q[OFDM_MRC_MAX_ANTS], size_t off, header_sym_t *z)
 {
-    (void)rx;
-    const uint8_t *d48 = ofdm_tbl_deint_48();
     int32_t z_re[64], z_im[64];
-    mrc_combine_symbol(sigs, hs_re, hs_im, w_q, sym_off, z_re, z_im);
-
-    int64_t pr[4], pi[4];
-    int8_t ep[4] = {pol, pol, pol, (int8_t)(-pol)};
-    for (int i = 0; i < 4; i++) {
-        int b = g_ofdm_pilot_idx[i];
-        pr[i] = z_re[b];
-        pi[i] = z_im[b];
+    mrc_combine_symbol(sigs, hs_re, hs_im, w_q, off, z_re, z_im);
+    for (int b = 0; b < 64; b++) {
+        z->re[b] = (float)z_re[b];
+        z->im[b] = (float)z_im[b];
     }
-    float ca, sa;
-    header_rotation(pr, pi, ep, &ca, &sa);
-
-    float zr[48], zabs = 0.0f;
-    for (int i = 0; i < 48; i++) {
-        int b = g_ofdm_data_idx_48[i];
-        float er = (float)z_re[b], ei = (float)z_im[b];
-        zr[i] = er * ca - ei * sa;
-        zabs += fabsf(zr[i]);
-    }
-    float inv_sc = zabs > 1.0f ? (4.5f * 48.0f / zabs) : 1.0f;
-    int8_t llr48[48];
-    for (int k = 0; k < 48; k++) llr48[k] = to_llr4_f(zr[d48[k]], inv_sc);
-    uint8_t bits[24];
-    uint64_t dec[24];
-    ofdm_viterbi_decode_r12(llr48, 24u, dec, bits, 1);
-    int par = 0;
-    for (int i = 0; i <= 17; i++) par ^= bits[i];
-    if (par != 0 || bits[4] != 0) return -1;
-    uint8_t rate = (uint8_t)(bits[0] | (bits[1] << 1) | (bits[2] << 2) | (bits[3] << 3));
-    uint16_t len = 0;
-    for (int i = 0; i < 12; i++) len |= (uint16_t)((bits[5 + i] & 1u) << i);
-    if (len < 14u || len > OFDM_MAX_PSDU_BYTES) return -1;
-    *out_rate = rate;
-    *out_len = len;
-    return 0;
-}
-
-static int check_and_decode_htsig_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
-                                      const int16_t hs_re[OFDM_MRC_MAX_ANTS][64],
-                                      const int16_t hs_im[OFDM_MRC_MAX_ANTS][64],
-                                      const int32_t w_q[OFDM_MRC_MAX_ANTS],
-                                      size_t sym1_off, size_t sym2_off, int force_ht,
-                                      data_mode_t *md)
-{
-    const uint8_t *d48 = ofdm_tbl_deint_48();
-    int8_t llr96[96];
-    float re_e = 0.0f, im_e = 0.0f;
-
-    for (int s = 0; s < 2; s++) {
-        size_t off = (s == 0) ? sym1_off : sym2_off;
-        int8_t pol = g_ofdm_pilot_pol[1 + s];
-        int32_t z_re[64], z_im[64];
-        mrc_combine_symbol(sigs, hs_re, hs_im, w_q, off, z_re, z_im);
-        int64_t pr[4], pi[4];
-        int8_t ep[4] = {pol, pol, pol, (int8_t)(-pol)};
-        for (int i = 0; i < 4; i++) {
-            int b = g_ofdm_pilot_idx[i];
-            pr[i] = z_re[b];
-            pi[i] = z_im[b];
-        }
-        float ca, sa;
-        header_rotation(pr, pi, ep, &ca, &sa);
-
-        float zr[48], zi[48], zabs = 0.0f;
-        for (int i = 0; i < 48; i++) {
-            int b = g_ofdm_data_idx_48[i];
-            float er = (float)z_re[b], ei = (float)z_im[b];
-            zr[i] = er * ca - ei * sa;
-            zi[i] = er * sa + ei * ca;
-            if (s == 0) {
-                re_e += zr[i] * zr[i];
-                im_e += zi[i] * zi[i];
-            }
-            zabs += fabsf(zi[i]);
-        }
-        if (s == 0 && !force_ht && im_e <= re_e * 1.5f) return 0;
-        float inv_sc = zabs > 1.0f ? (4.5f * 48.0f / zabs) : 1.0f;
-        for (int k = 0; k < 48; k++) llr96[s * 48 + k] = to_llr4_f(zi[d48[k]], inv_sc);
-    }
-
-    uint8_t bits[48];
-    uint64_t dec[48];
-    ofdm_viterbi_decode_r12(llr96, 48u, dec, bits, 1);
-    return parse_htsig(rx, bits, md);
 }
 
 /* Common CPE/SFO derotation of the stored int32 MRC symbols -> 4-bit soft LLRs.
@@ -3203,8 +3103,10 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
     /* 5. L-SIG over the MRC-combined symbols. */
     uint8_t lsig_rate = 0;
     uint16_t lsig_len = 0;
-    if (decode_lsig_mrc(rx, sigs, hs_re, hs_im, w_q, lsig_sym_start + cp_off,
-                        g_ofdm_pilot_pol[0], &lsig_rate, &lsig_len) != 0) {
+    float phase = 0.0f;
+    header_sym_t sig[2];
+    header_symbol_mrc(sigs, hs_re, hs_im, w_q, lsig_sym_start + cp_off, &sig[0]);
+    if (read_lsig(&sig[0], &lsig_rate, &lsig_len, &phase) != 0) {
         rx->stats.lsig_fail++;
         rx->stats.ns_fft_eq += ofdm_now_ns() - t_start;
         return -1;
@@ -3217,12 +3119,12 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
     size_t data_sym_start = lsig_sym_start + OFDM_SYM_N;
     size_t pilot_base = 1u;
 
-    if (rx->cfg.phy_mode != OFDM_PHY_11A10 &&
+    /* An HT frame always says 6 Mb/s in L-SIG, never the rate of the legacy frames taken here. */
+    if (rx->cfg.phy_mode != OFDM_PHY_11A10 && lsig_rate != OFDM_LSIG_RATE_QPSK_34 &&
         lsig_sym_start + OFDM_SYM_N * 4u <= n_min) {
-        int hr = check_and_decode_htsig_mrc(rx, sigs, hs_re, hs_im, w_q,
-                                            lsig_sym_start + OFDM_SYM_N + cp_off,
-                                            lsig_sym_start + OFDM_SYM_N * 2u + cp_off,
-                                            rx->cfg.phy_mode == OFDM_PHY_HT10, &md);
+        header_symbol_mrc(sigs, hs_re, hs_im, w_q, lsig_sym_start + OFDM_SYM_N + cp_off, &sig[0]);
+        header_symbol_mrc(sigs, hs_re, hs_im, w_q, lsig_sym_start + OFDM_SYM_N * 2u + cp_off, &sig[1]);
+        const int hr = read_htsig(rx, sig, rx->cfg.phy_mode == OFDM_PHY_HT10, phase, &md);
         if (hr == 1) {
             rx->stats.htsig_ok++;
             note_ht_end(rx, lsig_sym_start, &md);
