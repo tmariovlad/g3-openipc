@@ -1,6 +1,7 @@
 # Setting an OpenIPC air unit for the goggles' own radio
 
-The internal receiver of this mod decodes only 10 MHz channels, MCS 1 to 4, without STBC and LDPC. A stock OpenIPC
+The internal receiver of this mod decodes 10 MHz channels by default, MCS 1 to 4, without STBC and LDPC. (It can also be
+set to 20 MHz; the air unit then keeps its width, but STBC and LDPC still have to be off.) A stock OpenIPC
 air unit transmits 20 MHz, and its first start switches STBC and LDPC on. These steps change that. They are for units
 with an RTL8812EU radio (RunCam WiFiLink 1 and 2, for example); the USB adapter path does not need them.
 

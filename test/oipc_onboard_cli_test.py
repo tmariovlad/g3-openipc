@@ -66,7 +66,7 @@ def write_fiq1(path: Path, *, total_samples: int, sample_bytes: bytes) -> None:
     path.write_bytes(hdr + sample_bytes)
 
 
-def run_onboard(bin_path: Path, *, wifi_ch: int, iq: Path, port: int) -> subprocess.CompletedProcess[bytes]:
+def run_onboard(bin_path: Path, *, wifi_ch: int, iq: Path, port: int, width: int = 10) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
         [
             str(bin_path),
@@ -75,7 +75,7 @@ def run_onboard(bin_path: Path, *, wifi_ch: int, iq: Path, port: int) -> subproc
             "--wifi-channel",
             str(wifi_ch),
             "--width",
-            "10",
+            str(width),
             "--udp-port",
             str(port),
             "--iq-file",
@@ -99,7 +99,7 @@ def main(argv: list[str] | None = None) -> int:
         write_fiq1(iq, total_samples=0, sample_bytes=b"")
         # Header is valid but body is shorter than declared, which must fail as a read error.
         write_fiq1(iq_short, total_samples=64, sample_bytes=b"")
-        for width in ("20", "40"):
+        for width in ("5", "0", "21", "40", "80", "20x", ""):
             run_expect_fail(args.onboard_bin, ["--wifi-channel", "149", "--width", width, "--iq-file", str(iq)])
         for ch in ("36", "93", "194", "200"):
             run_expect_fail(args.onboard_bin, ["--wifi-channel", ch, "--width", "10", "--iq-file", str(iq)])
@@ -116,6 +116,11 @@ def main(argv: list[str] | None = None) -> int:
         smoke_err = smoke.stderr.decode(errors="replace")
         if "ch=169" not in smoke_err:
             raise AssertionError(f"transport stats should report channel 169, got: {smoke_err.strip()}")
+
+        wide = run_onboard(args.onboard_bin, wifi_ch=149, iq=iq, port=19004, width=20)
+        wide_err = wide.stderr.decode(errors="replace")
+        if wide.returncode != 0 or "bw=5" not in wide_err:
+            raise AssertionError(f"width 20 should succeed, got {wide.returncode}: {wide_err.strip()}")
 
         # A transport read failure must propagate as a nonzero process exit.
         fail = run_onboard(args.onboard_bin, wifi_ch=149, iq=iq_short, port=19002)

@@ -3,7 +3,8 @@
  *
  * Host-testable pure C11 module shared by falcon_iq_cap and tests/test_iq_cap.c.
  * Reuses exact addresses & stock words from tinkerglass/mods/analog/view/load.c and
- * hook/cp_offload.h — ZERO custom radio firmware binary, ZERO TX writes.
+ * hook/cp_offload.h — ZERO TX writes. At 10 MHz the radio runs the Analog mod's unmodified radio_hook.bin,
+ * at 20 MHz this mod's own openipc_radio_hook.bin.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -19,6 +20,8 @@ extern "C" {
 #endif
 
 #define IQCAP_HOOK_DEFAULT_PATH  "/vendor/tinkerglass/current/mods/analog/assets/radio_hook.bin"
+#define IQCAP_OWN_HOOK_NAME      "openipc_radio_hook.bin"
+#define IQCAP_OWN_HOOK_DEFAULT_PATH "/vendor/tinkerglass/current/mods/openipc/assets/" IQCAP_OWN_HOOK_NAME
 #define IQCAP_ANALOG_DEFAULT_DIR "/data/tinkerglass/data/analog"
 #define IQCAP_FILES_FLYING       "flying"
 #define IQCAP_SERVICE_LOCK       "service.lock"
@@ -109,6 +112,11 @@ int iqcap_hook_path_for_exe(const char *exe_path, char *out, size_t cap);
  * the preferred path that was checked so the caller can report ENOENT accurately). */
 int iqcap_resolve_hook_path(const char *exe_path, char *out, size_t cap);
 
+/* The radio program of the 20 MHz stream, which comes with this mod: .../mods/openipc/bin/oipc_onboard ->
+ * .../mods/openipc/assets/openipc_radio_hook.bin, else where the mod is installed. No environment variable: those name
+ * the Analog mod's program. Returns 0 when the file is there; -1 with the first path that was tried in out. */
+int iqcap_resolve_own_hook_path(const char *exe_path, char *out, size_t cap);
+
 /* Reusable I12 Sparrow2 radio lifecycle helpers (implemented in iq_cap_radio.c). */
 void   iqcap_gfsk_back(void);
 int    iqcap_gfsk_quiet(void);
@@ -118,6 +126,12 @@ int    iqcap_radio_is_back(void *ctx);
 int    iqcap_radio_load_unmodified(const char *hook_path, const volatile sig_atomic_t *stop,
                                    char *errbuf, size_t errlen);
 int    iqcap_radio_open_hooked(int *ep_in, int *ep_out, const volatile sig_atomic_t *stop);
+/* What the program in the radio answers to a PING: its protocol number, and `cap` words about its state at most.
+ * The number of words, or -1 without an answer. */
+int    iqcap_radio_ping(int fd, int ep_in, int ep_out, uint32_t *proto, uint32_t *words, unsigned cap);
+/* Reads the running program back and compares all of it with the file. The loader reads back a few words only, over a
+ * console that takes one at a time. 0, or -1 with the reason in errbuf. */
+int    iqcap_radio_check_image(int fd, int ep_in, int ep_out, const char *path, char *errbuf, size_t errlen);
 int    iqcap_radio_park_and_tune(int fd, int ep_in, int ep_out, uint32_t freq_mhz, int gain_db,
                                  const volatile sig_atomic_t *stop, char *errbuf, size_t errlen);
 size_t iqcap_radio_build_gapless_gain_msg(void *dst, size_t cap, int db);

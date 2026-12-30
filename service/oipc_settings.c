@@ -136,15 +136,9 @@ int oipc_settings_parse_link_id(const char *value, uint32_t *out)
 int oipc_settings_radio_width_mhz(oipc_settings_source source, int width_mhz)
 {
     if (source == OIPC_SETTINGS_SRC_ONBOARD) {
-        return 10;
+        return width_mhz == 20 ? 20 : 10;
     }
-    if (width_mhz == 10) {
-        return 20;
-    }
-    if (width_mhz == 20 || width_mhz == 40) {
-        return width_mhz;
-    }
-    return OIPC_SETTINGS_WIDTH_DEFAULT;
+    return width_mhz == 40 ? 40 : 20;
 }
 
 static void apply_field_source(oipc_settings *s, const char *value)

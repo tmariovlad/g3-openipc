@@ -10,7 +10,8 @@
 #define OIPC_SETTINGS_CHANNEL_MIN 36
 #define OIPC_SETTINGS_CHANNEL_MAX 177
 
-#define OIPC_SETTINGS_WIDTH_DEFAULT 20
+/* 10 is what the onboard radio gets from a user who never touched the setting; it takes 20 only when asked. */
+#define OIPC_SETTINGS_WIDTH_DEFAULT 10
 #define OIPC_SETTINGS_LINK_ID_DEFAULT 7669206u /* as OpenIPC's wfb.yaml */
 #define OIPC_SETTINGS_LINK_ID_MAX 16777215u
 
@@ -44,7 +45,7 @@ int oipc_settings_parse_channel(const char *value, int *out);
 int oipc_settings_parse_width_mhz(const char *value, int *out);
 int oipc_settings_parse_link_id(const char *value, uint32_t *out);
 
-/* USB path uses 20 MHz when the setting is 10 MHz; onboard always uses 10 MHz. */
+/* What the radio program is started with: 20 or 40 MHz for USB (10 becomes 20), 10 or 20 for onboard (40 becomes 10). */
 int oipc_settings_radio_width_mhz(oipc_settings_source source, int width_mhz);
 
 /*

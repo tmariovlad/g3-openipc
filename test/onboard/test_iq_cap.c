@@ -169,6 +169,25 @@ static void test_preflight_guards(void)
         unsetenv("FALCON_HOOK_PATH");
         assert(iqcap_resolve_hook_path(exe_path, rpath, sizeof(rpath)) == 0);
         assert(strcmp(rpath, rel) == 0);
+
+        /* The 20 MHz stream's program lies in the mod's own assets, and no variable leads to another one. */
+        char own_dir[400], own[500];
+        snprintf(own_dir, sizeof own_dir, "%s/assets", falcon_dir);
+        snprintf(own, sizeof own, "%s/openipc_radio_hook.bin", own_dir);
+        setenv("FALCON_RADIO_HOOK_PATH", hook2, 1);
+        assert(iqcap_resolve_own_hook_path(exe_path, rpath, sizeof(rpath)) != 0);
+        assert(strcmp(rpath, own) == 0);
+        assert(mkdir(own_dir, 0755) == 0);
+        int h3 = open(own, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        assert(h3 >= 0);
+        close(h3);
+        assert(iqcap_resolve_own_hook_path(exe_path, rpath, sizeof(rpath)) == 0);
+        assert(strcmp(rpath, own) == 0);
+        assert(iqcap_resolve_own_hook_path("oipc_onboard", rpath, sizeof(rpath)) != 0);
+        assert(strcmp(rpath, "/vendor/tinkerglass/current/mods/openipc/assets/openipc_radio_hook.bin") == 0);
+        unsetenv("FALCON_RADIO_HOOK_PATH");
+        unlink(own);
+        rmdir(own_dir);
         unlink(hook2);
         unlink(exe_path);
         rmdir(assets);
