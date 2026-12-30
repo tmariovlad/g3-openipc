@@ -62,6 +62,7 @@ cc "${FUZZ_CFLAGS[@]}" \
   test/oipc_fuzz.c \
   "$work/zfex_rx.o" \
   "$work/tweetnacl.o" \
+  -Wl,--wrap=crypto_box_curve25519xsalsa20poly1305_tweet_beforenm \
   -o "$work/oipc_fuzz" \
   -lrt -lsodium
 

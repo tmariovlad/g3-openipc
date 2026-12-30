@@ -60,6 +60,12 @@ burst_order() {
   # A queue that has grown since the burst began: the frames that follow the first get no second try.
   out="$(TIER=2 burst order_loaded --mcs 2 --packets 5 --joined 80 --antennas 4 --bad-fcs --snr 14)"
   [[ "$out" == *"bad=5 tier_asked=4 mrc=1 "* ]] || { echo "ERROR: order_loaded: $out"; return 1; }
+  # Without a second antenna too: only the first two that stay bad are decoded again with a better channel.
+  out="$(burst order_bad --mcs 2 --packets 5 --joined 80 --bad-fcs)"
+  [[ "$out" == *"bad=5 tier_asked=4 mrc=0 hdd=2 "* ]] || { echo "ERROR: order_bad: $out"; return 1; }
+  # The first look at a sender whose carrier is far off is done twice, and so is the better channel. Both count.
+  out="$(burst order_cfo --mcs 2 --packets 1 --bad-fcs --cfo 200000)"
+  [[ "$out" == *"bad=1 tier_asked=0 mrc=0 hdd=2 "* ]] || { echo "ERROR: order_cfo: $out"; return 1; }
   echo "burst_order: $out"
 }
 
@@ -155,6 +161,11 @@ NEED=mrc_ok start all_arrive qam64_rescued_mcs7 8 4 --mcs 7 --snr 19 --bytes 140
 # Too little silence for the squelch to end the burst: 4 us at 20 MHz. A frame of another station may come first.
 start all_arrive joined 4 1 --mcs 2 --joined 80
 start all_arrive joined_4ant 4 4 --mcs 2 --joined 80 --bytes 1400
+# About where the squelch ends a burst, the next one begins with the end of a frame, which must not pass for a preamble.
+start all_arrive joined_100 5 1 --mcs 2 --joined 100
+start all_arrive joined_120 5 1 --mcs 2 --joined 120 --seed 22
+# One data symbol: no packet of wfb-ng is so short, but what is not read ends the search in its burst.
+start all_arrive one_symbol 4 1 --mcs 7 --bytes 29 --joined 80 --snr 34
 start all_arrive after_block_ack 4 1 --mcs 2 --block-ack 80
 start all_arrive after_block_ack_4ant 4 4 --mcs 4 --block-ack 80
 

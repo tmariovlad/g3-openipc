@@ -101,6 +101,7 @@ typedef struct {
     uint64_t ht_stbc, ht_ldpc, ht_sgi; /* frames sent that way */
     uint64_t ht_wide;       /* refused: 40 MHz, of which the radio delivers at most 33 */
     uint64_t ht_streams;    /* refused: more than one spatial stream, or extension streams */
+    uint64_t ht_aggregate;  /* refused: several packets in one frame (A-MPDU) */
     uint64_t pkts_ht10;
     uint64_t pkts_11a10;
     uint64_t pkts_decoded;

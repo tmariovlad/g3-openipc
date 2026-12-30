@@ -627,10 +627,10 @@ int main(int argc, char **argv)
            (unsigned long long)tot_stats.mrc_recovered,
            (unsigned long long)tot_stats.mrc_fast_retries,
            (unsigned long long)tot_stats.mrc_hdd_recovered);
-    printf("OIPC: mpdu_delivered=%llu ht_stbc=%llu ht_ldpc=%llu ht_sgi=%llu ht_wide=%llu ht_streams=%llu\n", (unsigned long long)sink.mpdu_delivered,
+    printf("OIPC: mpdu_delivered=%llu ht_stbc=%llu ht_ldpc=%llu ht_sgi=%llu ht_wide=%llu ht_streams=%llu ht_aggregate=%llu\n", (unsigned long long)sink.mpdu_delivered,
            (unsigned long long)tot_stats.ht_stbc, (unsigned long long)tot_stats.ht_ldpc,
            (unsigned long long)tot_stats.ht_sgi, (unsigned long long)tot_stats.ht_wide,
-           (unsigned long long)tot_stats.ht_streams);
+           (unsigned long long)tot_stats.ht_streams, (unsigned long long)tot_stats.ht_aggregate);
     printf("META: bytes=%llu ant_mask=0x%02x snr_min_x10=%d snr_max_x10=%d ht10_meta=%llu 11a10_meta=%llu mcs0_meta=%llu mcs1_meta=%llu mcs2_meta=%llu mcs3_meta=%llu mcs4_meta=%llu mcs5_meta=%llu mcs6_meta=%llu mcs7_meta=%llu rate_0e_meta=%llu meta_missing=%llu payload_bad=%llu\n",
            (unsigned long long)sink.mpdu_bytes,
            sink.ant_mask,

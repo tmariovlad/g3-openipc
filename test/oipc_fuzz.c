@@ -470,6 +470,45 @@ static void scenario_rx_valid(const char *keypath, uint32_t channel_id,
     oipc_rx_destroy(rx);
 }
 
+/* The linker puts this in front of the Curve25519 multiplication. */
+static unsigned g_key_agreements;
+int __real_crypto_box_curve25519xsalsa20poly1305_tweet_beforenm(unsigned char *, const unsigned char *, const unsigned char *);
+int __wrap_crypto_box_curve25519xsalsa20poly1305_tweet_beforenm(unsigned char *k, const unsigned char *pk, const unsigned char *sk);
+int __wrap_crypto_box_curve25519xsalsa20poly1305_tweet_beforenm(unsigned char *k, const unsigned char *pk, const unsigned char *sk)
+{
+    g_key_agreements++;
+    return __real_crypto_box_curve25519xsalsa20poly1305_tweet_beforenm(k, pk, sk);
+}
+
+/* Anyone can send packets that look like a new session: they must not cost a key agreement each. */
+static void scenario_rx_forged_sessions(const char *keypath, uint32_t channel_id,
+                                        const unsigned char *pk_rx, const unsigned char *sk_tx,
+                                        const unsigned char *sk_rx, const unsigned char *pk_tx,
+                                        const unsigned char *session_key)
+{
+    uint8_t pkt[OIPC_FUZZ_MAX_PKT];
+
+    assert(write_keypair_file(keypath, sk_rx, pk_tx) == 0);
+    g_key_agreements = 0;
+    oipc_rx *rx = oipc_rx_create(keypath, 0, channel_id, "127.0.0.1", 15600);
+    assert(rx);
+    size_t len = pack_session(pkt, pk_rx, sk_tx, 1, channel_id, session_key, RX_FEC_K, RX_FEC_N, OIPC_WFB_FEC_VDM_RS);
+    const uint64_t refused = oipc_rx_fuzz_hits()->session_decrypt_fail, taken = oipc_rx_fuzz_hits()->session_ok;
+    for (unsigned i = 1; i <= 20u; i++) {
+        pkt[len - 1u] ^= (uint8_t)i;
+        rx_feed(rx, pkt, len);
+        pkt[len - 1u] ^= (uint8_t)i;
+    }
+    rx_feed(rx, pkt, len);
+    assert(oipc_rx_fuzz_hits()->session_decrypt_fail == refused + 20u);
+    assert(oipc_rx_fuzz_hits()->session_ok == taken + 1u);
+    if (g_key_agreements != 1u) {
+        fprintf(stderr, "FAIL: %u key agreements for 20 forged sessions and a good one, expected 1\n", g_key_agreements);
+        abort();
+    }
+    oipc_rx_destroy(rx);
+}
+
 static void scenario_rx_fec_loss(const char *keypath, uint32_t channel_id,
                                  const unsigned char *pk_rx, const unsigned char *sk_tx,
                                  const unsigned char *sk_rx, const unsigned char *pk_tx,
@@ -1904,6 +1943,7 @@ static void run_scripted(const char *keypath, const unsigned char *pk_rx,
     fuzz_wire_branches();
     fuzz_wire_valid_frame();
     scenario_rx_valid(keypath, rx_ch_valid, pk_rx, sk_tx, sk_rx, pk_tx, session_key);
+    scenario_rx_forged_sessions(keypath, rx_ch_valid, pk_rx, sk_tx, sk_rx, pk_tx, session_key);
     scenario_rx_fec_loss(keypath, rx_ch_valid, pk_rx, sk_tx, sk_rx, pk_tx, session_key);
     scenario_rx_fec_mixed_payload(keypath, rx_ch_valid, pk_rx, sk_tx, sk_rx, pk_tx, session_key);
     scenario_rx_recovered_oversize_drop(keypath, rx_ch_valid, pk_rx, sk_tx, sk_rx, pk_tx, session_key);

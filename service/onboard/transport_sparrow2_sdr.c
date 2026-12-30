@@ -67,7 +67,7 @@
  *   Tier 2 (>= 32):  primary-only to guarantee ring_drop == 0 with 16 slots headroom */
 #define SP2_GUARD_TIER1_DEPTH 16u
 #define SP2_GUARD_TIER2_DEPTH 32u
-#define SP2_REFUSALS 2
+#define SP2_REFUSALS 3
 #define SP2_LAT_RING          256u
 #define SP2_DEFAULT_GAIN_DB   (-5)
 /* Rounding to 8 bits is 4.6 of the radio's steps, the receiver's own noise 0.33 at 0 dB (OpenOFDM, view/gain.h, at half
@@ -256,7 +256,7 @@ typedef struct {
     int active_ant;
     int thermal_c;
     uint64_t ht_refused[SP2_REFUSALS];
-    int refused_said;
+    int refused_said[SP2_REFUSALS];
 
     /* Burst-active + unconditional raw-ADC AGC accumulator (feeder/squelch thread only). */
     double   agc_rms_sum;
@@ -360,6 +360,13 @@ static void sp2_emit_locked(sp2_ctx_t *s, sp2_reorder_slot_t *rs)
     rs->ready = 0;
 }
 
+/* The next burst is the one all wait for now, and gets the whole hold time: it may have begun only a moment ago. */
+static void sp2_next_head_locked(sp2_ctx_t *s)
+{
+    s->o_next_seq++;
+    s->reorder_wait_since_ns = 0;
+}
+
 static void sp2_reorder_flush_locked(sp2_ctx_t *s, uint64_t now_ns)
 {
     for (;;) {
@@ -367,7 +374,7 @@ static void sp2_reorder_flush_locked(sp2_ctx_t *s, uint64_t now_ns)
             sp2_reorder_slot_t *rs = &s->reorder[s->o_next_seq % SP2_REORDER_SLOTS];
             if (!rs->ready || rs->seq != s->o_next_seq) break;
             sp2_emit_locked(s, rs);
-            s->o_next_seq++;
+            sp2_next_head_locked(s);
         }
 
         int have_wait = 0;
@@ -438,7 +445,7 @@ static void sp2_seq_complete(sp2_ctx_t *s, uint64_t seq, uint64_t enq_ns, const 
             sp2_emit_locked(s, old);
         }
         old->ready = 0;
-        s->o_next_seq++;
+        sp2_next_head_locked(s);
         sp2_reorder_flush_locked(s, now_ns);
     }
     if (seq < s->o_next_seq) {
@@ -602,27 +609,30 @@ static void sp2_on_mpdu(const uint8_t *psdu, size_t len,
     f->count++;
 }
 
-/* What the air unit sends that cannot be received, counted apart */
+/* What is on the channel and cannot be received, counted apart */
 static void sp2_refused_counts(const ofdm_stage_stats_t *st, uint64_t out[SP2_REFUSALS])
 {
     out[0] = st->ht_wide;
     out[1] = st->ht_streams;
+    out[2] = st->ht_aggregate;
 }
 
-/* Once per program: which setting of the air unit has to change. Noise passes the 8-bit check of the header now and
- * then with any flags, so it takes several such frames, and more of them than good ones. */
+/* Once per program and kind: which setting has to change. The frames may be a neighbour's, so no sender is named, and one kind
+ * does not silence another. Noise passes the 8-bit check of the header now and then with any flags, so it takes several such
+ * frames, and more of them than good ones. */
 static void sp2_report_refused(sp2_ctx_t *s, const uint64_t add[SP2_REFUSALS])
 {
     static const char *const why[SP2_REFUSALS] = {
-        "in a 40 MHz channel, more than the goggles' radio can take in: set the channel width chosen in this mod there",
-        "two streams at once (MCS 8 or higher), which this receiver cannot tell apart: set MCS 7 or lower there",
+        "in a 40 MHz channel, more than the goggles' radio can take in. If that is the air unit, set the channel width chosen in this mod there",
+        "two streams at once (MCS 8 or higher), which this receiver cannot tell apart. If that is the air unit, set MCS 7 or lower there",
+        "aggregates (A-MPDU), which wfb-ng does not send. It is probably another device: if the picture suffers, choose another channel",
     };
     uint64_t least = __atomic_load_n(&s->fcs_ok, __ATOMIC_RELAXED);
     if (least < 8u) least = 8u;
     for (int i = 0; i < SP2_REFUSALS; i++) {
         if (__atomic_add_fetch(&s->ht_refused[i], add[i], __ATOMIC_RELAXED) < least) continue;
-        if (__atomic_exchange_n(&s->refused_said, 1, __ATOMIC_RELAXED)) return;
-        fprintf(stderr, "oipc_onboard: the air unit transmits %s\n", why[i]);
+        if (__atomic_exchange_n(&s->refused_said[i], 1, __ATOMIC_RELAXED)) continue;
+        fprintf(stderr, "oipc_onboard: a station on this channel transmits %s\n", why[i]);
     }
 }
 
@@ -685,8 +695,8 @@ static void *sp2_worker_thread(void *arg)
                !__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
             pthread_cond_wait(&s->b_cv, &s->b_mu);
         }
-        if (s->b_count == 0 && (__atomic_load_n(&s->squelch_done, __ATOMIC_ACQUIRE) ||
-                                __atomic_load_n(&s->stop, __ATOMIC_ACQUIRE))) {
+        /* A stop leaves the bursts that still wait: nobody reads them any more, and sparrow2_close waits for this thread. */
+        if (s->b_count == 0 || __atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
             pthread_mutex_unlock(&s->b_mu);
             break;
         }

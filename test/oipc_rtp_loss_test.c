@@ -17,7 +17,8 @@ static int g_first_nal;
 static uint16_t g_seq;
 static int g_sent;
 static int g_drop_at;
-static int g_lose_picture;
+static int g_lose_from;
+static int g_lose_to;
 static int failures;
 
 static void on_picture(void *ctx, const uint8_t *data, size_t len, int keyframe)
@@ -28,7 +29,7 @@ static void on_picture(void *ctx, const uint8_t *data, size_t len, int keyframe)
         g_first_nal = (data[4] >> 1) & 0x3f;
     }
     g_pictures++;
-    if (g_pictures == g_lose_picture) {
+    if (g_pictures >= g_lose_from && g_pictures < g_lose_to) {
         oipc_rtp_picture_lost(g_rtp);
     }
 }
@@ -48,7 +49,8 @@ static void begin(unsigned damaged_max, unsigned keyframe_wait)
     g_seq = 65000; /* wraps on the way */
     g_sent = 0;
     g_drop_at = -1;
-    g_lose_picture = 0;
+    g_lose_from = 0;
+    g_lose_to = 0;
     g_rtp = oipc_rtp_create(&cfg);
 }
 
@@ -161,9 +163,17 @@ int main(void)
 
     /* a picture the decoder refused counts as damaged */
     begin(1, 0);
-    g_lose_picture = 10;
+    g_lose_from = 10;
+    g_lose_to = 11;
     stream(0, 120, 60, 0, 0);
     end("refused by the decoder", 70, 70);
+
+    /* four of them in a row count like four damaged ones: nothing after them until the keyframe */
+    begin(4, 0);
+    g_lose_from = 10;
+    g_lose_to = 14;
+    stream(0, 120, 60, 0, 0);
+    end("refused four times in a row", 73, 73);
 
     if (failures == 0) {
         puts("oipc_rtp_loss_test: OK");

@@ -91,8 +91,8 @@ int main(int argc, char **argv)
     else (void)ofdm_rx_decode_burst(rx, i1, q1, n, 0);
     /* Cycles of a Cortex-A55 model for a sample resampled, a bit through the Viterbi decoder and a preamble search */
     const uint64_t cost = 14u * g_samples + 67u * g_bits + 450000u * g_syncs;
-    printf("samples=%zu frames=%d in_order=%d bad=%llu tier_asked=%d mrc=%llu cost_k=%llu cfo_hz=%d\n", n, g_frames, g_in_order,
-           (unsigned long long)ofdm_rx_stats(rx)->fcs_bad, g_tier_asked, (unsigned long long)ofdm_rx_stats(rx)->mrc_retries,
+    printf("samples=%zu frames=%d in_order=%d bad=%llu tier_asked=%d mrc=%llu hdd=%llu cost_k=%llu cfo_hz=%d\n", n, g_frames, g_in_order,
+           (unsigned long long)ofdm_rx_stats(rx)->fcs_bad, g_tier_asked, (unsigned long long)ofdm_rx_stats(rx)->mrc_retries, (unsigned long long)ofdm_rx_stats(rx)->hdd_retries,
            (unsigned long long)(cost / 1000u), g_cfo_hz);
     ofdm_rx_destroy(rx);
     free(raw); free(i1); free(q1);

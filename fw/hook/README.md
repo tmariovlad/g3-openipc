@@ -121,12 +121,12 @@ transmitter with one channel, the second for a channel that is new for every pac
 | line of sight | 1 | 5.8 / 6.4 | 3.4 / 4.5 | -0.4 / 2.0 | -0.6 / -0.4 |
 | line of sight | 2 | 8.7 / 8.8 | 3.7 / 8.3 | 1.8 / 2.9 | 1.8 / 1.9 |
 | line of sight | 3 | 11.8 / 11.5 | 5.2 / >14 | 5.3 / 4.9 | 5.2 / 4.6 |
-| echoes, 50 ns | 1 | 10.3 / 10.9 | 5.2 / 8.1 | 6.0 / 4.5 | 4.5 / 3.8 |
-| echoes, 50 ns | 2 | 17.5 / >28 | 26.5 / >28 | >28 / >28 | >28 / 24.7 |
-| echoes, 50 ns | 3 | 14.8 / 15.7 | 10.2 / >19 | 10.2 / 9.3 | 10.2 / 8.9 |
+| echoes, 50 ns | 1 | 10.2 / 9.8 | 6.2 / 7.4 | 4.5 / 3.9 | 4.3 / 3.3 |
+| echoes, 50 ns | 2 | 16.0 / 14.4 | 8.8 / >20 | 9.4 / 9.3 | 9.0 / 8.1 |
+| echoes, 50 ns | 3 | 14.1 / 14.7 | 10.2 / >19 | 10.2 / 8.9 | 10.2 / 7.9 |
 
-MCS 2 with echoes: the decoder scales its soft bits wrongly there, so more signal does not help, and one antenna can do as well
-as four.
+The rows with echoes are measured with the present decoder, the others with the one before it. With echoes, four antennas need 4 to
+7 dB less than one. The first numbers there rest on eight channels only and are good to about 1 dB.
 
 Two transmitters in turn, the case where one set of weights for a frame fails, are in `test/hook/mrc4_test.c`.
 

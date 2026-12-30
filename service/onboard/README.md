@@ -30,9 +30,10 @@ commit `6511e516c225375950d3e0d9d5ceb6f2df4fd497`
   path is not exercised by host tests.
 - **Delivery limits:** not every decoded frame reaches `read()` or the callback.
   HT frames of 40 MHz or with more than one spatial stream (MCS 8 and above) cannot
-  be received: the decoder counts them (`ht_wide`, `ht_streams`), and the transport
-  names the reason once on stderr when there are several and more of them than good
-  frames. Legacy 802.11a 10 MHz is demodulated only as 48-tone QPSK 3/4 (L-SIG
+  be received, and aggregates (A-MPDU) are refused, for wfb-ng does not send them: the
+  decoder counts them (`ht_wide`, `ht_streams`, `ht_aggregate`), and the transport
+  names each kind once on stderr when there are several and more of them than good
+  frames. They may come from any station on the channel. Legacy 802.11a 10 MHz is demodulated only as 48-tone QPSK 3/4 (L-SIG
   rate `0x0E`, 9 Mbps at 10 MHz; the same rate code is 18 Mbps at 20 MHz);
   other legacy L-SIG rates are rejected before data
   demodulation (BPSK, QPSK 1/2, 16-QAM, and 64-QAM will not deliver). On the
@@ -45,7 +46,8 @@ commit `6511e516c225375950d3e0d9d5ceb6f2df4fd497`
   burst's place in the reorder window (Falcon kept only the last). A slot is as
   large as the longest burst can fill, in frames of one symbol and in bytes at
   the fastest rate; what does not fit is counted (`frame_drop`) and named once
-  on stderr.
+  on stderr. The header of a frame says where the next one begins: when it cannot be
+  read, the rest of its burst is lost.
 - **More kinds of frames.** Falcon decodes MCS 1 to 4 with BCC and the long guard
   interval, up to 2048 bytes. Added: MCS 0 and 5 to 7, LDPC (`ofdm_ldpc.c`), STBC, the
   short guard interval, 4096 bytes. `ht_stbc`, `ht_ldpc` and `ht_sgi` count the frames
@@ -121,13 +123,10 @@ commit `6511e516c225375950d3e0d9d5ceb6f2df4fd497`
 
 ## What each mode needs
 
-**Computer results only.** The figures are from before the smoothing of the channel and the phase
-of five symbols in 16-QAM and 64-QAM; they are due to be measured again. Until then read them as
-a guide: smoothing gains 1 to 2 dB with two sending
-antennas, the phase costs about 0.1 dB in plain noise.
+**Computer results only.**
 
-Signal: the signal-to-noise ratio in the channel at which at least 46 of 48 artificial packets
-arrive, with one receiving antenna. "Echoes": other echoes for every packet, two sending
+Signal: the signal-to-noise ratio in the channel from which on at least 46 of 48 artificial packets
+arrive, with one receiving antenna, in steps of 1 dB. "Echoes": other echoes for every packet, two sending
 antennas. Processor: millions of cycles for one packet of 1468 bytes, by a model of the
 Cortex-A55, and the video rate that 3000 million cycles a second (2.5 cores of 1.2 GHz) can
 decode with FEC 8/12. USB, decryption and the player are not in it, and neither is the limit of
@@ -135,17 +134,17 @@ the channel itself.
 
 | MCS | BCC, dB | LDPC, dB | LDPC + STBC, echoes, dB | BCC, cycles (Mb/s) | LDPC, cycles (Mb/s) | LDPC + STBC, cycles (Mb/s) |
 |---|---|---|---|---|---|---|
-| 0 | 4 | 4 | 8 | 4.4 (5.2) | 3.7 (6.1) | 4.0 (5.6) |
-| 1 | 6 | 5 | 9 | 3.0 (7.7) | 2.0 (11.2) | 2.3 (10.0) |
-| 2 | 8 | 6 | 12 | 2.3 (9.7) | 1.5 (15.5) | 1.6 (13.8) |
-| 3 | 12 | 10 | 16 | 2.6 (8.8) | 1.6 (14.2) | 1.8 (12.7) |
-| 4 | 14 | 12 | 19 | 2.1 (11.0) | 1.2 (18.9) | 1.3 (17.1) |
-| 5 | 18 | 17 | 22 | 2.5 (9.2) | 1.1 (21.0) | 1.2 (19.1) |
-| 6 | 19 | 17 | 24 | 1.9 (12.1) | 1.0 (23.1) | 1.0 (21.6) |
-| 7 | 21 | 19 | 26 | 2.3 (9.8) | 0.8 (27.5) | 0.9 (24.4) |
+| 0 | 4 | 4 | 8 | 4.2 (5.4) | 3.5 (6.4) | 3.9 (5.8) |
+| 1 | 5 | 5 | 8 | 2.8 (8.2) | 2.1 (10.9) | 2.3 (9.7) |
+| 2 | 7 | 5 | 10 | 2.2 (10.3) | 1.5 (15.2) | 1.7 (13.4) |
+| 3 | 10 | 9 | 14 | 2.4 (9.6) | 1.6 (13.8) | 1.9 (12.2) |
+| 4 | 13 | 11 | 16 | 1.9 (11.7) | 1.2 (18.4) | 1.4 (16.4) |
+| 5 | 18 | 16 | 19 | 2.3 (9.8) | 1.1 (20.4) | 1.3 (18.0) |
+| 6 | 19 | 17 | 21 | 1.7 (13.1) | 1.0 (22.3) | 1.1 (21.4) |
+| 7 | 21 | 18 | 24 | 2.2 (10.4) | 0.9 (26.5) | 1.0 (22.7) |
 
-- MCS 7 with LDPC, STBC and packets of 2468 bytes: 1.5 million cycles, 25.8 Mb/s.
-- MCS 2 with BCC: 2.5 million cycles with STBC, 2.3 with the short guard interval, 2.4 with four
+- MCS 7 with LDPC, STBC and packets of 2468 bytes: 1.6 million cycles, 24.8 Mb/s.
+- MCS 2 with BCC: 2.4 million cycles with STBC, 2.2 with the short guard interval, 2.3 with four
   receiving antennas.
 - LDPC costs less than BCC in every mode, as long as the signal is good enough for few
   iterations. A weak one costs more. There is no separate limit for that: when bursts wait in the
@@ -210,7 +209,10 @@ tests is `test/onboard/fake_radio.c`; nothing has run on goggles.**
   recording has the radio's weights and scale in it.
 
 - **Not known:** whether the goggles' processor decodes 20 MHz in real time, how
-  well one antenna receives compared with four, and the right gain.
+  well one antenna receives compared with four, and the right gain. When it does not
+  keep up, the queue of 48 bursts stays full: new bursts are dropped, and the waiting
+  ones are still decoded, 16 decoding times late with three workers. Measure the time
+  for a burst first; a limit on their age belongs there if it is needed.
 
 The first start on goggles, step by step: [docs/air-unit-20mhz.md](../../docs/air-unit-20mhz.md#5-the-first-start-on-goggles).
 

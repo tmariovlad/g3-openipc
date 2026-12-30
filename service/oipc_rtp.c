@@ -699,12 +699,16 @@ static void emit_au(struct oipc_rtp *r, int keyframe, int damaged)
 
     r->wait_keyframe = 0;
     r->keyframe_waited = 0;
-    r->damaged_run = 0;
     if (keyframe) {
         r->strict_key_slice = 0;
     }
+    const unsigned damaged_before = r->damaged_run;
     if (r->on_access_unit) {
         r->on_access_unit(r->on_ctx, out, out_len, keyframe);
+    }
+    /* The callback may have called oipc_rtp_picture_lost: then this one goes on with the run instead of ending it. */
+    if (r->damaged_run == damaged_before) {
+        r->damaged_run = 0;
     }
     RTP_HIT(emit_au);
     free(prefixed);

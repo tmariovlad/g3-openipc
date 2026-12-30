@@ -64,6 +64,7 @@ void ofdm_stats_merge(ofdm_stage_stats_t *dst, const ofdm_stage_stats_t *src)
     dst->ht_sgi          += src->ht_sgi;
     dst->ht_wide         += src->ht_wide;
     dst->ht_streams      += src->ht_streams;
+    dst->ht_aggregate    += src->ht_aggregate;
     dst->pkts_ht10       += src->pkts_ht10;
     dst->pkts_11a10      += src->pkts_11a10;
     dst->pkts_decoded    += src->pkts_decoded;
@@ -468,6 +469,16 @@ static void prepare_burst_raw(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *
     memset(rx->pre_shift_q + n_raw, 0, 32u);
 }
 
+/* A frame counts once, however many antennas or corrections were tried: the counters go back to those of the attempt that stands. Second
+ * decodings with a better channel, done or left out under load, are work and are counted in every attempt. */
+static void roll_back(ofdm_rx_t *rx, const ofdm_stage_stats_t *to)
+{
+    const uint64_t done = rx->stats.hdd_retries, left_out = rx->stats.hdd_skipped;
+    rx->stats = *to;
+    rx->stats.hdd_retries = done;
+    rx->stats.hdd_skipped = left_out;
+}
+
 /* Stage B+C+D+E for one antenna: prepares, resamples and demodulates into rx->psdu.
  * Does not touch FCS/MAC counters or invoke on_mpdu so a diversity retry can decide. */
 static int decode_burst_core(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q_raw,
@@ -537,7 +548,7 @@ static int decode_burst_core(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q
                 rx->tracked_cfo_hz = total_cfo;
                 rx->have_tracked_cfo = 1;
                 rx->cfo_miss_streak = 0;
-                rx->stats = saved_stats;
+                roll_back(rx, &saved_stats);
                 pre_shift_hz = total_cfo;
                 if (!have_kurtosis && ofdm_mcs_is_qam(rx->last_mcs)) {
                     kappa = compute_burst_kurtosis(i_raw, q_raw, n_raw, &k_mi, &k_mq, &k_rms);
@@ -566,7 +577,7 @@ static int decode_burst_core(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q
             }
             if (!use_pa_post && ofdm_mcs_is_qam(rx->last_mcs) && rx->last_pa_compressed &&
                 (sync_rc != 0 || !ofdm_check_fcs32(rx->psdu, meta.psdu_len))) {
-                rx->stats = saved_stats;
+                roll_back(rx, &saved_stats);
                 use_pa_post = 1;
                 did_retry = 1;
                 continue;
@@ -683,16 +694,6 @@ static int decode_frame(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q_raw,
     if (decode_burst_core(rx, i_raw, q_raw, n_raw, &meta, &fcs_ok, 0) != 0) return -1;
     publish_mpdu(rx, rx->psdu, meta.psdu_len, &meta, ant_used, fcs_ok);
     return 0;
-}
-
-/* A frame counts once, however many antennas were tried: the counters go back to those of the attempt that stands. Second
- * decodings with a better channel, done or left out under load, are work and are counted in every attempt. */
-static void roll_back(ofdm_rx_t *rx, const ofdm_stage_stats_t *to)
-{
-    const uint64_t done = rx->stats.hdd_retries, left_out = rx->stats.hdd_skipped;
-    rx->stats = *to;
-    rx->stats.hdd_retries = done;
-    rx->stats.hdd_skipped = left_out;
 }
 
 static int decode_frame_div(ofdm_rx_t *rx,
@@ -1193,7 +1194,7 @@ typedef struct {
 } burst_t;
 
 #define MAX_FRAMES_PER_BURST 8
-#define MAX_FAILED_RETRIES   2      /* of the diversity, for all frames of a burst together */
+#define MAX_FAILED_FRAMES    2      /* in a burst: those behind them get no second try */
 #define HEADER_RAW           1280u  /* room for the search, the preamble and HT-SIG */
 #define SHORTEST_FRAME_RAW   1228u  /* an HT preamble and one data symbol: 40 us at 20 MHz */
 #define FRAME_MARGIN_RAW     96u
@@ -1244,6 +1245,16 @@ static int find_frame(ofdm_rx_t *rx, burst_t *b)
     return 1;
 }
 
+/* Decodes one frame and counts it in failed when it was tried in full and stayed bad. */
+static int decode_counted(ofdm_rx_t *rx, const burst_t *b, unsigned *failed)
+{
+    const ofdm_stage_stats_t was = rx->stats;
+    const int rc = decode_one_frame(rx, b);
+    const ofdm_stage_stats_t *const now = &rx->stats;
+    if (now->fcs_ok == was.fcs_ok && (now->fcs_bad > was.fcs_bad || now->service_bad > was.service_bad || now->ant_retries > was.ant_retries)) ++*failed;
+    return rc;
+}
+
 /* A frame that follows another one closely comes in the same burst. What the first frame costs is what a burst of one frame
  * costs. Anyone can send the rest, so its cost is bounded: every step works on the samples of its own frame, and frames,
  * retries and the load are limited over the whole burst. */
@@ -1252,10 +1263,10 @@ static int decode_all_frames(ofdm_rx_t *rx, burst_t b)
     if (!rx || !b.i1 || !b.q1 || b.n_raw < 640u) return -1;
     if (b.n_raw > OFDM_MAX_BURST_RAW) b.n_raw = OFDM_MAX_BURST_RAW;
     const int no_hdd = rx->hdd_budget_disabled, no_retry = rx->retry_budget_disabled;
-    const uint64_t failed_before = rx->stats.ant_retries - rx->stats.ant_recovered;
+    unsigned failed = 0;
 
     rx->frame_end_10m = 0;
-    int rc = decode_one_frame(rx, &b);
+    int rc = decode_counted(rx, &b, &failed);
     for (int k = 1; k < MAX_FRAMES_PER_BURST; k++) {
         const size_t end = to_raw(rx->frame_end_10m);
         if (!end || end + SHORTEST_FRAME_RAW > b.n_raw) break;
@@ -1263,8 +1274,8 @@ static int decode_all_frames(ofdm_rx_t *rx, burst_t b)
         burst_t one = b;
         if (!find_frame(rx, &one)) break;
         if (rx->cfg.load_tier) ofdm_rx_set_retry_tier(rx, rx->cfg.load_tier(rx->cfg.user));
-        if (rx->stats.ant_retries - rx->stats.ant_recovered >= failed_before + MAX_FAILED_RETRIES) rx->retry_budget_disabled = 1;
-        if (decode_one_frame(rx, &one) == 0) rc = 0;
+        if (failed >= MAX_FAILED_FRAMES) rx->retry_budget_disabled = 1;
+        if (decode_counted(rx, &one, &failed) == 0) rc = 0;
         rx->sync_hint = 0;
     }
     rx->hdd_budget_disabled = no_hdd;
