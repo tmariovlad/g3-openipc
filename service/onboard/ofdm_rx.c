@@ -685,6 +685,16 @@ static int decode_frame(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q_raw,
     return 0;
 }
 
+/* A frame counts once, however many antennas were tried: the counters go back to those of the attempt that stands. Second
+ * decodings with a better channel, done or left out under load, are work and are counted in every attempt. */
+static void roll_back(ofdm_rx_t *rx, const ofdm_stage_stats_t *to)
+{
+    const uint64_t done = rx->stats.hdd_retries, left_out = rx->stats.hdd_skipped;
+    rx->stats = *to;
+    rx->stats.hdd_retries = done;
+    rx->stats.hdd_skipped = left_out;
+}
+
 static int decode_frame_div(ofdm_rx_t *rx,
                             const int8_t *i1, const int8_t *q1,
                             const int8_t *i2, const int8_t *q2,
@@ -734,7 +744,7 @@ static int decode_frame_div(ofdm_rx_t *rx,
     const int primary_lsig_ok = (post1.lsig_ok > pre.lsig_ok);
     const int mrc_eligible = (rx->last_sync_valid && rx->last_snr_db_x10 > 0 &&
                               rx->last_snr_db_x10 < ofdm_clean_snr_x10(rx->last_htsig_mcs));
-    rx->stats = pre;
+    roll_back(rx, &pre);
     ofdm_pkt_meta_t mm;
     int fcs_m = 0;
     int rcm = -2;
@@ -749,7 +759,7 @@ static int decode_frame_div(ofdm_rx_t *rx,
     const uint64_t dm_vit = postm.ns_viterbi - pre.ns_viterbi;
 
     if (rcm == 0 && fcs_m) {
-        rx->stats = postm;
+        roll_back(rx, &postm);
         rx->stats.ns_resample += d1_res;
         rx->stats.ns_fft_eq += d1_fft;
         rx->stats.ns_viterbi += d1_vit;
@@ -759,7 +769,7 @@ static int decode_frame_div(ofdm_rx_t *rx,
             rx->stats.mrc_retries++;
             rx->stats.mrc_recovered++;
         }
-        if (postm.hdd_retries > pre.hdd_retries) rx->stats.mrc_hdd_recovered++;
+        if (postm.hdd_retries > post1.hdd_retries) rx->stats.mrc_hdd_recovered++;
         if (rx->cfg.ant_shared) {
             atomic_store_explicit(&rx->cfg.ant_shared->swap_pair, 1, memory_order_relaxed);
         } else {
@@ -789,7 +799,7 @@ static int decode_frame_div(ofdm_rx_t *rx,
     ofdm_stage_stats_t post2 = pre;
     uint64_t d2_res = 0, d2_fft = 0, d2_vit = 0;
     if (!skip_sec_fallback) {
-        rx->stats = pre;
+        roll_back(rx, &pre);
         rc2 = decode_burst_core(rx, i2, q2, n_raw, &m2, &fcs2, 0);
         post2 = rx->stats;
         d2_res = post2.ns_resample - pre.ns_resample;
@@ -798,7 +808,7 @@ static int decode_frame_div(ofdm_rx_t *rx,
     }
 
     if (rc2 == 0 && fcs2) {
-        rx->stats = post2;
+        roll_back(rx, &post2);
         rx->stats.mrc_fast_retries += dm_mrc_fast;
         rx->stats.ns_resample += d1_res + dm_res;
         rx->stats.ns_fft_eq += d1_fft + dm_fft;
@@ -823,7 +833,7 @@ static int decode_frame_div(ofdm_rx_t *rx,
         ofdm_pkt_meta_t base_meta = (rc1 == 0) ? m1 : (rc2 == 0) ? m2 : mm;
         uint8_t base_ant = (rc1 == 0) ? ant1 : (rc2 == 0) ? ant2 : ant1;
         if (rc1 == 0) {
-            rx->stats = post1;
+            roll_back(rx, &post1);
             rx->stats.mrc_fast_retries += dm_mrc_fast;
             rx->stats.ant_retries++;
             if (mrc_attempted) rx->stats.mrc_retries++;
@@ -831,7 +841,7 @@ static int decode_frame_div(ofdm_rx_t *rx,
             rx->stats.ns_fft_eq += d2_fft + dm_fft;
             rx->stats.ns_viterbi += d2_vit + dm_vit;
         } else if (rc2 == 0) {
-            rx->stats = post2;
+            roll_back(rx, &post2);
             rx->stats.mrc_fast_retries += dm_mrc_fast;
             rx->stats.ant_retries++;
             if (mrc_attempted) rx->stats.mrc_retries++;
@@ -839,7 +849,7 @@ static int decode_frame_div(ofdm_rx_t *rx,
             rx->stats.ns_fft_eq += d1_fft + dm_fft;
             rx->stats.ns_viterbi += d1_vit + dm_vit;
         } else {
-            rx->stats = postm;
+            roll_back(rx, &postm);
             rx->stats.mrc_fast_retries += dm_mrc_fast;
             rx->stats.ant_retries++;
             if (mrc_attempted) rx->stats.mrc_retries++;
@@ -852,7 +862,7 @@ static int decode_frame_div(ofdm_rx_t *rx,
         }
         return 0;
     }
-    rx->stats = post2;
+    roll_back(rx, &post2);
     rx->stats.mrc_fast_retries += dm_mrc_fast;
     rx->stats.ant_retries++;
     if (mrc_attempted) rx->stats.mrc_retries++;
@@ -1037,7 +1047,7 @@ static int decode_frame_div4(ofdm_rx_t *rx,
     const int primary_lsig_ok = (post1.lsig_ok > pre.lsig_ok);
     const int mrc_eligible = (rx->last_sync_valid && rx->last_snr_db_x10 > 0 &&
                               rx->last_snr_db_x10 < ofdm_clean_snr_x10(rx->last_htsig_mcs));
-    rx->stats = pre;
+    roll_back(rx, &pre);
     ofdm_pkt_meta_t mm;
     int fcs_m = 0;
     int rcm = -2;
@@ -1055,7 +1065,7 @@ static int decode_frame_div4(ofdm_rx_t *rx,
 
 
     if (rcm == 0 && fcs_m) {
-        rx->stats = postm;
+        roll_back(rx, &postm);
         rx->stats.ns_resample += d1_res;
         rx->stats.ns_fft_eq += d1_fft;
         rx->stats.ns_viterbi += d1_vit;
@@ -1065,7 +1075,7 @@ static int decode_frame_div4(ofdm_rx_t *rx,
             rx->stats.mrc_retries++;
             rx->stats.mrc_recovered++;
         }
-        if (postm.hdd_retries > pre.hdd_retries) rx->stats.mrc_hdd_recovered++;
+        if (postm.hdd_retries > post1.hdd_retries) rx->stats.mrc_hdd_recovered++;
         if (rx->cfg.ant_shared) {
             atomic_store_explicit(&rx->cfg.ant_shared->swap_pair, 1, memory_order_relaxed);
         } else {
@@ -1097,7 +1107,7 @@ static int decode_frame_div4(ofdm_rx_t *rx,
         if (!have_ant2) {
             (void)extract_ant_from_iq8x4(raw_iq8x4, n_raw, ant2, rx->burst_i2, rx->burst_q2);
         }
-        rx->stats = pre;
+        roll_back(rx, &pre);
         rc2 = decode_burst_core(rx, rx->burst_i2, rx->burst_q2, n_raw, &m2, &fcs2, 0);
         post2 = rx->stats;
         d2_res = post2.ns_resample - pre.ns_resample;
@@ -1106,7 +1116,7 @@ static int decode_frame_div4(ofdm_rx_t *rx,
     }
 
     if (rc2 == 0 && fcs2) {
-        rx->stats = post2;
+        roll_back(rx, &post2);
         rx->stats.mrc_fast_retries += dm_mrc_fast;
         rx->stats.ns_resample += d1_res + dm_res;
         rx->stats.ns_fft_eq += d1_fft + dm_fft;
@@ -1131,7 +1141,7 @@ static int decode_frame_div4(ofdm_rx_t *rx,
         ofdm_pkt_meta_t base_meta = (rc1 == 0) ? m1 : (rc2 == 0) ? m2 : mm;
         uint8_t base_ant = (rc1 == 0) ? ant1 : (rc2 == 0) ? ant2 : ant1;
         if (rc1 == 0) {
-            rx->stats = post1;
+            roll_back(rx, &post1);
             rx->stats.mrc_fast_retries += dm_mrc_fast;
             rx->stats.ant_retries++;
             if (mrc_attempted) rx->stats.mrc_retries++;
@@ -1139,7 +1149,7 @@ static int decode_frame_div4(ofdm_rx_t *rx,
             rx->stats.ns_fft_eq += d2_fft + dm_fft;
             rx->stats.ns_viterbi += d2_vit + dm_vit;
         } else if (rc2 == 0) {
-            rx->stats = post2;
+            roll_back(rx, &post2);
             rx->stats.mrc_fast_retries += dm_mrc_fast;
             rx->stats.ant_retries++;
             if (mrc_attempted) rx->stats.mrc_retries++;
@@ -1147,7 +1157,7 @@ static int decode_frame_div4(ofdm_rx_t *rx,
             rx->stats.ns_fft_eq += d1_fft + dm_fft;
             rx->stats.ns_viterbi += d1_vit + dm_vit;
         } else {
-            rx->stats = postm;
+            roll_back(rx, &postm);
             rx->stats.mrc_fast_retries += dm_mrc_fast;
             rx->stats.ant_retries++;
             if (mrc_attempted) rx->stats.mrc_retries++;
@@ -1160,7 +1170,7 @@ static int decode_frame_div4(ofdm_rx_t *rx,
         }
         return 0;
     }
-    rx->stats = skip_sec_fallback ? postm : post2;
+    roll_back(rx, skip_sec_fallback ? &postm : &post2);
     rx->stats.mrc_fast_retries += dm_mrc_fast;
     rx->stats.ant_retries++;
     if (mrc_attempted) rx->stats.mrc_retries++;
