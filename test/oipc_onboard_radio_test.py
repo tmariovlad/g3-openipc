@@ -42,6 +42,7 @@ SECOND_AT, SECOND_ROOM, SECOND_PAGE, IDLE_AT = 0x7006E500, 0x1B00, 0x611FF000, 0
 IDLE_STOCK, IDLE_OURS = 0xE7FDBF30, 0xB9F2F06A
 SECOND_BYTES = 2227
 WRXFWD_BYTES = 17
+REFUSED_EXIT = 3  # the radio was not touched
 
 
 class Skipped(Exception):
@@ -210,7 +211,7 @@ def test_10_lost(binary: Path, tmp: str) -> None:
 def test_10_missing_hook(binary: Path, tmp: str) -> None:
     run = Run(binary, tmp, 10)
     run.analog_hook.unlink()
-    assert run.start().end() == 1
+    assert run.start().end() == REFUSED_EXIT
     assert "analog mod missing" in run.err, run.err
     assert run.log() == [], run.log()
 
@@ -457,7 +458,7 @@ def test_20_requests(binary: Path, tmp: str) -> None:
 def test_warm_start(binary: Path, tmp: str) -> None:
     """The watchdog stops at 82 C. A start needs less than 75, or it would run into that again and again."""
     run = Run(binary, tmp, 20, soc=75000).start()
-    assert run.end() != 0 and run.log() == [] and "too warm to start (75 C" in run.err, (run.log(), run.err)
+    assert run.end() == REFUSED_EXIT and run.log() == [] and "too warm to start (75 C" in run.err, (run.log(), run.err)
     run = Run(binary, tmp, 20, soc=74900).start()
     run.wait_outs(4)
     assert run.end(stop=True) == 0, run.err
@@ -472,7 +473,7 @@ def test_hot_while_loading(binary: Path, tmp: str) -> None:
 def test_armed_while_the_service_stops(binary: Path, tmp: str) -> None:
     """The radio is still DJI's and the aircraft uses it: no reset, neither for the load nor at the end."""
     run = Run(binary, tmp, 20, armed=1).start()
-    assert run.end() != 0 and "O4 aircraft is armed" in run.err, run.err
+    assert run.end() == 1 and "O4 aircraft is armed" in run.err, run.err
     assert run.log() == [f"load {run.own_hook}", "service on"], run.log()
 
 
@@ -516,7 +517,7 @@ def test_20_wrong_byte(binary: Path, tmp: str) -> None:
 def test_20_missing_hook(binary: Path, tmp: str) -> None:
     run = Run(binary, tmp, 20)
     run.own_hook.unlink()
-    assert run.start().end() == 1
+    assert run.start().end() == REFUSED_EXIT
     assert "openipc_radio_hook.bin" in run.err and "analog mod missing" not in run.err, run.err
     assert run.log() == [], run.log()
 
@@ -533,7 +534,7 @@ def test_20_guards(binary: Path, tmp: str) -> None:
                 (run.root / "run/analog/status").unlink()
             else:
                 (run.own_hook if width == 20 else run.analog_hook).write_bytes(bytes(0x6001))
-            assert run.start().end() == 1
+            assert run.start().end() == REFUSED_EXIT
             assert message in run.err, run.err
             assert run.log() == [], run.log()
 

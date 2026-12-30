@@ -205,6 +205,10 @@ static void env_common(const char *fake_bin, const char *log_path)
     setenv("OIPC_SESSION_LOG", log_path, 1);
     setenv("OIPC_SESSION_POLL_MS", "30", 1);
     setenv("OIPC_SESSION_FAKE_MODE", "run", 1);
+    setenv("OIPC_SESSION_SETTLE_MS", "100", 1);
+    unsetenv("OIPC_SESSION_MIN_UPTIME_MS");
+    unsetenv("OIPC_SESSION_RADIO_MIN_UPTIME_MS");
+    unsetenv("OIPC_SESSION_FAKE_MODE_ROLE");
     unsetenv("OIPC_SESSION_SOURCE");
     unsetenv("OIPC_SESSION_CODEC");
     unsetenv("OIPC_SESSION_WIFI_CHANNEL");
@@ -674,6 +678,232 @@ static void test_antennas_restart(const char *fake_bin)
     assert(waitpid(sup, NULL, 0) == sup);
 }
 
+/* How often `needle` is in a file of this case. */
+static int count_in(const char *name, const char *needle)
+{
+    char path[OIPC_TEST_PATH];
+    char *text;
+    int n = 0;
+
+    path_cat(path, sizeof path, g_case, name);
+    text = read_all(path);
+    for (const char *at = text; at != NULL && (at = strstr(at, needle)) != NULL; at++) {
+        n++;
+    }
+    free(text);
+    return n;
+}
+
+static int radio_starts(void)
+{
+    return count_in("/run/child_onboard.log", "argv:");
+}
+
+static void wait_count(const char *name, const char *needle, int want)
+{
+    for (int i = 0; i < 500; i++) {
+        if (count_in(name, needle) >= want) {
+            return;
+        }
+        usleep(20000);
+    }
+    fprintf(stderr, "%s: %d times \"%s\" instead of %d\n", name, count_in(name, needle), needle, want);
+    assert(0 && "timeout");
+}
+
+#define STATE "/run/openipc/session.state"
+#define GAVE_UP "failed 5 times in a row"
+
+/* The internal radio's program ends with this code after ms; everything else runs. */
+static void failing_radio(const char *fake_bin, const char *name, const char *code, const char *ms)
+{
+    char log_path[OIPC_TEST_PATH];
+
+    case_begin(name);
+    path_cat(log_path, sizeof log_path, g_case, "/run/sup.log");
+    env_common(fake_bin, log_path);
+    setenv("OIPC_SESSION_FAKE_MODE", "exit_after_ms", 1);
+    setenv("OIPC_SESSION_FAKE_MODE_ROLE", "onboard", 1);
+    setenv("OIPC_SESSION_FAKE_EXIT", code, 1);
+    setenv("OIPC_SESSION_FAKE_EXIT_AFTER_MS", ms, 1);
+    setenv("OIPC_SESSION_BACKOFF_BASE_MS", "20", 1);
+    setenv("OIPC_SESSION_BACKOFF_MAX_MS", "30000", 1);
+    setenv("OIPC_SESSION_MIN_UPTIME_MS", "100", 1);
+    write_config("source=onboard\n");
+}
+
+/* Five loads with longer and longer pauses, then none until the user changes something. The rest of the session stays. */
+static void test_loads_stop(const char *fake_bin)
+{
+    char path[OIPC_TEST_PATH];
+    char *log;
+    long long last = 0;
+    int n = 0;
+    int rx;
+    int view;
+
+    failing_radio(fake_bin, "loads", "1", "150");
+    assert(run_toggle() == 0);
+    wait_count("/run/sup.log", GAVE_UP, 1);
+    wait_count(STATE, "value=Radio stopped\n", 1);
+    rx = read_child_pid("rx");
+    view = read_child_pid("view");
+    assert(!pid_dead(rx) && !pid_dead(view));
+    usleep(1500000); /* the next pause would be 640 ms */
+    assert(radio_starts() == 5);
+    assert(read_child_pid("rx") == rx && read_child_pid("view") == view && !pid_dead(rx) && !pid_dead(view));
+
+    path_cat(path, sizeof path, g_case, "/run/sup.log");
+    log = read_all(path);
+    assert(log != NULL);
+    for (const char *line = log; line != NULL; line = strchr(line, '\n'), line = line != NULL ? line + 1 : NULL) {
+        long long at;
+        char what[32] = "";
+
+        if (sscanf(line, "[%lld] start %31s", &at, what) != 2 || strcmp(what, "oipc_onboard") != 0) {
+            continue;
+        }
+        if (n > 0) {
+            assert(at - last >= 140 + (20 << n)); /* the end is seen a moment early at worst */
+        }
+        last = at;
+        n++;
+    }
+    free(log);
+    assert(n == 5);
+
+    path_cat(path, sizeof path, g_case, "/data/gs.key");
+    write_key(path);
+    wait_count("/run/sup.log", GAVE_UP, 2);
+    assert(radio_starts() == 10);
+    write_config("source=onboard\nchannel=165\n");
+    wait_count("/run/sup.log", GAVE_UP, 3);
+    assert(radio_starts() == 15);
+    write_config("source=onboard\nchannel=165\ncodec=h264\n");
+    wait_count("/run/sup.log", GAVE_UP, 4);
+    assert(radio_starts() == 20);
+    assert(run_toggle() == 0);
+}
+
+/* Failures with a long flight between them do not add up. */
+static void test_loads_far_apart(const char *fake_bin)
+{
+    failing_radio(fake_bin, "far_apart", "1", "150");
+    setenv("OIPC_SESSION_RADIO_MIN_UPTIME_MS", "100", 1);
+    assert(run_toggle() == 0);
+    wait_count("/run/child_onboard.log", "argv:", 8);
+    assert(count_in("/run/sup.log", GAVE_UP) == 0);
+    assert(run_toggle() == 0);
+}
+
+/* The radio was not touched, because an aircraft is armed for example: that ends without the user doing anything here. */
+static void test_refusals_go_on(const char *fake_bin)
+{
+    failing_radio(fake_bin, "refused", "3", "0");
+    setenv("OIPC_SESSION_BACKOFF_MAX_MS", "100", 1);
+    assert(run_toggle() == 0);
+    wait_count("/run/child_onboard.log", "argv:", 8);
+    assert(count_in("/run/sup.log", GAVE_UP) == 0);
+    wait_count(STATE, "value=Radio waits\n", 1);
+    assert(run_toggle() == 0);
+}
+
+/* The toggle's file also says how the session is; the pid stays its first line and nothing of a longer text is left. */
+static void test_state_file(const char *fake_bin)
+{
+    char log_path[OIPC_TEST_PATH];
+    char key_path[OIPC_TEST_PATH];
+    char pid_line[32];
+    pid_t sup;
+
+    case_begin("state");
+    path_cat(log_path, sizeof log_path, g_case, "/run/sup.log");
+    env_common(fake_bin, log_path);
+    write_config("source=onboard\n");
+    path_cat(key_path, sizeof key_path, g_case, "/data/gs.key");
+    assert(run_toggle() == 0);
+    wait_count(STATE, "tone=green\nvalue=On\ndetail=Internal radio, channel 161, 20 MHz\n", 1);
+    sup = read_state_supervisor_pid();
+    (void)snprintf(pid_line, sizeof pid_line, "pid=%d\n", (int)sup);
+    assert(unlink(key_path) == 0);
+    wait_count(STATE, "tone=amber\nvalue=No key\n", 1);
+    write_key(key_path);
+    wait_count(STATE, "value=On\n", 1);
+    usleep(100000);
+    assert(count_in(STATE, "\n") == 4 && count_in(STATE, pid_line) == 1 && read_state_supervisor_pid() == sup);
+    write_config("source=usb\n");
+    wait_count(STATE, "value=No adapter\n", 1);
+    assert(run_toggle() == 0);
+}
+
+/* The menu saves every step on the way to a channel: one restart, once it stays, and none for going back. */
+static void test_settings_settle(const char *fake_bin)
+{
+    char log_path[OIPC_TEST_PATH];
+    int radio = 0;
+    int rx = 0;
+    int64_t changed;
+    pid_t sup;
+
+    case_begin("settle");
+    path_cat(log_path, sizeof log_path, g_case, "/run/sup.log");
+    env_common(fake_bin, log_path);
+    setenv("OIPC_SESSION_SETTLE_MS", "800", 1);
+    write_config("source=onboard\nchannel=161\n");
+    sup = start_supervisor();
+    wait_new_child("onboard", "/run/child_onboard.log", "--wifi-channel 161", &radio);
+    wait_new_child("rx", "/run/child_rx.log", "-i ", &rx);
+    write_config("source=onboard\nchannel=149\n");
+    usleep(200000);
+    write_config("source=onboard\nchannel=153\n");
+    usleep(200000);
+    changed = now_ms();
+    write_config("source=onboard\nchannel=157\n");
+    wait_new_child("onboard", "/run/child_onboard.log", "--wifi-channel 157", &radio);
+    assert(now_ms() - changed >= 700);
+    wait_new_child("rx", "/run/child_rx.log", "-i ", &rx);
+    assert(radio_starts() == 2);
+    write_config("source=onboard\nchannel=165\n");
+    usleep(200000);
+    write_config("source=onboard\nchannel=157\n");
+    usleep(1500000);
+    assert(radio_starts() == 2 && read_child_pid("rx") == rx);
+    kill(sup, SIGTERM);
+    assert(waitpid(sup, NULL, 0) == sup);
+}
+
+/* A setting that changes nothing for the program that runs does not restart it. */
+static void test_settings_without_effect(const char *fake_bin)
+{
+    static const char *const cases[][3] = {
+        {"onboard", "source=onboard\nwidth_mhz=10\nantennas=4\n", "source=onboard\nwidth_mhz=40\nantennas=1\n"},
+        {"usb", "source=usb\nwidth_mhz=20\nantennas=4\n", "source=usb\nwidth_mhz=10\nantennas=1\n"},
+    };
+
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char log_path[OIPC_TEST_PATH];
+        char usb_root[OIPC_TEST_PATH];
+        int radio;
+        pid_t sup;
+
+        case_begin("no_effect");
+        path_cat(log_path, sizeof log_path, g_case, "/run/sup.log");
+        env_common(fake_bin, log_path);
+        path_cat(usb_root, sizeof usb_root, g_case, "/sys/bus/usb/devices");
+        setup_sysfs(usb_root);
+        write_config(cases[i][1]);
+        sup = start_supervisor();
+        wait_pid(cases[i][0], 8000);
+        radio = read_child_pid(cases[i][0]);
+        write_config(cases[i][2]);
+        usleep(800000);
+        assert(read_child_pid(cases[i][0]) == radio && !pid_dead(radio));
+        assert(count_in("/run/sup.log", "radio settings changed") == 0);
+        kill(sup, SIGTERM);
+        assert(waitpid(sup, NULL, 0) == sup);
+    }
+}
+
 static void test_invalid_channel_default(const char *fake_bin)
 {
     char log_path[OIPC_TEST_PATH];
@@ -720,6 +950,12 @@ int main(int argc, char **argv)
     test_menu_stale_pid_not_killed(argv[1]);
     test_radio_settings_restart(argv[1]);
     test_antennas_restart(argv[1]);
+    test_loads_stop(argv[1]);
+    test_loads_far_apart(argv[1]);
+    test_refusals_go_on(argv[1]);
+    test_state_file(argv[1]);
+    test_settings_settle(argv[1]);
+    test_settings_without_effect(argv[1]);
     test_invalid_channel_default(argv[1]);
     {
         char cmd[OIPC_TEST_PATH + 32];

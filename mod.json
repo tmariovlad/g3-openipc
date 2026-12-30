@@ -191,5 +191,7 @@
       "live": true,
       "help": "Decoder input: H.265 or H.264 RTP from oipc_rx."
     }
-  }
+  },
+  "home": { "glyph": "signal", "status": "session.state", "idle": "Off", "hint": "Switch it on under OpenIPC" },
+  "page": { "status": true }
 }

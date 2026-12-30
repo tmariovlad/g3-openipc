@@ -48,6 +48,13 @@
 #define OIPC_PID_DEFAULT 0xa81au
 #define OIPC_SESSION_CONFIG_MAX 4096
 
+/* A load of the internal radio may take 120 s and resets it. One that ended sooner than this was no success, and after so
+ * many of them in a row the radio stays with DJI. */
+#define OIPC_SESSION_RADIO_MIN_UPTIME_MS 150000
+#define OIPC_SESSION_RADIO_LOADS 5
+/* The menu saves every step on the way to a channel, and each restart of the internal radio costs a restore and a load. */
+#define OIPC_SESSION_SETTLE_MS 2000
+
 typedef struct {
     uint64_t poll_loops;
     uint64_t adapter_present;
@@ -70,11 +77,21 @@ typedef enum {
     OIPC_CHILD_VIEW = 2
 } oipc_session_child_kind;
 
+/* What a radio program and oipc_rx are started with, as far as it matters to them. */
+typedef struct {
+    int channel;
+    int width_mhz;
+    int antennas;
+    uint32_t link_id;
+} oipc_session_radio;
+
 typedef struct {
     pid_t radio_pid;
     pid_t rx_pid;
     pid_t view_pid;
     int radio_failures;
+    int radio_loads_failed; /* of the internal radio, in a row */
+    int radio_refused;      /* the internal radio's program last ended without having touched the radio */
     int rx_failures;
     int view_failures;
     int64_t radio_backoff_until_ms;
@@ -242,6 +259,27 @@ static void read_session_settings(oipc_session_children *ch, oipc_settings *cfg)
     (void)snprintf(ch->codec, sizeof ch->codec, "%s", cfg->codec);
 }
 
+static oipc_session_radio radio_settings(const oipc_session_children *ch)
+{
+    oipc_session_radio r = {
+        .channel = ch->channel,
+        .width_mhz = oipc_settings_radio_width_mhz(ch->source, ch->width_mhz),
+        .antennas = OIPC_SETTINGS_ANTENNAS_DEFAULT,
+        .link_id = ch->link_id,
+    };
+
+    if (ch->source == OIPC_SETTINGS_SRC_ONBOARD && r.width_mhz == 20) {
+        r.antennas = ch->antennas;
+    }
+    return r;
+}
+
+static int same_radio(const oipc_session_radio *a, const oipc_session_radio *b)
+{
+    return a->channel == b->channel && a->width_mhz == b->width_mhz && a->antennas == b->antennas &&
+           a->link_id == b->link_id;
+}
+
 static int session_loop(void);
 
 static int g_state_lock_fd = -1;
@@ -397,21 +435,6 @@ static pid_t read_state_pid(const char *path)
     }
     fclose(f);
     return (pid_t)pid;
-}
-
-static int write_state_pid(const char *path, pid_t pid)
-{
-    FILE *f;
-
-    if (ensure_parent_dir(path) != 0) {
-        return -1;
-    }
-    f = fopen(path, "w");
-    if (f == NULL) {
-        return -1;
-    }
-    fprintf(f, "pid=%d\n", (int)pid);
-    return fclose(f) == 0 ? 0 : -1;
 }
 
 static void remove_state_file(const char *path)
@@ -586,12 +609,7 @@ static int session_toggle(void)
                 (void)waitpid(child, NULL, 0);
                 return 1;
             }
-            if (write_state_pid(state_path, child) != 0) {
-                kill(child, SIGKILL);
-                (void)waitpid(child, NULL, 0);
-                return 1;
-            }
-            return 0;
+            return 0; /* the child wrote its pid before it said ready */
         }
         close(ready_pipe[0]);
         if (setsid() < 0) {
@@ -785,14 +803,12 @@ static int find_adapter(char *device_path, size_t dev_cap, char *adapter_id, siz
     return 0;
 }
 
-static int key_usable(const char *path)
+static int key_usable(const char *path, struct stat *st)
 {
-    struct stat st;
-
-    if (path == NULL || stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (path == NULL || stat(path, st) != 0 || !S_ISREG(st->st_mode)) {
         return 0;
     }
-    if (st.st_size != (off_t)(OIPC_CRYPTO_BOX_SECRETKEYBYTES + OIPC_CRYPTO_BOX_PUBLICKEYBYTES)) {
+    if (st->st_size != (off_t)(OIPC_CRYPTO_BOX_SECRETKEYBYTES + OIPC_CRYPTO_BOX_PUBLICKEYBYTES)) {
         return 0;
     }
     return 1;
@@ -882,6 +898,52 @@ static void log_msg(const char *fmt, ...)
     vfprintf(g_log, fmt, ap);
     va_end(ap);
     fputc('\n', g_log);
+}
+
+/* For the menu and the mod's page: how the session is, next to the pid that the toggle needs. Written in place, as the lock
+ * is on this very file, and only when it changes: the directory is on flash. */
+static void tell_state(const char *tone, const char *value, const char *detail)
+{
+    static char told[256];
+    char text[sizeof told];
+    int n;
+
+    if (g_state_lock_fd < 0) {
+        return;
+    }
+    n = snprintf(text, sizeof text, "pid=%d\ntone=%s\nvalue=%s\ndetail=%s\n", (int)getpid(), tone, value, detail);
+    if (n <= 0 || n >= (int)sizeof text || strcmp(text, told) == 0) {
+        return;
+    }
+    if (pwrite(g_state_lock_fd, text, (size_t)n, 0) != n || ftruncate(g_state_lock_fd, n) != 0) {
+        log_msg("cannot write the state file: %s", strerror(errno));
+    }
+    (void)snprintf(told, sizeof told, "%s", text);
+}
+
+static void tell_session(const oipc_session_children *ch, int64_t now, int min_uptime_ms, int radio_min_uptime_ms)
+{
+    const int64_t up = ch->radio_pid > 0 ? now - ch->radio_spawn_ms : 0;
+    const int onboard = ch->source == OIPC_SETTINGS_SRC_ONBOARD;
+    char detail[96];
+
+    if (!ch->have_key) {
+        tell_state("amber", "No key", "Upload " OIPC_SESSION_KEY_NAME " on this mod's page in the web app");
+    } else if (!onboard && ch->adapter_id[0] == '\0') {
+        tell_state("amber", "No adapter", "The USB Wi-Fi adapter is not plugged in");
+    } else if (onboard && ch->radio_loads_failed >= OIPC_SESSION_RADIO_LOADS) {
+        tell_state("red", "Radio stopped", "It failed several times. Change a setting, or switch off and on again");
+    } else if (onboard && ch->radio_refused && up < min_uptime_ms) {
+        tell_state("amber", "Radio waits", "Analog off, an O4 aircraft armed, or too warm: see " OIPC_SESSION_LOG_NAME);
+    } else if (onboard && ch->radio_loads_failed > 0 && up < radio_min_uptime_ms) {
+        (void)snprintf(detail, sizeof detail, "The internal radio failed %d of %d times", ch->radio_loads_failed,
+                       OIPC_SESSION_RADIO_LOADS);
+        tell_state("amber", "Trying again", detail);
+    } else {
+        (void)snprintf(detail, sizeof detail, "%s, channel %d, %d MHz", onboard ? "Internal radio" : "USB adapter",
+                       ch->channel, oipc_settings_radio_width_mhz(ch->source, ch->width_mhz));
+        tell_state("green", "On", detail);
+    }
 }
 
 static void log_counters(const oipc_session_counters *c)
@@ -1201,6 +1263,32 @@ static void note_child_exit(oipc_session_children *ch, int64_t now, int min_upti
     }
 }
 
+/* The user changed something: whatever failed before may work now. */
+static void radio_anew(oipc_session_children *ch)
+{
+    ch->radio_failures = 0;
+    ch->radio_loads_failed = 0;
+    ch->radio_refused = 0;
+    ch->radio_backoff_until_ms = 0;
+}
+
+/* A load that failed counts, a radio that was not touched does not: that passes when the aircraft lands. */
+static void note_load(oipc_session_children *ch, int64_t up_ms, int min_uptime_ms, int wait_st)
+{
+    ch->radio_refused = WIFEXITED(wait_st) && WEXITSTATUS(wait_st) == OIPC_ONBOARD_EXIT_REFUSED;
+    if (up_ms >= min_uptime_ms) {
+        ch->radio_loads_failed = 0;
+    }
+    if (ch->radio_refused || ch->radio_failures == 0) {
+        return;
+    }
+    ch->radio_loads_failed++;
+    if (ch->radio_loads_failed == OIPC_SESSION_RADIO_LOADS) {
+        log_msg("the internal radio failed %d times in a row: it stays with DJI until a setting, %s or the menu switch "
+                "changes", ch->radio_loads_failed, OIPC_SESSION_KEY_NAME);
+    }
+}
+
 static int session_loop(void)
 {
     const int poll_ms = env_ms("OIPC_SESSION_POLL_MS", 250, 10);
@@ -1211,6 +1299,8 @@ static int session_loop(void)
     const uint8_t radio_port = (uint8_t)strtoul(env_str("OIPC_SESSION_RADIO_PORT", "0"), NULL, 10);
     const int counter_every = env_ms("OIPC_SESSION_COUNT_EVERY", 20, 1);
     const int min_uptime_ms = env_ms("OIPC_SESSION_MIN_UPTIME_MS", 2000, 1);
+    const int radio_min_uptime_ms = env_ms("OIPC_SESSION_RADIO_MIN_UPTIME_MS", OIPC_SESSION_RADIO_MIN_UPTIME_MS, 1);
+    const int settle_ms = env_ms("OIPC_SESSION_SETTLE_MS", OIPC_SESSION_SETTLE_MS, 0);
     const long log_max = env_ms("OIPC_SESSION_LOG_MAX", OIPC_SESSION_LOG_MAX_DEFAULT, 1);
     char state_path[PATH_MAX];
 
@@ -1220,10 +1310,10 @@ static int session_loop(void)
     char adapter_path[PATH_MAX];
     int adapter_attached = 0;
     oipc_settings_source last_source = OIPC_SETTINGS_SRC_USB;
-    int last_channel = OIPC_SETTINGS_CHANNEL_DEFAULT;
-    int last_width_mhz = OIPC_SETTINGS_WIDTH_DEFAULT;
-    int last_antennas = OIPC_SETTINGS_ANTENNAS_DEFAULT;
-    uint32_t last_link_id = OIPC_SETTINGS_LINK_ID_DEFAULT;
+    oipc_session_radio used; /* by the radio program and oipc_rx */
+    oipc_session_radio seen; /* in the settings, since seen_ms */
+    int64_t seen_ms = 0;
+    struct stat key = {0};
     char last_codec[sizeof ch.codec];
 
     install_stop_handlers();
@@ -1232,13 +1322,10 @@ static int session_loop(void)
         log_msg("cannot form key path");
         return 1;
     }
-    ch.have_key = key_usable(ch.key_path);
+    ch.have_key = key_usable(ch.key_path, &key);
     read_session_settings(&ch, &cfg);
     last_source = ch.source;
-    last_channel = ch.channel;
-    last_width_mhz = ch.width_mhz;
-    last_antennas = ch.antennas;
-    last_link_id = ch.link_id;
+    used = seen = radio_settings(&ch);
     (void)snprintf(last_codec, sizeof last_codec, "%s", ch.codec);
 
     log_msg("oipc_session start source=%s channel=%d width=%d antennas=%d link_id=%u codec=%s key_present=%d",
@@ -1252,20 +1339,27 @@ static int session_loop(void)
         char id[64];
         int present = 0;
         int session_ready;
+        int settling = 0;
+        oipc_session_radio want;
+        struct stat key_now;
         uint32_t channel_id;
         int radio_width_mhz;
         ctr.poll_loops++;
         log_rotate(log_max);
         read_session_settings(&ch, &cfg);
         channel_id = oipc_channel_id(ch.link_id & OIPC_WFB_LINK_ID_MASK, radio_port);
-        radio_width_mhz = oipc_settings_radio_width_mhz(ch.source, ch.width_mhz);
+        want = radio_settings(&ch);
+        radio_width_mhz = want.width_mhz;
+        if (!same_radio(&want, &seen)) {
+            seen = want;
+            seen_ms = now;
+        }
         if (ch.source != last_source) {
             log_msg("source changed to %s", ch.source == OIPC_SETTINGS_SRC_ONBOARD ? "onboard" : "usb");
             stop_children(&ch, &ctr);
-            ch.radio_failures = 0;
+            radio_anew(&ch);
             ch.rx_failures = 0;
             ch.view_failures = 0;
-            ch.radio_backoff_until_ms = 0;
             ch.rx_backoff_until_ms = 0;
             ch.view_backoff_until_ms = 0;
             ch.radio_spawn_ms = 0;
@@ -1275,24 +1369,18 @@ static int session_loop(void)
             ch.adapter_id[0] = '\0';
             ch.device_path[0] = '\0';
             last_source = ch.source;
-            last_channel = ch.channel;
-            last_width_mhz = ch.width_mhz;
-            last_antennas = ch.antennas;
-            last_link_id = ch.link_id;
-        } else if (ch.channel != last_channel || ch.width_mhz != last_width_mhz || ch.antennas != last_antennas ||
-                   ch.link_id != last_link_id) {
+            used = want;
+        } else if (!same_radio(&want, &used) && ch.source == OIPC_SETTINGS_SRC_ONBOARD && now - seen_ms < settle_ms) {
+            settling = 1;
+        } else if (!same_radio(&want, &used)) {
             log_msg("radio settings changed channel=%d width=%d antennas=%d link_id=%u", ch.channel, ch.width_mhz,
                     ch.antennas, (unsigned)ch.link_id);
             stop_child_sync(&ch.radio_pid, radio_exit_counter(&ctr, ch.radio_source), OIPC_SESSION_CHILD_STOP_MS);
             stop_child_sync(&ch.rx_pid, &ctr.rx_exits, OIPC_SESSION_CHILD_STOP_MS);
-            ch.radio_failures = 0;
+            radio_anew(&ch);
             ch.rx_failures = 0;
-            ch.radio_backoff_until_ms = 0;
             ch.rx_backoff_until_ms = 0;
-            last_channel = ch.channel;
-            last_width_mhz = ch.width_mhz;
-            last_antennas = ch.antennas;
-            last_link_id = ch.link_id;
+            used = want;
         }
         if (strcmp(ch.codec, last_codec) != 0) {
             log_msg("codec changed to %s", ch.codec);
@@ -1300,6 +1388,7 @@ static int session_loop(void)
             ch.view_failures = 0;
             ch.view_spawn_ms = 0;
             ch.view_backoff_until_ms = 0;
+            radio_anew(&ch);
             (void)snprintf(last_codec, sizeof last_codec, "%s", ch.codec);
         }
 
@@ -1307,7 +1396,13 @@ static int session_loop(void)
             int wait_st = 0;
 
             if (reap_child(&ch.radio_pid, radio_exit_counter(&ctr, ch.radio_source), &wait_st)) {
-                note_child_exit(&ch, now, min_uptime_ms, OIPC_CHILD_RADIO, wait_st);
+                const int onboard = ch.radio_source == OIPC_SETTINGS_SRC_ONBOARD;
+                const int64_t up_ms = now - ch.radio_spawn_ms;
+
+                note_child_exit(&ch, now, onboard ? radio_min_uptime_ms : min_uptime_ms, OIPC_CHILD_RADIO, wait_st);
+                if (onboard) {
+                    note_load(&ch, up_ms, radio_min_uptime_ms, wait_st);
+                }
                 apply_backoff(&ch.radio_backoff_until_ms, now, backoff_base, backoff_max, ch.radio_failures);
             }
         }
@@ -1385,7 +1480,7 @@ static int session_loop(void)
             }
         }
 
-        if (!key_usable(ch.key_path)) {
+        if (!key_usable(ch.key_path, &key_now)) {
             if (ch.have_key) {
                 log_msg("key missing or invalid at data slot");
             } else if (ctr.key_missing == 0) {
@@ -1394,6 +1489,7 @@ static int session_loop(void)
             ch.have_key = 0;
             ctr.key_missing++;
             stop_children(&ch, &ctr);
+            tell_session(&ch, now, min_uptime_ms, radio_min_uptime_ms);
             if (ctr.poll_loops % (unsigned long long)counter_every == 0) {
                 log_counters(&ctr);
             }
@@ -1401,6 +1497,12 @@ static int session_loop(void)
             continue;
         }
         ch.have_key = 1;
+        if (key_now.st_ino != key.st_ino || key_now.st_mtim.tv_sec != key.st_mtim.tv_sec ||
+            key_now.st_mtim.tv_nsec != key.st_mtim.tv_nsec) {
+            key = key_now;
+            radio_anew(&ch);
+        }
+        tell_session(&ch, now, min_uptime_ms, radio_min_uptime_ms);
 
         session_ready = 1;
         if (ch.source == OIPC_SETTINGS_SRC_USB) {
@@ -1416,7 +1518,8 @@ static int session_loop(void)
         }
 
         now = mono_ms();
-        if (ch.radio_pid <= 0 && now >= ch.radio_backoff_until_ms) {
+        if (ch.radio_pid <= 0 && !settling && now >= ch.radio_backoff_until_ms &&
+            ch.radio_loads_failed < OIPC_SESSION_RADIO_LOADS) {
             pid_t pid = spawn_radio(&ch, channel_id, radio_width_mhz, agg_port);
 
             if (pid > 0) {
@@ -1437,7 +1540,7 @@ static int session_loop(void)
             }
         }
 
-        if (ch.rx_pid <= 0 && now >= ch.rx_backoff_until_ms) {
+        if (ch.rx_pid <= 0 && !settling && now >= ch.rx_backoff_until_ms) {
             pid_t pid = spawn_rx(&ch, agg_port, client_port, ch.link_id & OIPC_WFB_LINK_ID_MASK, radio_port);
 
             if (pid > 0) {

@@ -91,6 +91,7 @@ struct falcon_rx_transport {
     const falcon_rx_transport_ops_t *ops;
     void *priv;
     char status[192];
+    int refused;           /* sparrow2_sdr: open failed before anything was done to the radio */
     int bound_port;
     uint64_t session_id;   /* bumped when a new stream/client session connects */
 };

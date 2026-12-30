@@ -173,6 +173,13 @@ def main() -> int:
     assert "toggle" in entry.get("args", [])
     assert entry.get("state") == "openipc/session.state"
 
+    # The session says in the toggle's own file why there is no picture; only these blocks show it.
+    home = mod["home"]
+    assert "openipc/" + home["status"] == entry["state"]
+    assert home["glyph"] in ("signal", "router", "wifi", "cast", "display", "picture", "person", "devices", "fault", "settings")
+    assert 0 < len(home["idle"]) <= 48 and 0 < len(home["hint"]) <= 64
+    assert mod["page"] == {"status": True}
+
     bins = mod["build"]["bins"]["oipc_session"]["src"]
     assert "service/oipc_settings.c" in bins
 

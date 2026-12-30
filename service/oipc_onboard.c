@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include "falcon_rx_transport.h"
 #include "oipc_onboard_fwd.h"
+#include "oipc_session.h"
 
 #include <errno.h>
 #include <signal.h>
@@ -198,7 +199,7 @@ int main(int argc, char **argv)
     if (falcon_transport_sparrow2_sdr.open(&transport, &opts) != 0) {
         fprintf(stderr, "oipc_onboard: transport open failed: %s\n", transport.status);
         oipc_onboard_fwd_close(run.fwd);
-        return 1;
+        return transport.refused ? OIPC_ONBOARD_EXIT_REFUSED : 1;
     }
 
     while (!g_stop) {

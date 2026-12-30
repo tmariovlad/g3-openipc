@@ -12,7 +12,13 @@
  *   OIPC_SESSION_SOURCE, OIPC_SESSION_CODEC, OIPC_SESSION_WIFI_CHANNEL, OIPC_SESSION_WIDTH_MHZ, OIPC_SESSION_ANTENNAS,
  *   OIPC_SESSION_LINK_ID
  *   OIPC_SESSION_POLL_MS, OIPC_SESSION_BACKOFF_* , OIPC_SESSION_LOG, OIPC_SESSION_LOG_MAX (bytes)
+ *   OIPC_SESSION_MIN_UPTIME_MS, OIPC_SESSION_RADIO_MIN_UPTIME_MS (oipc_onboard): a child that ends sooner failed
+ *   OIPC_SESSION_SETTLE_MS: how long oipc_onboard's settings must stay the same before it is restarted with them
  * Data slot key: TG_DATA_DIR/gs.key (uploaded by the user; bytes are never logged). */
+
+/* oipc_onboard's exit code when it did not touch the radio: an O4 aircraft is armed, the goggles are too warm, Analog is off,
+ * the radio is in use, or a file is missing. Trying again later is harmless. */
+#define OIPC_ONBOARD_EXIT_REFUSED 3
 
 int oipc_session_main(int argc, char **argv);
 

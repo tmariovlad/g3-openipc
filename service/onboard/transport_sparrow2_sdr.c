@@ -1834,6 +1834,7 @@ static int sparrow2_open(falcon_rx_transport_t *t, falcon_rx_transport_opts_t *o
     if (sp2_take_radio(s, opts ? opts->stop : NULL, err, sizeof(err)) != 0) {
         int e = errno ? errno : EIO;
         snprintf(t->status, sizeof(t->status), "sparrow2_sdr: %s", err);
+        t->refused = s->radio.guardian <= 0;    /* it is there before DJI's service is stopped */
         oipc_radio_end(&s->radio);
         sp2_free_ctx(s);
         errno = e;

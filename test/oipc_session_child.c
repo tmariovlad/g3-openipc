@@ -50,6 +50,7 @@ static int log_argv(const char *role, char *const argv[])
 int main(int argc, char **argv)
 {
     const char *mode;
+    const char *only;
     const char *role;
     const char *ignore_term_role;
     int ignore_term = 0;
@@ -71,7 +72,8 @@ int main(int argc, char **argv)
         }
     }
     mode = getenv("OIPC_SESSION_FAKE_MODE");
-    if (mode == NULL) {
+    only = getenv("OIPC_SESSION_FAKE_MODE_ROLE");
+    if (mode == NULL || (only != NULL && *only != '\0' && strcmp(only, role) != 0)) {
         mode = "run";
     }
     ignore_term_role = getenv("OIPC_SESSION_FAKE_IGNORE_TERM_ROLE");
