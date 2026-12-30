@@ -75,6 +75,47 @@ antenna, which needs less of the radio to work. The goggles need the `gs.key` th
 
 Start with the recording test. It needs no key and nothing installed on the goggles.
 
+## 5. The first start on goggles
+
+**Not tried yet.** Do this once before you use the mod's switch: start the receiver by hand, first with one antenna, then with
+four. One antenna needs less of the radio to work, so if something goes wrong you know which half it is.
+
+Before it: goggles with their antennas fitted and a fan on them, firmware 01.00.1600, the Analog FPV mod installed and on,
+this mod installed and its switch **off**, no DJI aircraft on, the air unit on and a few metres away. The receiver refuses to start
+when the Analog mod is off, an O4 aircraft is armed or the goggles are at 75 C or more, and says so. It does not need the key.
+
+In a root shell on the goggles, with one antenna:
+
+```sh
+mkdir -p /data/tinkerglass/run/openipc
+cd /vendor/tinkerglass/current/mods/openipc/bin      # where tinkerglass puts the mod's programs
+FALCON_GAIN_DB=-5 ./oipc_onboard --channel-id 7505d600 --wifi-channel 161 --width 20 --udp-port 5602 --antennas 1
+```
+
+`7505d600` is link ID 7669206 followed by `00`. The gain of -5 dB is for a unit in the same room. The start loads the radio's
+firmware anew and may take up to two minutes. Let it run for a minute, then stop it with Ctrl+C.
+
+**Did it receive?** The last lines name `fcs_ok`, the number of packets that arrived whole: it should be in the thousands and
+`fcs_bad` far below it.
+
+**Did the radio go back to DJI?** Wait half a minute, then check three things. Go on only if all three are right:
+
+```sh
+getprop init.svc.dji_sdrs_agent                      # running
+grep -l 1020 /sys/bus/usb/devices/*/idProduct        # one line: DJI's firmware is back on the radio
+ls /data/tinkerglass/data/analog/radio               # No such file or directory
+```
+
+If one is wrong, wait another minute and look again; the Analog mod also tries to put the radio back. If that does not help, switch
+the goggles off and on: everything the receiver changed on the radio is in its RAM and gone then.
+
+Now the same command with `--antennas 4`, and the same checks. If the log says "no four antennas (...): one antenna (2)
+instead", the reason is in the brackets, and that start went on with one. With four antennas `fcs_ok` should be no lower than with
+one.
+
+After both, use the mod's switch, with the key uploaded. If the radio fails five times in a row there, the mod leaves it with
+DJI and its page says "Radio stopped", until you change a setting or switch it off and on.
+
 ## Back to the old settings
 
 ```sh

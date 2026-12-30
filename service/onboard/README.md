@@ -95,7 +95,7 @@ commit `6511e516c225375950d3e0d9d5ceb6f2df4fd497`
     mod writes that, so that mod must be installed and on. Looked at again right
     before the reset; if one was armed since, DJI's service starts again and the
     radio is not reset at all.
-  - a start that was refused before the radio was touched ends with exit code 3. The session
+  - A start that was refused before the radio was touched ends with exit code 3. The session
     tries that again after up to 30 s; other failures only five times in a row, as each one costs a
     reset, until the user changes something.
   - No start while OpenOFDM, fpvOS, Walksnail or Raven has the radio.
@@ -211,6 +211,8 @@ tests is `test/onboard/fake_radio.c`; nothing has run on goggles.**
 
 - **Not known:** whether the goggles' processor decodes 20 MHz in real time, how
   well one antenna receives compared with four, and the right gain.
+
+The first start on goggles, step by step: [docs/air-unit-20mhz.md](../../docs/air-unit-20mhz.md#5-the-first-start-on-goggles).
 
 ### Four antennas
 

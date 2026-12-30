@@ -139,6 +139,25 @@ last, if the word at `G3_CP_IDLE_AT` is `G3_CP_IDLE_STOCK`, writes `G3_CP_IDLE_O
 four antennas by default and for one when any of this fails
 ([service/onboard/README.md](../../service/onboard/README.md#four-antennas)). Tested on a computer only.
 
+## Stack use
+
+In bytes, from `clang -fstack-usage` with the flags of `tools/build_hook.sh` (clang 17, NDK r26b), and along the deepest chain of
+calls in the disassembly. That option counts nothing for the assembler loops, so their pushes are added by hand. OpenOFDM's program
+at commit d744b93, compiled the same way with its header for the Goggles 3, stands next to it.
+
+| Where | This program | OpenOFDM's | Room |
+|---|---|---|---|
+| second core, on DJI's idle task | 68: `cp_hook_idle` 24, the combining loop 44 | 168: 120 and 48 | unknown |
+| first core, own task, besides the 32 KiB frame | 1576: 32 (alignment), `odji_sdr_task` 56, `run_iq_stream_packed` 288, `ap_mrc4_frame` 1040, `ap_mrc4_solve` 160 | 2484 | 5120 |
+| the same without a frame on the stack (the fallback) | 1544 | 2452 | 4096 |
+
+An interrupt or a task switch puts the core's registers on top, about 32 to 72 more. On the second core nobody has measured
+how much DJI's idle task has left. This program needs 100 less there than OpenOFDM's, which runs in the same place. If it did overflow,
+that core would crash in RAM until the next reset.
+
+On the first core the deepest call into DJI's firmware (`usb_send_all`) starts at 456 of the 5120, or at 424 of the 4096: at least
+3.6 KiB are left for what the firmware needs there. The deepest chain of all calls no firmware.
+
 ## What it does not write
 
 [write_rule.h](write_rule.h) keeps requests off everything the transmitter hangs on. Refused:
