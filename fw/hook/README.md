@@ -151,7 +151,8 @@ at commit d744b93, compiled the same way with its header for the Goggles 3, stan
 | first core, own task, besides the 32 KiB frame | 1576: 32 (alignment), `odji_sdr_task` 56, `run_iq_stream_packed` 288, `ap_mrc4_frame` 1040, `ap_mrc4_solve` 160 | 2484 | 5120 |
 | the same without a frame on the stack (the fallback) | 1544 | 2452 | 4096 |
 
-An interrupt or a task switch puts the core's registers on top, about 32 to 72 more. On the second core nobody has measured
+An interrupt or a task switch puts the core's registers on top: 32 bytes for the integer ones, more if it also saves the
+floating point ones. That is the architecture's rule, not counted in the compiled code. On the second core nobody has measured
 how much DJI's idle task has left. This program needs 100 less there than OpenOFDM's, which runs in the same place. If it did overflow,
 that core would crash in RAM until the next reset.
 
