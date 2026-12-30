@@ -60,6 +60,12 @@ burst_order() {
   # A queue that has grown since the burst began: the frames that follow the first get no second try.
   out="$(TIER=2 burst order_loaded --mcs 2 --packets 5 --joined 80 --antennas 4 --bad-fcs --snr 14)"
   [[ "$out" == *"bad=5 tier_asked=4 mrc=1 "* ]] || { echo "ERROR: order_loaded: $out"; return 1; }
+  # Without a second antenna too: only the first two that stay bad are decoded again with a better channel.
+  out="$(burst order_bad --mcs 2 --packets 5 --joined 80 --bad-fcs)"
+  [[ "$out" == *"bad=5 tier_asked=4 mrc=0 hdd=2 "* ]] || { echo "ERROR: order_bad: $out"; return 1; }
+  # The first look at a sender whose carrier is far off is done twice, and so is the better channel. Both count.
+  out="$(burst order_cfo --mcs 2 --packets 1 --bad-fcs --cfo 200000)"
+  [[ "$out" == *"bad=1 tier_asked=0 mrc=0 hdd=2 "* ]] || { echo "ERROR: order_cfo: $out"; return 1; }
   echo "burst_order: $out"
 }
 
