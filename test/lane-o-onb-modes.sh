@@ -171,6 +171,11 @@ start all_arrive loud_noise 4 1 --mcs 1 --snr 8 --level 60 --lead 500000
 # The two chains cancel each other on some carriers of the header, a pilot among them.
 start all_arrive header_notches 48 1 --mcs 0 --stbc --bytes 100 --snr 5 --level 20
 
+# The phase of a real radio does not follow a straight line.
+start all_arrive wander_mcs4 8 1 --mcs 4 --snr 20 --wander 0.3
+start all_arrive wander_mcs7 8 1 --mcs 7 --snr 28 --wander 0.3
+start all_arrive wander_mcs4_4ant 8 4 --mcs 4 --snr 14 --wander 0.3
+start all_arrive wander_mcs5_stbc 8 1 --mcs 5 --stbc --ldpc --snr 24 --wander 0.3
 # A sender with two chains gives one training symbol to learn the channel from.
 start all_arrive two_chains 24 1 --mcs 3 --chains 2 --snr 11.7
 start all_arrive two_chains_ldpc 24 1 --mcs 4 --stbc --ldpc --snr 12

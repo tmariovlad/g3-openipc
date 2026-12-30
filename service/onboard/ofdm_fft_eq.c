@@ -918,7 +918,7 @@ static void fit_linear_f(const float *y, size_t n, float *out_mean, float *out_s
 
 /* pil_th0 -> pil_th0_sm. The pilots give the phase where their weight lies, which changes from symbol to symbol; the line
  * of the slopes takes it to the centre tone. */
-static void smooth_phase(ofdm_rx_t *rx, size_t actual_syms, int qam, float th1_a, float th1_b, float mid_m)
+static void smooth_phase(ofdm_rx_t *rx, size_t actual_syms, float th1_a, float th1_b, float mid_m)
 {
     static const float k_pi = (float)M_PI;
     static const float k_2pi = (float)(2.0 * M_PI);
@@ -929,44 +929,32 @@ static void smooth_phase(ofdm_rx_t *rx, size_t actual_syms, int qam, float th1_a
         while (d < -k_pi) d += k_2pi;
         rx->pil_th0[m] = m > 0 ? rx->pil_th0[m - 1u] + d : th0;
     }
-    /* Pilot CPE smoothing. 16-QAM (MCS3/MCS4) uses a burst-wide linear least-squares trend:
-     * on long real-RF 16-QAM packets the 4-pilot phase estimate is noisy and a 5-symbol
-     * moving average leaves enough per-symbol jitter to lose FCS. QPSK/legacy keeps the
-     * proven 5-symbol centered MA (exact on linear drift and robust to pilot outliers). */
-    if (!qam) {
-        if (actual_syms <= 2u) {
-            for (size_t m = 0; m < actual_syms; m++) rx->pil_th0_sm[m] = rx->pil_th0[m];
-        } else if (actual_syms < 5u) {
-            float ym = 0.0f, sl = 0.0f;
-            fit_linear_f(rx->pil_th0, actual_syms, &ym, &sl);
-            float xm = 0.5f * (float)(actual_syms - 1u);
-            for (size_t m = 0; m < actual_syms; m++) {
-                rx->pil_th0_sm[m] = ym + sl * ((float)m - xm);
-            }
-        } else {
-            float l_ym = 0.0f, l_sl = 0.0f;
-            fit_linear_f(rx->pil_th0, 5u, &l_ym, &l_sl);
-            rx->pil_th0_sm[0] = l_ym + l_sl * (-2.0f);
-            rx->pil_th0_sm[1] = l_ym + l_sl * (-1.0f);
-            for (size_t m = 2u; m + 2u < actual_syms; m++) {
-                rx->pil_th0_sm[m] = 0.2f * (rx->pil_th0[m - 2u] + rx->pil_th0[m - 1u] +
-                                            rx->pil_th0[m] + rx->pil_th0[m + 1u] +
-                                            rx->pil_th0[m + 2u]);
-            }
-            float r_ym = 0.0f, r_sl = 0.0f;
-            fit_linear_f(rx->pil_th0 + (actual_syms - 5u), 5u, &r_ym, &r_sl);
-            rx->pil_th0_sm[actual_syms - 2u] = r_ym + r_sl * 1.0f;
-            rx->pil_th0_sm[actual_syms - 1u] = r_ym + r_sl * 2.0f;
-        }
-    } else if (actual_syms <= 2u) {
+    /* Mean of five symbols, in every mode. It follows the wander of the two oscillators, a tenth of a radian and more in a
+     * few symbols on a real link; a straight line over the frame has less noise of the pilots, but leaves that wander in the
+     * data, which QPSK bears and 16-QAM does not. */
+    if (actual_syms <= 2u) {
         for (size_t m = 0; m < actual_syms; m++) rx->pil_th0_sm[m] = rx->pil_th0[m];
-    } else {
-        float c_ym = 0.0f, c_sl = 0.0f;
-        fit_linear_f(rx->pil_th0, actual_syms, &c_ym, &c_sl);
-        float c_xm = 0.5f * (float)(actual_syms - 1u);
+    } else if (actual_syms < 5u) {
+        float ym = 0.0f, sl = 0.0f;
+        fit_linear_f(rx->pil_th0, actual_syms, &ym, &sl);
+        float xm = 0.5f * (float)(actual_syms - 1u);
         for (size_t m = 0; m < actual_syms; m++) {
-            rx->pil_th0_sm[m] = c_ym + c_sl * ((float)m - c_xm);
+            rx->pil_th0_sm[m] = ym + sl * ((float)m - xm);
         }
+    } else {
+        float l_ym = 0.0f, l_sl = 0.0f;
+        fit_linear_f(rx->pil_th0, 5u, &l_ym, &l_sl);
+        rx->pil_th0_sm[0] = l_ym + l_sl * (-2.0f);
+        rx->pil_th0_sm[1] = l_ym + l_sl * (-1.0f);
+        for (size_t m = 2u; m + 2u < actual_syms; m++) {
+            rx->pil_th0_sm[m] = 0.2f * (rx->pil_th0[m - 2u] + rx->pil_th0[m - 1u] +
+                                        rx->pil_th0[m] + rx->pil_th0[m + 1u] +
+                                        rx->pil_th0[m + 2u]);
+        }
+        float r_ym = 0.0f, r_sl = 0.0f;
+        fit_linear_f(rx->pil_th0 + (actual_syms - 5u), 5u, &r_ym, &r_sl);
+        rx->pil_th0_sm[actual_syms - 2u] = r_ym + r_sl * 1.0f;
+        rx->pil_th0_sm[actual_syms - 1u] = r_ym + r_sl * 2.0f;
     }
 }
 
@@ -1985,7 +1973,7 @@ static int demod_stbc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs, size_t n, const
     const int qam = md->bpsc >= 4u;
     float th1_a, th1_b, mid_m;
     fit_slope(rx, syms, &th1_a, &th1_b, &mid_m);
-    smooth_phase(rx, syms, qam, th1_a, th1_b, mid_m);
+    smooth_phase(rx, syms, th1_a, th1_b, mid_m);
     const int skip_sfo = (fabsf(th1_a) < 0.0005f && fabsf(th1_b * (float)syms) < 0.0005f);
     const int16_t *sin_lut = ofdm_tbl_sin_q15();
     const int16_t *cos_lut = ofdm_tbl_cos_q15();
@@ -2377,7 +2365,7 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
 
     float th1_a, th1_b, mid_m;
     fit_slope(rx, actual_syms, &th1_a, &th1_b, &mid_m);
-    smooth_phase(rx, actual_syms, qam, th1_a, th1_b, mid_m);
+    smooth_phase(rx, actual_syms, th1_a, th1_b, mid_m);
 
     /* Pack initial H and subcarrier indices k_arr[0..55]. */
     int16_t h_cur_re[56] __attribute__((aligned(16)));
@@ -3333,7 +3321,7 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
 
     float th1_a, th1_b, mid_m;
     fit_slope(rx, actual_syms, &th1_a, &th1_b, &mid_m);
-    smooth_phase(rx, actual_syms, qam, th1_a, th1_b, mid_m);
+    smooth_phase(rx, actual_syms, th1_a, th1_b, mid_m);
 
     int8_t k_arr[56];
     for (size_t i = 0; i < n_data_tones; i++) {
