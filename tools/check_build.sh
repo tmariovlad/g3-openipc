@@ -60,7 +60,7 @@ for name in ("devourer", "libusb"):
     assert ent.get("url", "").startswith("https://"), f"build.fetch.{name}.url must be https"
 
 bins = mod["build"]["bins"]
-required = ("openipc_info", "oipc_session", "oipc_onboard", "oipc_rx", "oipc_view")
+required = ("openipc_info", "oipc_session", "oipc_onboard", "oipc_rx", "oipc_view", "oipc_play")
 for b in required:
     assert b in bins, f"missing build.bins.{b}"
 

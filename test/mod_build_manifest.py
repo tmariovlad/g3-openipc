@@ -129,7 +129,7 @@ def main() -> int:
                 sys.stderr.write(elf_chk.stderr)
                 return elf_chk.returncode
 
-        assert set(bins) >= {"openipc_info", "oipc_session", "oipc_onboard", "oipc_rx", "oipc_view"}
+        assert set(bins) >= {"openipc_info", "oipc_session", "oipc_onboard", "oipc_rx", "oipc_view", "oipc_play"}
         for must in ("service/oipc_crypto.c", "service/panel_out.c"):
             rx_view = bins["oipc_rx"]["src"] + bins["oipc_view"]["src"]
             assert must in rx_view, f"{must} must stay listed in mod.json"

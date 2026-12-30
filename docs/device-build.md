@@ -1,7 +1,7 @@
 # Device build (tinkerglass NDK)
 
 This mod’s `mod.json` declares the C NDK programs (`openipc_info`, `oipc_session`, `oipc_onboard`,
-`oipc_rx`, `oipc_view`). `oipc_usb` (USB adapter source under `usb/`) is deliberately not in
+`oipc_rx`, `oipc_view`, `oipc_play`). `oipc_usb` (USB adapter source under `usb/`) is deliberately not in
 `build.bins` yet (below). Host tests compile, link,
 and exercise the C stack and manifest on the build host; goggles binaries need the Android NDK via
 `./tg dev pack` (tinkerglass SDK pinned in CI).
@@ -56,7 +56,7 @@ that flag out.
 It needs the Analog FPV mod installed, with an O4 entry and not ANALOG chosen in Select Aircraft: that mod says whether an O4 aircraft is armed, and for 10 MHz its
 `radio_hook.bin` is loaded. For 20 MHz `openipc_radio_hook.bin` from this mod's `assets` directory is loaded. Without
 the Analog mod, or without the file for the chosen width, the program ends before it touches the radio, so a first
-test of the picture alone (`oipc_view` fed with RTP on loopback port 5600) is safe with this package.
+test of the picture alone with `oipc_play` ([picture-test.md](picture-test.md)) is safe with this package.
 
 ## Checking a release
 

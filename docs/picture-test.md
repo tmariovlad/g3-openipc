@@ -1,0 +1,65 @@
+# A test film on the goggles, without radio (`oipc_play`)
+
+`oipc_play` plays a film from a file as if an air unit sent it: it starts `oipc_view`, sends the film to it as RTP on
+loopback port 5600, and stops it at the end. It needs no key, no air unit and no radio, and it starts none, so it is the
+first thing to try on new goggles: it answers whether decoder, screen and DJI's menus work with `oipc_view`.
+
+**It has never run on goggles.** On a PC, `test/lane-o-play.sh` plays films through the real `oipc_view` with a fake decoder.
+
+## Make a film
+
+A bare H.264 or H.265 stream, at most 1920x1088, without B-frames (`-bf 0`), as air units send them. An .mp4 or .mkv is refused.
+
+```sh
+ffmpeg -f lavfi -i testsrc2=s=1280x720:r=60 -t 10 -pix_fmt yuv420p -c:v libx265 -b:v 4M -bf 0 -g 60 \
+  -x265-params repeat-headers=1:open-gop=0 -f hevc film.h265
+ffmpeg -f lavfi -i testsrc2=s=1280x720:r=60 -t 10 -pix_fmt yuv420p -c:v libx264 -profile:v main -b:v 4M -bf 0 -g 60 \
+  -f h264 film.h264
+```
+
+`bash test/lane-o-play.sh film.h265 600` tries it on a PC first (600: the number of its pictures).
+
+## Before the start
+
+- tinkerglass runs (`tg start`): it hides DJI's home picture and gives it back.
+- OpenIPC is switched off, and no other mod shows video.
+- No aircraft is linked, no recording is open in the Album, and Real View is closed. DJI's video and ours at the same time were never tried.
+
+## Play it
+
+```sh
+adb push film.h265 /data/local/tmp/
+tg dev shell /vendor/tinkerglass/current/mods/openipc/bin/oipc_play /data/local/tmp/film.h265
+```
+
+It plays three times, 60 pictures a second. `-l 0` repeats it until it is stopped, `-r 30` is for a film of 30 pictures a second.
+`-n` sends only, to an `oipc_view` that runs already.
+
+## What it says
+
+At the end, and every 10 seconds, `oipc_view` writes a line; `oipc_play` writes how many pictures it sent. With a film of
+600 pictures, all is well if both have the same number:
+
+```text
+oipc_play: sent pictures=1800 packets=11529 codec=H.265 in 30.1 s
+oipc_view: packets=11529 other_streams=0 codec=H.265 size=1280x720 pictures=1800 refused=0 decoded=1800 ready=1800 skipped=0 errors=0
+```
+
+These are counts. Whether the picture is right, only somebody who looks can tell: it moves evenly, has the right colours, and
+DJI's menus still open over it.
+
+| Message or count | Meaning |
+|---|---|
+| `port 5600 is in use` | OpenIPC is still switched on |
+| `... has the video decoder open` | That program uses the decoder. If nothing of the list above is open, write down its name; `-f` starts anyway |
+| `core.display gui_hide lease unavailable` | tinkerglass does not run, or Real View is open |
+| `dlopen failed`, `missing ...` | DJI's library is not what `oipc_view` expects: another firmware |
+| `packets=` smaller than what was sent | The socket's buffer is too small for the time in which the decoder opens |
+| `pictures=` counts up, `decoded=0` | The decoder gets the film and gives nothing back |
+| `decoded=` counts up, nothing on the screen | The fault is behind the decoder: `ready=`, `errors=` |
+
+Afterwards DJI's home picture has to be back, and these files gone:
+
+```sh
+tg dev shell ls /data/tinkerglass/run/display/       # neither gui_hide nor gui_hidden
+```

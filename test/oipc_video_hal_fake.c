@@ -67,6 +67,7 @@ struct fake_vdec {
 struct fake_disp {
     int (*pop_cb)(void *, int8_t, void *, void *);
     void *pop_user;
+    void *shown;
 };
 
 typedef struct {
@@ -264,6 +265,13 @@ static int fake_decstrm(void *vdec, void *req)
         rec->codec = d->codec;
         memcpy(rec->data, smem->va, slen);
     }
+    const char *dump = getenv("OIPC_FAKE_DUMP"); /* a file that gets every picture, of any size */
+    if (dump && smem && smem->va) {
+        FILE *f = fopen(dump, "ab");
+        if (!f || fwrite(smem->va, 1, slen, f) != slen || fclose(f) != 0) {
+            abort();
+        }
+    }
     uint32_t idx = d->frame_rr++ % d->nframes;
     void *frame = d->frames[idx];
     const uint64_t pts = FAKE_U64(strm, FAKE_STRM_PTS);
@@ -334,9 +342,13 @@ static int fake_reg_pop_cb(void *disp, int8_t plane, int (*cb)(void *, int8_t, v
 
 static int fake_push_frame(void *disp, int8_t plane, void *fb)
 {
-    (void)disp;
-    (void)plane;
-    (void)fb;
+    void *before = G.disp.shown;
+
+    /* the picture before leaves the screen now, and goes back */
+    G.disp.shown = fb;
+    if (before && G.disp.pop_cb) {
+        (void)G.disp.pop_cb(disp, plane, before, G.disp.pop_user);
+    }
     return 0;
 }
 

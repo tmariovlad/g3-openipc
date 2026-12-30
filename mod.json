@@ -103,6 +103,10 @@
         ],
         "include": ["include"],
         "libs": ["dl", "m"]
+      },
+      "oipc_play": {
+        "src": ["service/oipc_play.c"],
+        "include": ["include"]
       }
     },
     "images": {
