@@ -407,7 +407,20 @@ static int tty_set_word(int tty, uint32_t addr, uint32_t v)
     return console_cmd(tty, o, sizeof(o), cmd);
 }
 
-int iqcap_radio_load_unmodified(const char *hook_path, const volatile sig_atomic_t *stop,
+typedef struct { int usb, tty; } boot_t;
+
+static int boot_read_word(uint32_t addr, uint32_t *out, void *ctx) { return tty_read_word(addr, out, &((boot_t *)ctx)->tty); }
+static int boot_set_word(uint32_t addr, uint32_t v, void *ctx) { return tty_set_word(((boot_t *)ctx)->tty, addr, v); }
+
+static int boot_put(uint32_t at, const uint8_t *b, size_t n, void *ctx)
+{
+    const boot_t *boot = (const boot_t *)ctx;
+    char cmd[96], o[1024];
+    snprintf(cmd, sizeof(cmd), "mc 0x%x 0x%x 0x%x", IQCAP_DOWNLOAD, at, (unsigned)n);
+    return fb_send(boot->usb, NULL, b, n) < 0 ? -1 : console_cmd(boot->tty, o, sizeof(o), cmd);
+}
+
+int iqcap_radio_load_unmodified(const char *hook_path, iqcap_second_t *second, const volatile sig_atomic_t *stop,
                                 char *errbuf, size_t errlen)
 {
     if (errbuf && errlen) errbuf[0] = '\0';
@@ -460,7 +473,7 @@ int iqcap_radio_load_unmodified(const char *hook_path, const volatile sig_atomic
     }
 
     char o[1024];
-    int ok = 0;
+    int ok = 0, again = 0;
     for (int i = 0; i < 8 && !ok; i++) {
         if (write(tty, "\r", 1) != 1) break;
         ok = console_read_prompt(tty, o, sizeof(o), 300);
@@ -528,6 +541,18 @@ int iqcap_radio_load_unmodified(const char *hook_path, const volatile sig_atomic
         if (errbuf && errlen) snprintf(errbuf, errlen, "aborted by signal during hook verify");
         goto fail;
     }
+    if (second) {
+        size_t sn = 0;
+        uint8_t *image = slurp(second->path, 0xffffu, &sn);
+        boot_t boot = { fd, tty };
+        const iqcap_second_io_t io = { boot_read_word, boot_set_word, boot_put, stop, &boot };
+        again = iqcap_load_second(&io, image, sn, second);
+        free(image);
+        if (again || (stop && *stop)) {
+            if (errbuf && errlen) snprintf(errbuf, errlen, "%s", again ? second->why : "aborted by signal at the second core");
+            goto fail;
+        }
+    }
     for (size_t i = 0; i < IQCAP_BAND_COUNT; i++) {
         if (tty_set_word(tty, g_iqcap_band_words[i].addr, g_iqcap_band_words[i].ours) < 0) {
             if (errbuf && errlen) {
@@ -592,7 +617,7 @@ fail:
     if (errbuf && errlen && errbuf[0] == '\0') {
         snprintf(errbuf, errlen, "Sparrow2 hook load aborted before start");
     }
-    return -1;
+    return again && !(stop && *stop) ? IQCAP_LOAD_AGAIN : -1;
 }
 
 static int find_endpoints(int fd, int *ep_in, int *ep_out)
@@ -1096,10 +1121,10 @@ void iqcap_gfsk_back(void) {}
 int  iqcap_gfsk_quiet(void) { return 0; }
 int  iqcap_radio_put_back(void *ctx, int attempt) { (void)ctx; (void)attempt; return -1; }
 int  iqcap_radio_is_back(void *ctx) { (void)ctx; return 0; }
-int  iqcap_radio_load_unmodified(const char *hook_path, const volatile sig_atomic_t *stop,
+int  iqcap_radio_load_unmodified(const char *hook_path, iqcap_second_t *second, const volatile sig_atomic_t *stop,
                                  char *errbuf, size_t errlen)
 {
-    (void)hook_path; (void)stop;
+    (void)hook_path; (void)second; (void)stop;
     if (errbuf && errlen) snprintf(errbuf, errlen, "hardware capture unavailable on host build");
     return -1;
 }

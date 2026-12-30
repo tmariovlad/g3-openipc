@@ -76,8 +76,9 @@
 #define SP2_DEFAULT_GAIN_20_DB 20
 #define SP2_CLIP_PEAK          120u        /* of 127 */
 #define SP2_CLIP_TELL_US       10000000ULL /* say it again */
-/* At 20 MHz the radio sends one antenna. 2 is the one its program prefers and OpenOFDM's recorder falls back to. */
+/* The antenna when one is asked for at 20 MHz. 2 is the one its program prefers and OpenOFDM's recorder falls back to. */
 #define SP2_ONE_ANT_DEFAULT   2
+#define SP2_FOUR_FAILS        3   /* so many failed streams of four antennas, then one antenna for good */
 #define SP2_ANT_HEALTHY_RATE  50.0
 #define SP2_ANT_HEALTHY_RATIO 0.50
 #define SP2_ANT_LOSS_RATE     20.0
@@ -271,7 +272,8 @@ typedef struct {
 #ifdef __ANDROID__
     const struct sp2_stream *stream;
     uint32_t stream_flags;
-    int one_ant;                /* the antenna a one-antenna stream has, -1 when all four come */
+    int one_ant;                /* the antenna a one-antenna stream has, -1 at 10 MHz: all four come */
+    int four;                   /* atomic: 20 MHz, and the radio combines all four antennas into the one stream */
     char analog_dir[256];
     char run_root[256];
     char hook_path[512];
@@ -556,7 +558,8 @@ static void sp2_on_burst(const int8_t *i_raw, const int8_t *q_raw,
 {
     sp2_ctx_t *s = (sp2_ctx_t *)user;
 #ifdef __ANDROID__
-    if (s->one_ant >= 0) ant_used = (uint8_t)s->one_ant;    /* the squelch counts it as the first */
+    /* The squelch counts the one antenna as the first. All four combined have no number: they stay the first. */
+    if (s->one_ant >= 0 && !__atomic_load_n(&s->four, __ATOMIC_RELAXED)) ant_used = (uint8_t)s->one_ant;
 #endif
     sp2_on_burst_common(s, i_raw, q_raw, NULL, NULL, NULL, n_raw, ant_used, 0xFFu);
 }
@@ -779,6 +782,10 @@ static void sp2_note_clip(sp2_ctx_t *s, ofdm_rx_t *sq_rx)
     uint64_t prev = __atomic_load_n(&s->clip_events, __ATOMIC_RELAXED);
     while (ce > prev && !__atomic_compare_exchange_n(&s->clip_events, &prev, ce, 0,
                                                      __ATOMIC_RELAXED, __ATOMIC_RELAXED)) { }
+#ifdef __ANDROID__
+    /* The radio scales the four antennas' sum to fill the 8 bits: a large sample there is no receiver that clips. */
+    if (__atomic_load_n(&s->four, __ATOMIC_RELAXED)) return;
+#endif
     if (ce > prev) __atomic_store_n(&s->last_clip_us, sp2_now_us(), __ATOMIC_RELEASE);
 }
 
@@ -1153,6 +1160,9 @@ static void *sp2_watchdog_thread(void *arg)
     return NULL;
 }
 
+#define SP2_NO_FOUR (-2)
+
+/* 0, -1 when the stream failed, SP2_NO_FOUR when the radio's program refuses to combine four antennas. */
 static int sp2_stream_chunk(sp2_ctx_t *s, sp2_usb_t *u, const sp2_req_t *q, const sp2_req_t *next,
                             uint8_t *fbuf, ofdm_rx_t *sq_rx, uint32_t *frames_good)
 {
@@ -1165,8 +1175,11 @@ static int sp2_stream_chunk(sp2_ctx_t *s, sp2_usb_t *u, const sp2_req_t *q, cons
     uint32_t fmt = SP2_STATUS_FMT(r.status);
     const struct sp2_stream *st_want = s->stream;
     const uint32_t bps = st_want->bytes_per_sample;
+    /* Combined by the radio. The 10 MHz stream has the flag too, for all four side by side. */
+    const int four = st_want->fmt == SP2_IQP_FMT_IQ88 && (q->a[3] & OIPC_HOOK_F_FOUR) != 0u;
     uint32_t fbytes = nf * bps + (uint32_t)sizeof(struct sp2_iqp_hdr);
     if (st_want->fmt == SP2_IQP_FMT_IQ88 && r.status == 0u && r.len == 0u) {
+        if (four) return SP2_NO_FOUR;
         /* It does not depend on the moment: asking again gets the same answer. */
         sp2_fatal(s, EPROTO, q->a[3] & SP2_IQP_F_NCO_500K
                   ? "the radio's program refuses the stream, perhaps because of the 500 kHz shift (OIPC_ONBOARD_NCO) -- "
@@ -1181,6 +1194,7 @@ static int sp2_stream_chunk(sp2_ctx_t *s, sp2_usb_t *u, const sp2_req_t *q, cons
         return -1;
     }
     if (fmt != st_want->fmt || fbytes > SP2_RADIO_FRAME_MAX) return -1;
+    if (st_want->fmt == SP2_IQP_FMT_IQ88 && four != ((r.status & OIPC_HOOK_STATUS_FOUR) != 0u)) return -1;
     /* The 20 MHz program's statistics are longer and may grow; only their beginning is used. */
     uint32_t more_stats = 0;
     if (st_want->fmt == SP2_IQP_FMT_IQ88) {
@@ -1202,13 +1216,14 @@ static int sp2_stream_chunk(sp2_ctx_t *s, sp2_usb_t *u, const sp2_req_t *q, cons
         if (st_want->fmt == SP2_IQP_FMT_IQ88) {
             if (fh.shift > SP2_IQP_SHIFT_MAX) return -1;
             sp2_level_frame((int8_t *)iq, fh.n, fh.shift);
-            /* The peak before packing: with a small shift the samples saturate below full scale. */
+            /* The peak before packing: with a small shift the samples saturate below full scale. With four antennas it is
+             * the highest of them, on the same scale, and the only thing that tells the receiver's level. */
             const uint32_t peak = (uint32_t)fh.peak >> OIPC_HOOK_SHIFT;
             if (peak > s->agc_raw_peak) s->agc_raw_peak = peak;
             if (peak >= SP2_CLIP_PEAK) __atomic_store_n(&s->last_clip_us, sp2_now_us(), __ATOMIC_RELEASE);
         }
         /* Unconditional raw-ADC peak/saturation sensing every 4th USB frame (never burst-gated). */
-        if (((s->raw_frame_ctr++) & 3u) == 0u && fh.n >= 64u) {
+        if (((s->raw_frame_ctr++) & 3u) == 0u && fh.n >= 64u && !four) {
             sp2_sample_raw_adc(s, iq, fh.n);
         }
         /* Zero-copy inline NEON SDOT squelch; four antennas: with per-burst non-clipping selection. */
@@ -1261,6 +1276,13 @@ static int sp2_check_program(const sp2_ctx_t *s, const sp2_usb_t *u, char *err, 
     for (int i = 0; i < n; i++) snprintf(line + 9 * i, sizeof(line) - 9u * (unsigned)i, " %08x", words[i]);
     fprintf(stderr, "oipc_onboard: the radio's program says:%s\n", line);
     return iqcap_radio_check_image(u->fd, u->ep_in, u->ep_out, s->hook_path, err, errlen);
+}
+
+static void sp2_one_antenna(sp2_ctx_t *s, const char *why)
+{
+    __atomic_store_n(&s->four, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->active_ant, s->one_ant, __ATOMIC_RELAXED);
+    fprintf(stderr, "oipc_onboard: no four antennas (%s): one antenna (%d) instead\n", why, s->one_ant);
 }
 
 static void *sp2_usb_feeder_thread(void *arg)
@@ -1322,10 +1344,7 @@ static void *sp2_usb_feeder_thread(void *arg)
     }
 
     /* Fixed manual gain ONLY: IQP_F_FAST_GAIN OFF and IQP_F_CP_OFFLOAD OFF. */
-    const uint32_t flags = s->stream_flags | SP2_IQP_F_KEEP;
-    const uint32_t ant_mask = s->one_ant >= 0 ? 1u << s->one_ant : 0x0fu;
-
-    int tries = 0;
+    int tries = 0, four_fails = 0;
     sp2_agc_t agc;
     sp2_agc_init(&agc, s->agc_en, s->gain_db);
     int cur_gain = agc.gain_db;
@@ -1350,7 +1369,10 @@ static void *sp2_usb_feeder_thread(void *arg)
         u->head = u->pos = u->len = 0;
         u->have = u->queued = u->out_busy = 0;
         uint32_t frames_good = 0;
-        int ok = 1;
+        int ok = 1, got = 0;
+        const int four = __atomic_load_n(&s->four, __ATOMIC_RELAXED);
+        const uint32_t flags = s->stream_flags | SP2_IQP_F_KEEP | (four ? OIPC_HOOK_F_FOUR : 0u);
+        const uint32_t ant_mask = four || s->one_ant < 0 ? OIPC_HOOK_ANT_ALL : 1u << s->one_ant;
 
         for (unsigned i = 0; i < SP2_URBS; i++) {
             if (sp2_submit_in(u, i) < 0) { ok = 0; break; }
@@ -1402,7 +1424,7 @@ static void *sp2_usb_feeder_thread(void *arg)
                     q = more;
                 }
             } else {
-                if (sp2_stream_chunk(s, u, &q, &more, fbuf, sq_rx, &frames_good) < 0) {
+                if ((got = sp2_stream_chunk(s, u, &q, &more, fbuf, sq_rx, &frames_good)) < 0) {
                     ok = 0;
                 } else {
                     q = more;
@@ -1418,6 +1440,13 @@ static void *sp2_usb_feeder_thread(void *arg)
 
         if (__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) break;
         if (frames_good > 500u) tries = 0;
+        if (four && (got == SP2_NO_FOUR || ++four_fails >= SP2_FOUR_FAILS)) {
+            /* One antenna needs no second core. It starts with all its tries. */
+            const char *why = "their stream keeps failing";
+            if (got == SP2_NO_FOUR) why = four_fails ? "the radio's second core fell silent" : "the radio's program refuses them";
+            sp2_one_antenna(s, why);
+            tries = -1;
+        }
         if (++tries > 3) {
             sp2_fatal(s, EIO, "sparrow2_sdr: USB stream failed 3 times -- restoring O4");
             break;
@@ -1609,7 +1638,16 @@ static int sp2_take_radio(sp2_ctx_t *s, const volatile sig_atomic_t *stop, char 
         return -1;
     }
     if (oipc_radio_begin(&s->radio, s->analog_dir, analog_fd, &SP2_RADIO_OPS, err, errlen) != 0) return -1;
-    if (iqcap_radio_load_unmodified(s->hook_path, stop, err, errlen) != 0) return -1;
+    iqcap_second_t second = { .path = "" };
+    if (s->four) {
+        const char *slash = strrchr(s->hook_path, '/');
+        snprintf(second.path, sizeof(second.path), "%.*s" IQCAP_OWN_SECOND_NAME,
+                 slash ? (int)(slash + 1 - s->hook_path) : 0, s->hook_path);
+    }
+    int loaded = iqcap_radio_load_unmodified(s->hook_path, s->four ? &second : NULL, stop, err, errlen);
+    if (loaded == IQCAP_LOAD_AGAIN) loaded = iqcap_radio_load_unmodified(s->hook_path, NULL, stop, err, errlen);
+    if (loaded != 0) return -1;
+    if (s->four && !second.loaded) sp2_one_antenna(s, second.why);
     oipc_heat_init(&s->heat, OIPC_SOC_MONITOR, IQCAP_THERMAL_WARN_C, IQCAP_THERMAL_CUTOFF_C, sp2_uptime_ms());
     return 0;
 }
@@ -1673,8 +1711,13 @@ static int sparrow2_open(falcon_rx_transport_t *t, falcon_rx_transport_opts_t *o
         if (nco) s->stream_flags |= SP2_IQP_F_NCO_500K;
         s->one_ant = s->forced_ant >= 0 ? s->forced_ant : SP2_ONE_ANT_DEFAULT;
         s->forced_ant = s->one_ant;
-        fprintf(stderr, "oipc_onboard: 20 MHz, antenna %d, 500 kHz shift %s, gain %d dB %s\n", s->one_ant,
-                nco ? "on" : "off", init_gain, init_agc ? "automatic" : "fixed");
+        s->four = !opts || opts->antennas != 1;
+        /* The gain control goes by the size of the samples, which says nothing with four antennas. */
+        if (s->four) s->agc_en = 0;
+        char which[16] = "s 0 to 3";
+        if (!s->four) snprintf(which, sizeof(which), " %d", s->one_ant);
+        fprintf(stderr, "oipc_onboard: 20 MHz, antenna%s, 500 kHz shift %s, gain %d dB %s\n", which,
+                nco ? "on" : "off", init_gain, s->agc_en ? "automatic" : "fixed");
     }
 #endif
     if (opts) {
@@ -1937,11 +1980,16 @@ static int sparrow2_format_stats(falcon_rx_transport_t *t, char *out, size_t cap
         p95_ms = (double)lcopy[idx] / 1000.0;
     }
 
+    char which[16];
+    snprintf(which, sizeof(which), "%d", ant);
+#ifdef __ANDROID__
+    if (__atomic_load_n(&s->four, __ATOMIC_ACQUIRE)) snprintf(which, sizeof(which), "all");
+#endif
     int n = snprintf(out, cap,
-                     "sdr: ch=%d ant=%d gain=%d agc=%d bw=%u bursts=%llu fcs_ok=%llu fcs_bad=%llu "
+                     "sdr: ch=%d ant=%s gain=%d agc=%d bw=%u bursts=%llu fcs_ok=%llu fcs_bad=%llu "
                      "usb_lost=%llu ring_drop=%llu cpu_pct=%.1f q_max=%u p95_ms=%.1f hdd_pct=%.1f "
                      "hdd_skip=%llu mrc_retry=%llu mrc_ok=%llu mrc_skip=%llu reorder_to=%llu reorder_drop=%llu frame_drop=%llu clip=%d",
-                     s->channel, ant, __atomic_load_n(&s->live_gain_db, __ATOMIC_RELAXED), s->agc_en,
+                     s->channel, which, __atomic_load_n(&s->live_gain_db, __ATOMIC_RELAXED), s->agc_en,
                      (unsigned)s->bw_code,
                      (unsigned long long)bursts,
                      (unsigned long long)fcs_ok,

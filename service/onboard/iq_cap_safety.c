@@ -70,6 +70,72 @@ int iqcap_verify_fw_words(iqcap_read_word_cb read_cb, void *ctx, char *errbuf, s
     return 0;
 }
 
+static int second_word_is(const iqcap_second_io_t *io, uint32_t addr, uint32_t want)
+{
+    uint32_t got = 0;
+    return io->read_word(addr, &got, io->ctx) == 0 && got == want;
+}
+
+int iqcap_load_second(const iqcap_second_io_t *io, const uint8_t *image, size_t n, iqcap_second_t *second)
+{
+    static const uint8_t clear[4096];
+    char *why = second->why;
+    const size_t cap = sizeof(second->why);
+    const size_t whole = (n + 3u) & ~(size_t)3u;
+    uint32_t idle = 0;
+    second->loaded = 0;
+    why[0] = '\0';
+    if (!image || n == 0u) {
+        snprintf(why, cap, "%.120s cannot be read", second->path);
+        return 0;
+    }
+    if (n < IQCAP_CP_HOOK_MIN_BYTES || n > IQCAP_CP_HOOK_MAX_BYTES) {
+        snprintf(why, cap, IQCAP_OWN_SECOND_NAME " has %zu bytes, %u to %u fit", n, IQCAP_CP_HOOK_MIN_BYTES,
+                 IQCAP_CP_HOOK_MAX_BYTES);
+        return 0;
+    }
+    /* With our own word there the second core may be running the very place the image goes to. */
+    if (io->read_word(IQCAP_CP_IDLE_PATCH_GLOB, &idle, io->ctx) != 0 || idle != IQCAP_CP_IDLE_ORIG_WORD) {
+        snprintf(why, cap, "the second core's idle loop is not DJI's: 0x%08x", idle);
+        return 0;
+    }
+    /* Not rounded up to a page, as the hook is: that would write past the free room. */
+    if (io->put(IQCAP_CP_HOOK_LOAD, image, whole, io->ctx) != 0) {
+        snprintf(why, cap, "sending " IQCAP_OWN_SECOND_NAME " failed");
+        return IQCAP_LOAD_AGAIN;
+    }
+    for (size_t i = 0; i < whole; i += 4u) {
+        uint32_t w;
+        memcpy(&w, image + i, sizeof(w));
+        if (io->stop && *io->stop) return 0;
+        if (!second_word_is(io, IQCAP_CP_HOOK_LOAD + (uint32_t)i, w)) {
+            snprintf(why, cap, IQCAP_OWN_SECOND_NAME " did not arrive whole: 0x%08x is wrong", IQCAP_CP_HOOK_LOAD + (uint32_t)i);
+            return 0;
+        }
+    }
+    /* A reset keeps memory: the page may still say that a second core of an earlier start is ready. */
+    if (io->put(IQCAP_CP_CTRL, clear, sizeof(clear), io->ctx) != 0) {
+        snprintf(why, cap, "clearing the page of both cores failed");
+        return IQCAP_LOAD_AGAIN;
+    }
+    if (!second_word_is(io, IQCAP_CP_CTRL, 0u)) {
+        snprintf(why, cap, "the page of both cores is not clear");
+        return 0;
+    }
+    if (!second_word_is(io, IQCAP_CP_IDLE_PATCH_GLOB, IQCAP_CP_IDLE_ORIG_WORD)) {
+        snprintf(why, cap, "the second core's idle loop changed");
+        return IQCAP_LOAD_AGAIN;
+    }
+    if (io->set_word(IQCAP_CP_IDLE_PATCH_GLOB, IQCAP_CP_IDLE_OURS, io->ctx) == 0 &&
+        second_word_is(io, IQCAP_CP_IDLE_PATCH_GLOB, IQCAP_CP_IDLE_OURS)) {
+        second->loaded = 1;
+        return 0;
+    }
+    snprintf(why, cap, "the second core's idle loop did not take its word");
+    return io->set_word(IQCAP_CP_IDLE_PATCH_GLOB, IQCAP_CP_IDLE_ORIG_WORD, io->ctx) == 0 &&
+           second_word_is(io, IQCAP_CP_IDLE_PATCH_GLOB, IQCAP_CP_IDLE_ORIG_WORD) ? 0 : IQCAP_LOAD_AGAIN;
+}
+
 uint32_t iqcap_clamp_dur_ms(long req_ms)
 {
     if (req_ms <= 0) return IQCAP_DUR_DEFAULT_MS;

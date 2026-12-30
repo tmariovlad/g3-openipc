@@ -22,7 +22,7 @@ FIQ1_FLAGS_SYNTH_HT10 = 0x03
 ONBOARD_FREQ_MHZ = 5745
 
 
-def run_expect_fail(bin_path: Path, extra: list[str]) -> None:
+def run_expect_fail(bin_path: Path, extra: list[str], says: str = "") -> None:
     base = [
         str(bin_path),
         "--channel-id",
@@ -36,9 +36,9 @@ def run_expect_fail(bin_path: Path, extra: list[str]) -> None:
         stderr=subprocess.PIPE,
         timeout=30,
     )
-    if proc.returncode == 2:
-        return
     err = proc.stderr.decode(errors="replace")
+    if proc.returncode == 2 and says in err:
+        return
     raise AssertionError(
         f"expected exit 2 for {' '.join(extra)} got {proc.returncode}: {err.strip()}"
     )
@@ -103,6 +103,9 @@ def main(argv: list[str] | None = None) -> int:
             run_expect_fail(args.onboard_bin, ["--wifi-channel", "149", "--width", width, "--iq-file", str(iq)])
         for ch in ("36", "93", "194", "200"):
             run_expect_fail(args.onboard_bin, ["--wifi-channel", ch, "--width", "10", "--iq-file", str(iq)])
+        for antennas in ("0", "2", "3", "44", "1x", ""):
+            run_expect_fail(args.onboard_bin, ["--wifi-channel", "149", "--width", "20", "--antennas", antennas, "--iq-file", str(iq)],
+                            says="--antennas is 1 or 4")
         # Band-4 in-range channel must be accepted and passed through transport config.
         smoke = run_onboard(args.onboard_bin, wifi_ch=169, iq=iq, port=19001)
         if smoke.returncode != 0:

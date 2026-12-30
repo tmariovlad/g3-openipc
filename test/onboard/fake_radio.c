@@ -18,6 +18,12 @@
  *                          of the file are the top 8 of the radio's 12 bits, which is a shift of 4; a smaller one sends
  *                          more of the low bits and saturates earlier, a larger one loses bits
  *   OIPC_FAKE_RADIO_LEVEL  one-antenna streams: the peak that a frame's header names (default: the samples' own)
+ *   OIPC_FAKE_RADIO_SECOND what goes wrong while the second core's program is loaded, see the calls of second_fault()
+ *   OIPC_FAKE_RADIO_SECOND_FLIP the byte of that program that arrived wrong (default: none)
+ *   OIPC_FAKE_RADIO_IDLE   the word of the second core's idle loop once DJI's firmware is loaded (default: DJI's), and
+ *   OIPC_FAKE_RADIO_IDLE_THEN the same after the check of the firmware's words (default: no change)
+ *   OIPC_FAKE_RADIO_FOUR   what goes wrong with streams of four antennas: refused, unflagged, or silent: the second core
+ *                          stops in the middle of one and never answers again
  *   OIPC_FAKE_RADIO_FRAMES the lengths of the frames, checksum included, that the decoder finds where there is one, e.g.
  *                          "300 60": a burst of several without a capture of it. The real one decides when it is found
  *   OIPC_FAKE_RADIO_EVERY  only in every so many packets, by their sequence number; the others vanish (default 1)
@@ -34,6 +40,7 @@
 #include <fcntl.h>
 #include <linux/usbdevice_fs.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -78,6 +85,7 @@ static job_t g_jobs[MAX_JOBS];
 static unsigned g_jobs_n, g_part;
 static uint32_t g_frame, g_streams;
 static uint64_t g_frames_sent;
+static int g_second_runs;           /* the second core runs our program */
 static uint16_t g_seq;
 
 static long env_num(const char *name, long fallback)
@@ -121,7 +129,16 @@ static uint32_t asked_fmt(const req_t *q) { return (q->a[3] & F_IQ88) == F_IQ88 
 /* The program of the 20 MHz stream counts more than the Analog mod's. */
 static unsigned stats_bytes(uint32_t fmt) { return fmt == FMT_IQ88 ? 96u : 56u; }
 
-/* This mod's program has one kind of stream, from one antenna, and answers any other request with zeros. */
+static int combined(const req_t *q) { return asked_fmt(q) == FMT_IQ88 && (q->a[3] & OIPC_HOOK_F_FOUR); }
+
+static int four_fault(const char *name)
+{
+    const char *v = getenv("OIPC_FAKE_RADIO_FOUR");
+    return v && strcmp(v, name) == 0;
+}
+
+/* This mod's program has one kind of stream, from one antenna or from all four with the second core's help, and answers any
+ * other request with zeros. */
 static int refused(const job_t *j)
 {
     const uint32_t may = OIPC_HOOK_F_CACHED | OIPC_HOOK_F_HOLD | OIPC_HOOK_F_NCO_500K | OIPC_HOOK_F_WIDE_RF |
@@ -129,6 +146,10 @@ static int refused(const job_t *j)
     const uint32_t ant = j->q.a[1];
     if (fault(j, "refused")) return 1;
     if ((uint32_t)env_num("OIPC_FAKE_RADIO_PING", 0) != OIPC_HOOK_PROTO) return 0;
+    if (combined(&j->q)) {
+        return !g_second_runs || four_fault("refused") || !(j->q.a[3] & OIPC_HOOK_F_CACHED) || ant != OIPC_HOOK_ANT_ALL ||
+               (j->q.a[3] & ~(may | OIPC_HOOK_F_FOUR)) != OIPC_HOOK_F_STREAM || j->q.a[2] != OIPC_HOOK_FRAME_SAMPLES;
+    }
     return (j->q.a[3] & ~may) != OIPC_HOOK_F_STREAM || ant == 0u || ant > 0x0fu || (ant & (ant - 1u)) != 0u ||
            j->q.a[2] != OIPC_HOOK_FRAME_SAMPLES;
 }
@@ -141,6 +162,7 @@ static unsigned make_answer(const job_t *j, uint8_t *out)
     /* Our program says when it carried on with the stream before; the Analog mod's does not. */
     const uint32_t resumed = fmt == FMT_IQ88 && (j->q.a[3] & 2u) ? 1u << 24 : 0u;
     rsp_t r = { HOOK_MAGIC, CMD_STREAM, j->q.a[2] | fmt << 16 | resumed, j->q.a[0] * fbytes + stats_bytes(asked_fmt(&j->q)) };
+    if (combined(&j->q) && !four_fault("unflagged")) r.status |= OIPC_HOOK_STATUS_FOUR;
     if (refused(j)) r.status = r.len = 0;
     if (fault(j, "length")) r.len -= 64u;
     memcpy(out, &r, sizeof(r));
@@ -217,6 +239,8 @@ static unsigned next_transfer(uint8_t *out)
         ended = refused(j);
     } else if (g_part == PART_FRAMES) {
         if (fault(j, "stall") && g_frame == 3u) return 0;
+        if (combined(&j->q) && (j->q.a[3] & OIPC_HOOK_F_CONTINUE) && four_fault("silent")) g_second_runs = 0;
+        if (combined(&j->q) && !g_second_runs) return 0;
         const long us = env_num("OIPC_FAKE_RADIO_US", 200);
         struct timespec t = { us / 1000000, (us % 1000000) * 1000 };
         nanosleep(&t, NULL);
@@ -414,12 +438,74 @@ int __wrap_iqcap_radio_open_hooked(int *ep_in, int *ep_out, const volatile sig_a
     return g_fd;
 }
 
-int __wrap_iqcap_radio_load_unmodified(const char *hook_path, const volatile sig_atomic_t *stop, char *errbuf,
-                                       size_t errlen)
+/* ---- the second core's memory, as the boot loader reaches it ---- */
+
+static uint8_t g_second[0x2000], g_page[4096];  /* the room for its program and some more, and the page both cores share */
+static uint32_t g_idle;
+
+static int second_fault(const char *name)
 {
-    (void)stop;
-    (void)errbuf;
-    (void)errlen;
+    const char *v = getenv("OIPC_FAKE_RADIO_SECOND");
+    return v && strcmp(v, name) == 0;
+}
+
+static uint8_t *second_at(uint32_t addr, size_t n)
+{
+    if (addr >= IQCAP_CP_HOOK_LOAD && addr - IQCAP_CP_HOOK_LOAD + n <= sizeof(g_second)) return g_second + (addr - IQCAP_CP_HOOK_LOAD);
+    if (addr >= IQCAP_CP_CTRL && addr - IQCAP_CP_CTRL + n <= sizeof(g_page)) return g_page + (addr - IQCAP_CP_CTRL);
+    if (addr == IQCAP_CP_IDLE_PATCH_GLOB && n == 4u) return (uint8_t *)&g_idle;
+    abort();
+}
+
+static int second_read(uint32_t addr, uint32_t *out, void *ctx)
+{
+    (void)ctx;
+    memcpy(out, second_at(addr, 4), 4);
+    return 0;
+}
+
+static int second_set(uint32_t addr, uint32_t v, void *ctx)
+{
+    (void)ctx;
+    uint8_t *at = second_at(addr, 4);
+    if (second_fault("killed")) {
+        note("killed with the idle word 0x%08x", g_idle);
+        raise(SIGKILL);
+    }
+    note("second set 0x%08x 0x%08x", addr, v);
+    if (second_fault("idle kept") && v == IQCAP_CP_IDLE_OURS) return 0;
+    if (second_fault("idle lost")) v = 0xffffffffu;
+    memcpy(at, &v, 4);
+    return 0;
+}
+
+static int second_put(uint32_t at, const uint8_t *b, size_t n, void *ctx)
+{
+    (void)ctx;
+    note("second put 0x%08x %zu", at, n);
+    const int page = at == IQCAP_CP_CTRL;
+    if (second_fault(page ? "no page" : "no transfer")) return -1;
+    if (page && second_fault("page kept")) return 0;
+    memcpy(second_at(at, n), b, n);
+    const long flip = env_num("OIPC_FAKE_RADIO_SECOND_FLIP", -1);
+    if (!page && flip >= 0) g_second[flip] ^= 0x10u;
+    return 0;
+}
+
+/* The words that the loader's check of the firmware looks at: DJI's, and the second core's idle loop as it is. */
+static int firmware_word(uint32_t addr, uint32_t *out, void *ctx)
+{
+    (void)ctx;
+    for (size_t i = 0; i < IQCAP_GUARD_COUNT; i++) {
+        if (g_iqcap_fw_guards[i].addr == addr) *out = g_iqcap_fw_guards[i].expected;
+    }
+    if (addr == IQCAP_CP_IDLE_PATCH_GLOB) *out = g_idle;
+    return 0;
+}
+
+int __wrap_iqcap_radio_load_unmodified(const char *hook_path, iqcap_second_t *second, const volatile sig_atomic_t *stop,
+                                       char *errbuf, size_t errlen)
+{
     note("load %s", hook_path);
     FILE *f = fopen(hook_path, "rb");
     if (!f) abort();
@@ -427,7 +513,32 @@ int __wrap_iqcap_radio_load_unmodified(const char *hook_path, const volatile sig
     fclose(f);
     const long flip = env_num("OIPC_FAKE_RADIO_FLIP", -1);
     if (flip >= 0) g_program[flip] ^= 0x10u;
-    return 0;
+
+    /* A reset does not clear memory: a program from an earlier start, and a page that says it runs. */
+    memset(g_second, 0xa5, sizeof(g_second));
+    memset(g_page, 0x5a, sizeof(g_page));
+    memcpy(g_page, "CRDY", 4);
+    g_second_runs = 0;
+    g_idle = (uint32_t)env_num("OIPC_FAKE_RADIO_IDLE", (long)IQCAP_CP_IDLE_ORIG_WORD);
+    if (iqcap_verify_fw_words(firmware_word, NULL, errbuf, errlen) != 0) return -1;
+    if (!second) return 0;
+    g_idle = (uint32_t)env_num("OIPC_FAKE_RADIO_IDLE_THEN", (long)g_idle);
+
+    static uint8_t image[0x10004];
+    size_t n = 0;
+    if ((f = fopen(second->path, "rb"))) {
+        n = fread(image, 1, 0x10000u, f);
+        fclose(f);
+    }
+    const iqcap_second_io_t io = { second_read, second_set, second_put, stop, NULL };
+    const int r = iqcap_load_second(&io, f ? image : NULL, n, second);
+    if (g_idle == IQCAP_CP_IDLE_OURS) {
+        int clean = n <= sizeof(g_second) && memcmp(g_second, image, n) == 0;
+        for (size_t i = 0; i < sizeof(g_page); i++) clean = clean && g_page[i] == 0u;
+        note(clean ? "second core runs" : "second core runs GARBAGE");
+        g_second_runs = clean;
+    }
+    return r;
 }
 
 int __wrap_iqcap_gfsk_quiet(void) { return 0; }

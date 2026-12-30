@@ -21,6 +21,7 @@ extern "C" {
 
 #define IQCAP_HOOK_DEFAULT_PATH  "/vendor/tinkerglass/current/mods/analog/assets/radio_hook.bin"
 #define IQCAP_OWN_HOOK_NAME      "openipc_radio_hook.bin"
+#define IQCAP_OWN_SECOND_NAME    "openipc_radio_cp.bin"     /* next to it: the program for the radio's second core */
 #define IQCAP_OWN_HOOK_DEFAULT_PATH "/vendor/tinkerglass/current/mods/openipc/assets/" IQCAP_OWN_HOOK_NAME
 #define IQCAP_ANALOG_DEFAULT_DIR "/data/tinkerglass/data/analog"
 #define IQCAP_FILES_FLYING       "flying"
@@ -93,6 +94,30 @@ typedef int (*iqcap_read_word_cb)(uint32_t addr, uint32_t *out_val, void *ctx);
  * Returns 0 iff every word matches; returns -1 and writes mismatch detail into errbuf on failure. */
 int iqcap_verify_fw_words(iqcap_read_word_cb read_cb, void *ctx, char *errbuf, size_t errlen);
 
+/* The program for the second core, which four antennas at 20 MHz need. */
+typedef struct {
+    char path[512];
+    int  loaded;            /* out: the second core will run it */
+    char why[160];          /* out: if not, why */
+} iqcap_second_t;
+
+/* The boot loader's reach into the radio's memory: 0, or -1. put() copies n bytes, a multiple of 4, to at. */
+typedef struct {
+    iqcap_read_word_cb read_word;
+    int (*set_word)(uint32_t addr, uint32_t v, void *ctx);
+    int (*put)(uint32_t at, const uint8_t *b, size_t n, void *ctx);
+    const volatile sig_atomic_t *stop;
+    void *ctx;
+} iqcap_second_io_t;
+
+#define IQCAP_LOAD_AGAIN 1
+/* Puts it where the second core will find it, after the firmware's words were verified and before any core is started. The
+ * core runs it only through its idle loop's word, so that is written last, once the whole image was read back and
+ * the shared page is clear, and only over DJI's word. image has n bytes and 3 more, or is NULL.
+ * 0: `loaded` says whether four antennas are possible; if not, DJI's idle loop is in place and the radio can start.
+ * IQCAP_LOAD_AGAIN: the boot loader or the idle word is in doubt. Do not start the radio: load it again without this. */
+int iqcap_load_second(const iqcap_second_io_t *io, const uint8_t *image, size_t n, iqcap_second_t *second);
+
 uint32_t iqcap_clamp_dur_ms(long req_ms);
 int      iqcap_clamp_gain_db(int req_db);
 uint64_t iqcap_needed_bytes(uint32_t dur_ms);
@@ -132,7 +157,8 @@ int    iqcap_gfsk_quiet(void);
 /* The two halves of a restore, for oipc_radio_ops. */
 int    iqcap_radio_put_back(void *ctx, int attempt);
 int    iqcap_radio_is_back(void *ctx);
-int    iqcap_radio_load_unmodified(const char *hook_path, const volatile sig_atomic_t *stop,
+/* second: the second core's program too, or NULL. 0, -1, or IQCAP_LOAD_AGAIN: call it again with NULL there. */
+int    iqcap_radio_load_unmodified(const char *hook_path, iqcap_second_t *second, const volatile sig_atomic_t *stop,
                                    char *errbuf, size_t errlen);
 int    iqcap_radio_open_hooked(int *ep_in, int *ep_out, const volatile sig_atomic_t *stop);
 /* What the program in the radio answers to a PING: its protocol number, and `cap` words about its state at most.

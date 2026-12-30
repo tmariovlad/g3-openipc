@@ -32,9 +32,15 @@ F_KEEP = 0x4
 F_NCO_500K = 0x20000000
 # One antenna, 30.72 MS/s, 8 + 8 bits, wide filters, the O4 search held.
 FLAGS_20 = 0x10200529
+F_FOUR = 0x80
 SAMPLES_20 = 15864
 GAIN_20 = 20
 OWN_HOOK_BYTES = 6107
+# The radio's second core, from fw/hook/g3_fw.h: its program, the page it shares, the word of its idle loop, and that word
+# as DJI has it and as a jump to the program.
+SECOND_AT, SECOND_ROOM, SECOND_PAGE, IDLE_AT = 0x7006E500, 0x1B00, 0x611FF000, 0x70004118
+IDLE_STOCK, IDLE_OURS = 0xE7FDBF30, 0xB9F2F06A
+SECOND_BYTES = 2227
 WRXFWD_BYTES = 17
 
 
@@ -49,7 +55,7 @@ def stream_request(frames: int, antennas: int, samples: int, flags: int) -> str:
 class Run:
     """One start of the program in a tree of its own, laid out as on the goggles."""
 
-    def __init__(self, binary: Path, tmp: str, width: int, **env: object) -> None:
+    def __init__(self, binary: Path, tmp: str, width: int, *, antennas: int | None = 1, **env: object) -> None:
         self.root = Path(tempfile.mkdtemp(dir=tmp))
         self.log_path = self.root / "radio.log"
         self.mods = self.root / "mods"
@@ -62,6 +68,8 @@ class Run:
         self.own_hook = self.mods / "openipc/assets/openipc_radio_hook.bin"
         self.own_hook.parent.mkdir(parents=True)
         self.own_hook.write_bytes(bytes(i * 7 % 251 for i in range(OWN_HOOK_BYTES)))
+        self.second = self.mods / "openipc/assets/openipc_radio_cp.bin"
+        self.second.write_bytes(bytes(i * 11 % 253 for i in range(SECOND_BYTES)))
         self.analog = self.root / "analog"
         self.analog.mkdir()
         run = self.root / "run"
@@ -69,6 +77,7 @@ class Run:
         (run / "analog").mkdir()
         (run / "analog/status").write_text(f"pid={os.getpid()}\n")
         self.width = width
+        self.antennas = antennas
         if width == 20:
             env.setdefault("ping", HOOK_PROTO)
         self.env = dict(os.environ, FALCON_ANALOG_DIR=str(self.analog), TG_RUN_ROOT=str(run),
@@ -79,9 +88,10 @@ class Run:
         self.err = ""
 
     def start(self) -> "Run":
+        more = [] if self.antennas is None else ["--antennas", str(self.antennas)]
         self.proc = subprocess.Popen(
             [str(self.bin), "--channel-id", "00000000", "--wifi-channel", "149", "--width", str(self.width),
-             "--udp-port", str(self.port)], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+             "--udp-port", str(self.port), *more], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         return self
 
     def log(self) -> list[str]:
@@ -216,6 +226,191 @@ def requests_20(antenna: int = 2, nco: bool = False) -> tuple[str, str, str]:
 
 def loaded_20(run: Run) -> list[str]:
     return [f"load {run.own_hook}", "open", f"bulk {PING}"]
+
+
+def requests_four() -> tuple[str, str, str]:
+    flags = FLAGS_20 | F_FOUR
+    return (stream_request(48, 15, SAMPLES_20, flags | F_KEEP),
+            stream_request(48, 15, SAMPLES_20, flags | F_KEEP | F_CONTINUE),
+            stream_request(1, 15, SAMPLES_20, flags | F_CONTINUE))
+
+
+PUT_IMAGE = f"second put 0x{SECOND_AT:08x} {(SECOND_BYTES + 3) & ~3}"
+PUT_PAGE = f"second put 0x{SECOND_PAGE:08x} 4096"
+SET_OURS = f"second set 0x{IDLE_AT:08x} 0x{IDLE_OURS:08x}"
+SET_STOCK = f"second set 0x{IDLE_AT:08x} 0x{IDLE_STOCK:08x}"
+SECOND_LOADED = [PUT_IMAGE, PUT_PAGE, SET_OURS, "second core runs"]
+ONE_INSTEAD = "one antenna (2) instead"
+
+
+def loaded_four(run: Run) -> list[str]:
+    load, *rest = loaded_20(run)
+    return [load, *SECOND_LOADED, *rest]
+
+
+def test_four_requests(binary: Path, tmp: str) -> None:
+    """All four antennas, asked for or by default: the second core's program first, its idle loop's word last."""
+    for antennas in (4, None):
+        run = Run(binary, tmp, 20, antennas=antennas).start()
+        run.wait_outs(8)
+        assert run.end(stop=True) == 0, run.err
+        check_requests(run.outs(), *requests_four())
+        assert steps(run) == loaded_four(run) + tuned(GAIN_20) + ["put back 0"], steps(run)
+        assert "ant=all " in run.err and "instead" not in run.err and run.stat("agc") == 0, run.err
+
+
+def test_four_not_at_10(binary: Path, tmp: str) -> None:
+    """At 10 MHz the Analog mod's program sends four antennas by itself: nothing there changes."""
+    for antennas in (1, 4, None):
+        run = Run(binary, tmp, 10, antennas=antennas).start()
+        run.wait_outs(4)
+        assert run.end(stop=True) == 0, run.err
+        check_requests(run.outs(), FIRST_10, MORE_10, LAST_10)
+        assert steps(run) == [f"load {run.analog_hook}", "open", *tuned(-5), "put back 0"], steps(run)
+
+
+def check_one_instead(run: Run, loading: list[str], why: str) -> None:
+    """The start goes on with one antenna, says why once, and asks for four only if the second core is ready."""
+    run.start().wait_outs(6)
+    assert run.end(stop=True) == 0, run.err
+    check_requests(run.outs(), *requests_20())
+    assert steps(run) == loading + ["open", f"bulk {PING}", *tuned(GAIN_20), "put back 0"], steps(run)
+    said = [line for line in run.err.splitlines() if ONE_INSTEAD in line]
+    assert len(said) == 1 and why in said[0], run.err
+    assert run.stat("ant") == 2, run.err
+
+
+def test_four_image_refused(binary: Path, tmp: str) -> None:
+    """An image that is missing or does not fit is not sent at all; one that arrived wrong anywhere is never started."""
+    for size, why in ((None, "cannot be read"), (SECOND_ROOM + 1, "6913 bytes"), (0x9000, "36864 bytes"), (511, "511 bytes")):
+        run = Run(binary, tmp, 20, antennas=4)
+        if size is None:
+            run.second.unlink()
+        else:
+            run.second.write_bytes(bytes(size))
+        check_one_instead(run, [f"load {run.own_hook}"], why)
+    for at in (0, 1111, SECOND_BYTES - 1):
+        run = Run(binary, tmp, 20, antennas=4, second_flip=at)
+        check_one_instead(run, [f"load {run.own_hook}", PUT_IMAGE], f"0x{SECOND_AT + (at & ~3):08x}")
+
+
+def test_four_largest_image(binary: Path, tmp: str) -> None:
+    run = Run(binary, tmp, 20, antennas=4)
+    run.second.write_bytes(bytes(i * 11 % 253 for i in range(SECOND_ROOM)))
+    run.start().wait_outs(4)
+    assert run.end(stop=True) == 0, run.err
+    assert steps(run)[1:3] == [f"second put 0x{SECOND_AT:08x} {SECOND_ROOM}", PUT_PAGE], steps(run)
+    check_requests(run.outs(), *requests_four())
+
+
+def test_four_idle_word(binary: Path, tmp: str) -> None:
+    """Another word in the second core's idle loop: unknown firmware, or a program of ours that may be running there."""
+    for word in (0x12345678, IDLE_OURS):
+        run = Run(binary, tmp, 20, antennas=4, idle_then=word)
+        if word == IDLE_OURS:
+            run.start().wait_outs(4)
+            assert run.end(stop=True) == 0, run.err
+            assert not [line for line in run.log() if line.startswith(("second put", "second set"))], run.log()
+            check_requests(run.outs(), *requests_20())
+        else:
+            check_one_instead(run, [f"load {run.own_hook}"], f"0x{word:08x}")
+        # Where the check of all the firmware's words sees it, nothing at all is written, for one antenna neither.
+        for antennas in (1, 4):
+            run = Run(binary, tmp, 20, antennas=antennas, idle=word)
+            assert run.start().end() == 1
+            assert f"CP IDLE_PATCH (0x{IDLE_AT:08x}): got 0x{word:08x}" in run.err, run.err
+            assert run.log() == [f"load {run.own_hook}", "put back 0"], run.log()
+
+
+def test_four_half_loaded(binary: Path, tmp: str) -> None:
+    """What cannot leave the second core in doubt goes on with one antenna; what can, loads the radio again without it."""
+    load = lambda run: f"load {run.own_hook}"
+    run = Run(binary, tmp, 20, antennas=4, second="page kept")
+    check_one_instead(run, [load(run), PUT_IMAGE, PUT_PAGE], "page")
+    run = Run(binary, tmp, 20, antennas=4, second="idle kept")
+    check_one_instead(run, [load(run), PUT_IMAGE, PUT_PAGE, SET_OURS, SET_STOCK], "idle")
+    for fault, before in (("no transfer", [PUT_IMAGE]), ("no page", [PUT_IMAGE, PUT_PAGE]),
+                          ("idle lost", [PUT_IMAGE, PUT_PAGE, SET_OURS, SET_STOCK])):
+        run = Run(binary, tmp, 20, antennas=4, second=fault)
+        check_one_instead(run, [load(run), *before, load(run)], "")
+
+
+def test_four_killed_half_way(binary: Path, tmp: str) -> None:
+    """Killed with the image in the radio and the idle word not written: the second core is as DJI left it, and the
+    guardian puts the radio back."""
+    run = Run(binary, tmp, 20, antennas=4, second="killed").start()
+    assert run.end() == -signal.SIGKILL, run.err
+    assert run.log() == [f"load {run.own_hook}", PUT_IMAGE, PUT_PAGE, f"killed with the idle word 0x{IDLE_STOCK:08x}",
+                         "put back 0"], run.log()
+
+
+def test_four_second_start(binary: Path, tmp: str) -> None:
+    """The next start in the same tree resets the radio and loads all of it anew, over what the one before left."""
+    run = Run(binary, tmp, 20, antennas=4)
+    for _ in range(2):
+        run.start().wait_outs(len(run.outs()) + 4)
+        assert run.end(stop=True) == 0, run.err
+    assert steps(run) == 2 * (loaded_four(run) + tuned(GAIN_20) + ["put back 0"]), steps(run)
+
+
+def starts(run: Run) -> list[str]:
+    """The requests that begin a stream."""
+    return [o for o in run.outs() if len(o) == 48 and not int.from_bytes(bytes.fromhex(o[40:]), "little") & F_CONTINUE]
+
+
+def test_four_stream_lost(binary: Path, tmp: str) -> None:
+    """The radio's program refuses four antennas, its second core falls silent, or their stream keeps failing: one line in
+    the log, and one antenna from then on."""
+    four, one = requests_four()[0], requests_20()[0]
+    for env, asked, why in (({"four": "refused"}, 1, "refuses them"), ({"four": "silent"}, 2, "second core fell silent"),
+                            ({"four": "unflagged"}, 3, "keeps failing"), ({"fault": "magic", "faulty": 3}, 3, "keeps failing"),
+                            ({"fault": "stall", "faulty": 3}, 3, "keeps failing")):
+        run = Run(binary, tmp, 20, antennas=4, **env).start()
+        end = time.monotonic() + 20
+        while one not in run.outs() and time.monotonic() < end:
+            time.sleep(0.05)
+        run.wait_outs(len(run.outs()) + 6)
+        assert run.end(stop=True) == 0, run.err
+        assert starts(run) == [four] * asked + [one], (env, starts(run), run.err)
+        said = [line for line in run.err.splitlines() if ONE_INSTEAD in line]
+        assert len(said) == 1 and why in said[0], (env, run.err)
+        assert run.outs()[-2:] == list(requests_20()[1:]) and run.stat("ant") == 2, (env, run.err)
+        assert steps(run) == loaded_four(run) + tuned(GAIN_20) + ["put back 0"], (env, steps(run))
+
+
+def test_four_recovers(binary: Path, tmp: str) -> None:
+    """A failure or two that pass leave all four antennas."""
+    run = Run(binary, tmp, 20, antennas=4, fault="magic", faulty=2).start()
+    run.wait_outs(12)
+    assert run.end(stop=True) == 0, run.err
+    assert starts(run) == [requests_four()[0]] * 3 and "instead" not in run.err, (starts(run), run.err)
+
+
+def test_four_then_nothing(binary: Path, tmp: str) -> None:
+    """One antenna gets its own tries after four failed; then the radio goes back."""
+    run = Run(binary, tmp, 20, antennas=4, fault="magic")
+    assert run.start().end() == 1, run.err
+    assert starts(run) == [requests_four()[0]] * 3 + [requests_20()[0]] * 4, starts(run)
+    assert "USB stream failed 3 times" in run.err and steps(run)[-1] == "put back 0", run.err
+
+
+def test_four_level(binary: Path, tmp: str) -> None:
+    """The size of a sample says nothing with four antennas: the header's peak alone tells that a receiver clips, and the
+    gain control, which goes by the samples, stays off."""
+    for peak, level in ((127, 1280), (80, 2047)):
+        run = Run(binary, tmp, 20, antennas=4, peak=peak, level=level, us=100)
+        run.env["FALCON_SDR_AGC"] = "1"
+        run.start().wait_outs(40)
+        time.sleep(1.0)
+        assert run.end(stop=True) == 0, run.err
+        check_requests(run.outs(), *requests_four())
+        said = run.err.count("the signal clips at a gain of 20 dB, set FALCON_GAIN_DB lower")
+        assert said == (1 if level == 2047 else 0) and run.stat("clip") == said, (level, run.err)
+
+
+def test_four_decodes(binary: Path, tmp: str) -> None:
+    run = Run(binary, tmp, 20, antennas=4, iq=capture("mcs2.one"), us=1500)
+    assert decoded(run) == PACKETS and "ant=all " in run.err, run.err
 
 
 def test_20_requests(binary: Path, tmp: str) -> None:

@@ -47,6 +47,7 @@ typedef struct {
     int agc_set;           /* sparrow2_sdr: 1 if agc_en explicitly provided */
     int ant_sel;           /* sparrow2_sdr: -1 = auto, 0..3 = manual antenna lock */
     int ant_set;           /* sparrow2_sdr: 1 if ant_sel explicitly provided */
+    int antennas;          /* sparrow2_sdr at 20 MHz: 1 = one antenna, else all four combined in the radio */
     oipc_onboard_frame_cb onboard_frame_cb;   /* optional; serial in-order with read() */
     void *onboard_frame_user;                 /* user pointer for onboard_frame_cb */
     const volatile sig_atomic_t *stop;        /* optional; non-zero ends a running open() */

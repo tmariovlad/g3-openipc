@@ -84,8 +84,9 @@ static void usage(const char *prog)
     const char *name = (prog != NULL && prog[0] != '\0') ? prog : "oipc_onboard";
     fprintf(stderr,
             "usage: %s --channel-id HEX --wifi-channel N --width 10|20 --udp-port PORT\n"
-            "       [--iq-file PATH]\n"
-            "  wifi-channel must map to Sparrow2 Band-4 (5470..5969 MHz, e.g. channels 94..193).\n",
+            "       [--antennas 1|4] [--iq-file PATH]\n"
+            "  wifi-channel must map to Sparrow2 Band-4 (5470..5969 MHz, e.g. channels 94..193).\n"
+            "  antennas: how many receive at 20 MHz, 4 without this. At 10 MHz it is always all four.\n",
             name);
 }
 
@@ -96,6 +97,7 @@ int main(int argc, char **argv)
     const char *width_str = NULL;
     const char *port_str = NULL;
     const char *iq_file = NULL;
+    const char *antennas_str = "4";
     uint32_t channel_id = 0;
     int wifi_channel = 0;
     int width_mhz = 10;
@@ -119,6 +121,8 @@ int main(int argc, char **argv)
             width_str = argv[++i];
         } else if (strcmp(argv[i], "--udp-port") == 0 && i + 1 < argc) {
             port_str = argv[++i];
+        } else if (strcmp(argv[i], "--antennas") == 0 && i + 1 < argc) {
+            antennas_str = argv[++i];
         } else if (strcmp(argv[i], "--iq-file") == 0 && i + 1 < argc) {
             iq_file = argv[++i];
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
@@ -147,6 +151,10 @@ int main(int argc, char **argv)
     }
     if (strcmp(width_str, "10") != 0 && strcmp(width_str, "20") != 0) {
         fprintf(stderr, "oipc_onboard: onboard radio is 10 or 20 MHz only (--width %s)\n", width_str);
+        return 2;
+    }
+    if (strcmp(antennas_str, "1") != 0 && strcmp(antennas_str, "4") != 0) {
+        fprintf(stderr, "oipc_onboard: --antennas is 1 or 4, not %s\n", antennas_str);
         return 2;
     }
     if (width_mhz == 20 && !OIPC_ONBOARD_20MHZ) {
@@ -182,6 +190,7 @@ int main(int argc, char **argv)
     opts.source = iq_file;
     opts.channel = wifi_channel;
     opts.bw_mhz = width_mhz;
+    opts.antennas = atoi(antennas_str);
     opts.onboard_frame_cb = on_frame;
     opts.onboard_frame_user = &run;
     opts.stop = &g_stop;
