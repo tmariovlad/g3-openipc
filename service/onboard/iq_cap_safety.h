@@ -117,7 +117,7 @@ typedef struct {
 #define IQCAP_UNTOUCHED  2
 /* Puts it where the second core will find it, after the firmware's words were verified and before any core is started. The
  * core runs it only through its idle loop's word, so that is written last, once the whole image was read back and
- * the shared page is clear, and only over DJI's word. image has n bytes and 3 more, or is NULL.
+ * the shared page does not say ready, and only over DJI's word. image has n bytes and 3 more, or is NULL.
  * 0: `loaded` says whether four antennas are possible; if not, DJI's idle loop is in place and the radio can start.
  * IQCAP_LOAD_AGAIN: the boot loader or the idle word is in doubt. Do not start the radio: load it again without this. */
 int iqcap_load_second(const iqcap_second_io_t *io, const uint8_t *image, size_t n, iqcap_second_t *second);

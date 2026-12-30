@@ -478,7 +478,8 @@ int __wrap_iqcap_radio_open_hooked(int *ep_in, int *ep_out, const volatile sig_a
 
 /* ---- the second core's memory, as the boot loader reaches it ---- */
 
-static uint8_t g_second[0x2000], g_page[4096];  /* the room for its program and some more, and the page both cores share */
+static uint8_t g_second[0x2000];    /* the room for its program and some more */
+static uint32_t g_ready;            /* the first word of the page both cores share: the only one that may be written */
 static uint32_t g_idle;
 
 static int second_fault(const char *name)
@@ -490,15 +491,19 @@ static int second_fault(const char *name)
 static uint8_t *second_at(uint32_t addr, size_t n)
 {
     if (addr >= IQCAP_CP_HOOK_LOAD && addr - IQCAP_CP_HOOK_LOAD + n <= sizeof(g_second)) return g_second + (addr - IQCAP_CP_HOOK_LOAD);
-    if (addr >= IQCAP_CP_CTRL && addr - IQCAP_CP_CTRL + n <= sizeof(g_page)) return g_page + (addr - IQCAP_CP_CTRL);
+    if (addr == IQCAP_CP_CTRL && n == 4u) return (uint8_t *)&g_ready;
     if (addr == IQCAP_CP_IDLE_PATCH_GLOB && n == 4u) return (uint8_t *)&g_idle;
     abort();
 }
 
 static int second_read(uint32_t addr, uint32_t *out, void *ctx)
 {
+    static unsigned reads;
     (void)ctx;
     memcpy(out, second_at(addr, 4), 4);
+    if (!second_fault("hiccups") || reads++ % 2u) return 0;
+    if (reads % 4u == 1u) return -1;
+    *out ^= 0x100u;
     return 0;
 }
 
@@ -506,13 +511,16 @@ static int second_set(uint32_t addr, uint32_t v, void *ctx)
 {
     (void)ctx;
     uint8_t *at = second_at(addr, 4);
-    if (second_fault("killed")) {
+    const int page = addr == IQCAP_CP_CTRL;
+    if (!page && second_fault("killed")) {
         note("killed with the idle word 0x%08x", g_idle);
         raise(SIGKILL);
     }
     note("second set 0x%08x 0x%08x", addr, v);
+    if (page && second_fault("no page")) return -1;
+    if (page && second_fault("page kept")) return 0;
     if (second_fault("idle kept") && v == IQCAP_CP_IDLE_OURS) return 0;
-    if (second_fault("idle lost")) v = 0xffffffffu;
+    if (!page && second_fault("idle lost")) v = 0xffffffffu;
     memcpy(at, &v, 4);
     return 0;
 }
@@ -521,12 +529,10 @@ static int second_put(uint32_t at, const uint8_t *b, size_t n, void *ctx)
 {
     (void)ctx;
     note("second put 0x%08x %zu", at, n);
-    const int page = at == IQCAP_CP_CTRL;
-    if (second_fault(page ? "no page" : "no transfer")) return -1;
-    if (page && second_fault("page kept")) return 0;
+    if (second_fault("no transfer")) return -1;
     memcpy(second_at(at, n), b, n);
     const long flip = env_num("OIPC_FAKE_RADIO_SECOND_FLIP", -1);
-    if (!page && flip >= 0) g_second[flip] ^= 0x10u;
+    if (flip >= 0) g_second[flip] ^= 0x10u;
     return 0;
 }
 
@@ -565,8 +571,7 @@ int __wrap_iqcap_radio_load_unmodified(const char *hook_path, iqcap_second_t *se
 
     /* A reset does not clear memory: a program from an earlier start, and a page that says it runs. */
     memset(g_second, 0xa5, sizeof(g_second));
-    memset(g_page, 0x5a, sizeof(g_page));
-    memcpy(g_page, "CRDY", 4);
+    memcpy(&g_ready, "CRDY", 4);
     g_second_runs = 0;
     g_idle = (uint32_t)env_num("OIPC_FAKE_RADIO_IDLE", (long)IQCAP_CP_IDLE_ORIG_WORD);
     if (iqcap_verify_fw_words(firmware_word, NULL, errbuf, errlen) != 0) return -1;
@@ -582,8 +587,7 @@ int __wrap_iqcap_radio_load_unmodified(const char *hook_path, iqcap_second_t *se
     const iqcap_second_io_t io = { second_read, second_set, second_put, stop, NULL };
     const int r = iqcap_load_second(&io, f ? image : NULL, n, second);
     if (g_idle == IQCAP_CP_IDLE_OURS) {
-        int clean = n <= sizeof(g_second) && memcmp(g_second, image, n) == 0;
-        for (size_t i = 0; i < sizeof(g_page); i++) clean = clean && g_page[i] == 0u;
+        const int clean = n <= sizeof(g_second) && memcmp(g_second, image, n) == 0 && g_ready == 0u;
         note(clean ? "second core runs" : "second core runs GARBAGE");
         g_second_runs = clean;
     }

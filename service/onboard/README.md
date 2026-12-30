@@ -222,7 +222,8 @@ four side by side, and the decoder here combines them. **Tested against
   core, and that core needs `openipc_radio_cp.bin`. After the check of DJI's
   ten firmware words and before any core is started: refuse an image that does
   not fit, look at the word of the second core's idle loop, copy the image,
-  read back all of it, clear the page both cores share, look at the idle word
+  read back all of it, clear the word with which the second core says that it is
+  ready (the program clears the rest of the page both share), look at the idle word
   again, and only then replace it with the jump to the image. Until that last
   word nothing can run the image, whatever fails or dies before it. The read-back takes a console
   command for each of 557 words, about 12 s more at each start.
@@ -232,7 +233,7 @@ four side by side, and the decoder here combines them. **Tested against
   running the place the image goes to. Every start resets the radio and loads
   all of DJI's images first, so a second start should find DJI's word.
 - **When it fails.** An image that is missing, does not fit or arrived wrong, and
-  a page that is not clear, leave the second core as DJI has it: the start goes on with one antenna.
+  a ready word that is not clear, leave the second core as DJI has it: the start goes on with one antenna.
   When a transfer broke off, or the idle word can be neither set nor put back,
   the radio is reset and loaded once more, without the second program. When the radio's program
   refuses the stream, or three streams failed without one of 5 s between them, one antenna takes over in

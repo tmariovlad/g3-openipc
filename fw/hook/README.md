@@ -134,7 +134,7 @@ Two transmitters in turn, the case where one set of weights for a frame fails, a
 request for four antennas moves those in the longer mode to the other one with the filter a tap later, the same delay, also in the
 result DJI's firmware copies it from. It stays so until the radio restarts.
 
-**Loading.** `oipc_onboard` puts the second image at `G3_CP_HOOK_LOAD`, reads it back, clears the page at `G3_CP_CTRL`, and
+**Loading.** `oipc_onboard` puts the second image at `G3_CP_HOOK_LOAD`, reads it back, clears `cp_ready` at `G3_CP_CTRL`, and
 last, if the word at `G3_CP_IDLE_AT` is `G3_CP_IDLE_STOCK`, writes `G3_CP_IDLE_OURS` there ([g3_fw.h](g3_fw.h)). It asks for
 four antennas by default and for one when any of this fails
 ([service/onboard/README.md](../../service/onboard/README.md#four-antennas)). Tested on a computer only.

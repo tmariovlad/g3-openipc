@@ -86,13 +86,15 @@ void iqcap_hold_ms(int ms)
 
 static int second_word_is(const iqcap_second_io_t *io, uint32_t addr, uint32_t want)
 {
-    uint32_t got = 0;
-    return io->read_word(addr, &got, io->ctx) == 0 && got == want;
+    for (int i = 0; i < 2; i++) {       /* the console loses a character now and then; a wrong word stays wrong */
+        uint32_t got = 0;
+        if (io->read_word(addr, &got, io->ctx) == 0 && got == want) return 1;
+    }
+    return 0;
 }
 
 int iqcap_load_second(const iqcap_second_io_t *io, const uint8_t *image, size_t n, iqcap_second_t *second)
 {
-    static const uint8_t clear[4096];
     char *why = second->why;
     const size_t cap = sizeof(second->why);
     const size_t whole = (n + 3u) & ~(size_t)3u;
@@ -109,7 +111,8 @@ int iqcap_load_second(const iqcap_second_io_t *io, const uint8_t *image, size_t 
         return 0;
     }
     /* With our own word there the second core may be running the very place the image goes to. */
-    if (io->read_word(IQCAP_CP_IDLE_PATCH_GLOB, &idle, io->ctx) != 0 || idle != IQCAP_CP_IDLE_ORIG_WORD) {
+    if (!second_word_is(io, IQCAP_CP_IDLE_PATCH_GLOB, IQCAP_CP_IDLE_ORIG_WORD)) {
+        (void)io->read_word(IQCAP_CP_IDLE_PATCH_GLOB, &idle, io->ctx);
         snprintf(why, cap, "the second core's idle loop is not DJI's: 0x%08x", idle);
         return 0;
     }
@@ -127,13 +130,14 @@ int iqcap_load_second(const iqcap_second_io_t *io, const uint8_t *image, size_t 
             return 0;
         }
     }
-    /* A reset keeps memory: the page may still say that a second core of an earlier start is ready. */
-    if (io->put(IQCAP_CP_CTRL, clear, sizeof(clear), io->ctx) != 0) {
-        snprintf(why, cap, "clearing the page of both cores failed");
+    /* A reset keeps memory: the page may still say that a second core of an earlier start is ready. Only this word: the rest
+     * is the boot loader's until the radio starts, and the second core's program clears it before it says ready. */
+    if (io->set_word(IQCAP_CP_CTRL, 0u, io->ctx) != 0) {
+        snprintf(why, cap, "clearing the word that says the second core is ready failed");
         return IQCAP_LOAD_AGAIN;
     }
     if (!second_word_is(io, IQCAP_CP_CTRL, 0u)) {
-        snprintf(why, cap, "the page of both cores is not clear");
+        snprintf(why, cap, "the word that says the second core is ready is not clear");
         return 0;
     }
     if (!second_word_is(io, IQCAP_CP_IDLE_PATCH_GLOB, IQCAP_CP_IDLE_ORIG_WORD)) {

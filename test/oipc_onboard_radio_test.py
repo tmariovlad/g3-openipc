@@ -236,10 +236,10 @@ def requests_four() -> tuple[str, str, str]:
 
 
 PUT_IMAGE = f"second put 0x{SECOND_AT:08x} {(SECOND_BYTES + 3) & ~3}"
-PUT_PAGE = f"second put 0x{SECOND_PAGE:08x} 4096"
+CLEAR_READY = f"second set 0x{SECOND_PAGE:08x} 0x00000000"
 SET_OURS = f"second set 0x{IDLE_AT:08x} 0x{IDLE_OURS:08x}"
 SET_STOCK = f"second set 0x{IDLE_AT:08x} 0x{IDLE_STOCK:08x}"
-SECOND_LOADED = [PUT_IMAGE, PUT_PAGE, SET_OURS, "second core runs"]
+SECOND_LOADED = [PUT_IMAGE, CLEAR_READY, SET_OURS, "second core runs"]
 ONE_INSTEAD = "one antenna (2) instead"
 
 
@@ -299,7 +299,7 @@ def test_four_largest_image(binary: Path, tmp: str) -> None:
     run.second.write_bytes(bytes(i * 11 % 253 for i in range(SECOND_ROOM)))
     run.start().wait_outs(4)
     assert run.end(stop=True) == 0, run.err
-    assert steps(run)[1:3] == [f"second put 0x{SECOND_AT:08x} {SECOND_ROOM}", PUT_PAGE], steps(run)
+    assert steps(run)[1:3] == [f"second put 0x{SECOND_AT:08x} {SECOND_ROOM}", CLEAR_READY], steps(run)
     check_requests(run.outs(), *requests_four())
 
 
@@ -326,13 +326,22 @@ def test_four_half_loaded(binary: Path, tmp: str) -> None:
     """What cannot leave the second core in doubt goes on with one antenna; what can, loads the radio again without it."""
     load = lambda run: f"load {run.own_hook}"
     run = Run(binary, tmp, 20, antennas=4, second="page kept")
-    check_one_instead(run, [load(run), PUT_IMAGE, PUT_PAGE], "page")
+    check_one_instead(run, [load(run), PUT_IMAGE, CLEAR_READY], "ready")
     run = Run(binary, tmp, 20, antennas=4, second="idle kept")
-    check_one_instead(run, [load(run), PUT_IMAGE, PUT_PAGE, SET_OURS, SET_STOCK], "idle")
-    for fault, before in (("no transfer", [PUT_IMAGE]), ("no page", [PUT_IMAGE, PUT_PAGE]),
-                          ("idle lost", [PUT_IMAGE, PUT_PAGE, SET_OURS, SET_STOCK])):
+    check_one_instead(run, [load(run), PUT_IMAGE, CLEAR_READY, SET_OURS, SET_STOCK], "idle")
+    for fault, before in (("no transfer", [PUT_IMAGE]), ("no page", [PUT_IMAGE, CLEAR_READY]),
+                          ("idle lost", [PUT_IMAGE, CLEAR_READY, SET_OURS, SET_STOCK])):
         run = Run(binary, tmp, 20, antennas=4, second=fault)
         check_one_instead(run, [load(run), *before, load(run)], "")
+
+
+def test_four_hiccups(binary: Path, tmp: str) -> None:
+    """Every word is read wrong or not at all, and right the second time: that alone does not cost three antennas."""
+    run = Run(binary, tmp, 20, antennas=4, second="hiccups").start()
+    run.wait_outs(4)
+    assert run.end(stop=True) == 0, run.err
+    assert steps(run) == loaded_four(run) + tuned(GAIN_20) + ["put back 0"], steps(run)
+    check_requests(run.outs(), *requests_four())
 
 
 def test_four_killed_half_way(binary: Path, tmp: str) -> None:
@@ -340,7 +349,7 @@ def test_four_killed_half_way(binary: Path, tmp: str) -> None:
     guardian puts the radio back."""
     run = Run(binary, tmp, 20, antennas=4, second="killed").start()
     assert run.end() == -signal.SIGKILL, run.err
-    assert run.log() == [f"load {run.own_hook}", PUT_IMAGE, PUT_PAGE, f"killed with the idle word 0x{IDLE_STOCK:08x}",
+    assert run.log() == [f"load {run.own_hook}", PUT_IMAGE, CLEAR_READY, f"killed with the idle word 0x{IDLE_STOCK:08x}",
                          "put back 0"], run.log()
 
 
