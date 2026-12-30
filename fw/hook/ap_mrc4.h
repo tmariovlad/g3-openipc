@@ -35,6 +35,7 @@
 #define AP_MRC4_FIRST     2u      /* the antenna alone before the first weights */
 #define AP_MRC4_SHIFT_MIN 3u
 #define AP_MRC4_HOLD      64u     /* frames, 33 ms */
+#define AP_MRC4_KEEP      3u      /* frames in a row that go on with a packet's weights: longer than any packet is */
 #define AP_MRC4_SHIFT_MAX 8u      /* 16-bit sums to 8 bits: nothing clips at this one */
 
 typedef struct {
@@ -58,6 +59,9 @@ typedef struct {
     uint32_t count;           /* frames looked at since the noise was last judged; in them: */
     uint32_t top, quiet;      /* the strongest part's power; the power of the two quietest neighbouring lines */
     uint32_t peak;            /* highest |I| or |Q| of any antenna in the lines with a signal */
+    uint32_t next;            /* where in the ring the last frame ended */
+    uint32_t tail;            /* power of the weaker one of its last two lines */
+    uint32_t kept;            /* frames in a row that began with the weights of the one before */
     uint32_t segs;            /* the last frame's parts, one at least */
     ap_mrc4_seg_t seg[AP_MRC4_SEGS];
 } ap_mrc4_t;
@@ -88,6 +92,7 @@ static inline void ap_mrc4_reset(ap_mrc4_t *m)
     m->begun   = m->count = m->top = 0u;
     m->quiet   = ~0u;
     m->peak    = 0u;
+    m->next    = m->tail = m->kept = 0u;
     m->segs    = 0u;
     ap_mrc4_pack_weights(m);
 }
@@ -329,7 +334,8 @@ static inline uint32_t ap_mrc4_edges(const uint32_t p[AP_MRC4_LINES], uint32_t q
 static __attribute__((noinline, unused)) void ap_mrc4_frame(ap_mrc4_t *m, const uint32_t *ring, uint32_t ring_len,
                                                             uint32_t rd, uint32_t n)
 {
-    uint32_t from[AP_MRC4_SEGS], at[AP_MRC4_LINES], p[AP_MRC4_LINES], segs = 1u, pow = 0u, peak = 0u, quiet = ~0u;
+    uint32_t from[AP_MRC4_SEGS], at[AP_MRC4_LINES], p[AP_MRC4_LINES], segs = 1u, pow = 0u, peak = 0u, quiet = ~0u, keep = 0u;
+    const ap_mrc4_seg_t was = m->seg[m->segs ? m->segs - 1u : 0u];
     const uint32_t first = (rd + 31u) & ~31u;                   /* whole lines from the first one that begins in the frame */
     const uint32_t looked = n >= AP_MRC4_LINES * 2u * AP_MRC4_LINE_RECS;    /* else a stub before a pause: the last weights do */
     if (looked) {
@@ -339,7 +345,14 @@ static __attribute__((noinline, unused)) void ap_mrc4_frame(ap_mrc4_t *m, const 
             p[i] = ap_mrc4_line_power(ring + ((first + at[i] * 32u) % ring_len >> 2));
             if (i && p[i - 1u] + p[i] < quiet) quiet = p[i - 1u] + p[i];
         }
-        segs = ap_mrc4_edges(p, quiet < m->quiet ? quiet : m->quiet, from);
+        const uint32_t calmest = quiet < m->quiet ? quiet : m->quiet, head = p[0] < p[1] ? p[0] : p[1];
+        segs = ap_mrc4_edges(p, calmest, from);
+        /* A packet goes on from the last frame into this one: its receiver has measured its channel with the weights it began
+         * with, and with echoes a new choice of lines is a step in it. A line alone is to have here what two may at an edge:
+         * otherwise weak packets and noise pass for one long packet. */
+        keep = rd == m->next && m->tail > AP_MRC4_CALM * calmest && head > AP_MRC4_CALM * calmest && m->kept < AP_MRC4_KEEP;
+        m->kept = keep ? m->kept + 1u : 0u;
+        m->tail = p[AP_MRC4_LINES - 2u] < p[AP_MRC4_LINES - 1u] ? p[AP_MRC4_LINES - 2u] : p[AP_MRC4_LINES - 1u];
     }
     for (uint32_t k = 0u; k < segs; k++) {
         const uint32_t end = k + 1u < segs ? from[k + 1u] : AP_MRC4_LINES;
@@ -368,10 +381,11 @@ static __attribute__((noinline, unused)) void ap_mrc4_frame(ap_mrc4_t *m, const 
         ap_mrc4_seg_t *const g = &m->seg[k];
         g->end = end < AP_MRC4_LINES ? at[end] * AP_MRC4_LINE_RECS : n;
         const uint32_t w[6] = { m->wr01, m->wr23, m->wi01, m->wi23, m->nwi01, m->nwi23 };
-        for (uint32_t j = 0u; j < 6u; j++) g->w[j] = w[j];
+        for (uint32_t j = 0u; j < 6u; j++) g->w[j] = keep && k == 0u ? was.w[j] : w[j];
     }
     m->segs = segs;
-    if (!looked) return;
+    m->next = (rd + n * AP_MRC4_REC) % ring_len;
+    if (!looked) { m->tail = 0u; return; }
     m->peak = peak;
     ap_mrc4_level(m, pow, quiet);
 }

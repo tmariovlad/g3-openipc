@@ -137,8 +137,8 @@ static void two(void)
     CHECK(early <= TRIALS / 20u, "%u packets", (unsigned)early);
 }
 
-/* A packet that goes on over the end of a frame: the next frame's weights give it the same phase and size, also when two
- * antennas are equally strong and now this, now that one is ahead */
+/* A signal that goes on over the ends of frames, for longer than its first weights are kept too: the next frame's weights give
+ * it the same phase and size, also when two antennas are equally strong and now this, now that one is ahead */
 static void joined(void)
 {
     enum { TRIALS = 64 };
@@ -148,16 +148,76 @@ static void joined(void)
     for (uint32_t t = 0; t < TRIALS; t++) {
         chan_t g = channel();
         g.r[3] = g.i[1]; g.i[3] = g.r[1];
-        fill(0u, 2u * N, 4, &g, 40);
+        fill(0u, N, 4, NULL, 0);
         frame(&m, 0u, N);
-        ap_mrc4_t was = m;
+        fill(0u, RECS, 4, &g, 40);
         frame(&m, N, N);
-        int64_t r, i, r2, i2;
-        (void)through(&was, N - 1u, &g, &r, &i);
-        (void)through(&m, 0u, &g, &r2, &i2);
-        steps += 1000 * ((r2 - r) * (r2 - r) + (i2 - i) * (i2 - i)) / (r * r + i * i + 1) > 10;
+        for (uint32_t k = 0; k < 6u; k++) {
+            const ap_mrc4_t was = m;
+            int64_t r, i, r2, i2;
+            frame(&m, (k + 2u) * N % RECS, N);
+            (void)through(&was, N - 1u, &g, &r, &i);
+            (void)through(&m, 0u, &g, &r2, &i2);
+            steps += 1000 * ((r2 - r) * (r2 - r) + (i2 - i) * (i2 - i)) / (r * r + i * i + 1) > 10;
+        }
     }
-    CHECK(steps == 0u, "%u of %u packets", (unsigned)steps, (unsigned)TRIALS);
+    CHECK(steps == 0u, "%u of %u ends of a frame", (unsigned)steps, 6u * TRIALS);
+}
+
+/* A packet keeps the weights it began with over the end of a frame, for its channel was measured with them. What is sent by
+ * another station, or after a pause, does not get them, nor does a signal that never ends keep them for good */
+static void kept(void)
+{
+    enum { TRIALS = 16 };
+    uint32_t same = 0u, next = 0u, low = 0u, stale = 0u, jumped = 0u, ended = 0u;
+    for (uint32_t t = 0; t < TRIALS; t++) {
+        const chan_t g[2] = { channel(), channel() };
+        ap_mrc4_t m;
+        ap_mrc4_reset(&m);
+        fill(0u, 4u * N, 4, NULL, 0);
+        fill(5000u, 2u * N + 5000u, 4, &g[0], 60);
+        fill(3u * N - 4000u - t * 20u, 3u * N - 240u, 4, &g[0], 60);
+        fill(3u * N + 250u, 3u * N + 6000u, 4, &g[1], 60);
+        frame(&m, 0u, N);
+        ap_mrc4_seg_t was = m.seg[m.segs - 1u];
+        frame(&m, N, N);
+        same += m.segs == 1u && !memcmp(m.seg[0].w, was.w, sizeof(was.w));
+        frame(&m, 2u * N, N);
+        same += !memcmp(m.seg[0].w, was.w, sizeof(was.w));
+        next += gain(&m, N - 2000u, &g[0]) >= 940u;
+        frame(&m, 3u * N, N);
+        low += gain(&m, 250u, &g[1]) < 800u;
+
+        /* no pause seen between two stations; samples missing between two packets */
+        fill(0u, N, 4, &g[0], 60);
+        frame(&m, 0u, N);
+        fill(0u, RECS, 4, &g[1], 60);
+        for (uint32_t k = 1; k <= 4u; k++) frame(&m, k * N, N);
+        stale += gain(&m, N - 1u, &g[1]) < 940u;
+        fill(0u, N, 4, &g[0], 60);
+        fill(4u * N, 5u * N, 4, NULL, 0);
+        for (uint32_t k = 0; k < 2u; k++) {
+            ap_mrc4_reset(&m);
+            frame(&m, 4u * N, N);
+            frame(&m, 0u, N);
+            if (k) frame(&m, N, 200u);      /* what is left before a pause */
+            frame(&m, k ? N + 200u : 2u * N, N);
+            jumped += gain(&m, 0u, &g[1]) < 940u;
+        }
+        /* a packet that ends with the frame */
+        fill(N, 2u * N, 4, NULL, 0);
+        ap_mrc4_reset(&m);
+        frame(&m, 4u * N, N);
+        frame(&m, 0u, N);
+        was = m.seg[m.segs - 1u];
+        frame(&m, N, N);
+        ended += !memcmp(m.seg[0].w, was.w, sizeof(was.w));
+    }
+    CHECK(same == 2u * TRIALS, "%u of %u frames go on with a packet's weights", (unsigned)same, 2u * TRIALS);
+    CHECK(next == TRIALS && low == 0u, "own weights for %u, %u bad ones after a pause", (unsigned)next, (unsigned)low);
+    CHECK(stale == 0u, "%u of %u keep old weights for good", (unsigned)stale, (unsigned)TRIALS);
+    CHECK(jumped == 0u, "%u of %u keep them over missing samples", (unsigned)jumped, 2u * TRIALS);
+    CHECK(ended == 0u, "%u of %u keep them when the packet is over", (unsigned)ended, (unsigned)TRIALS);
 }
 
 /* A packet's own power goes up and down by more than AP_MRC4_EDGE from one pair of lines to another. That is no edge: it keeps
@@ -336,6 +396,7 @@ int main(void)
     weights();
     two();
     joined();
+    kept();
     unbroken();
     many();
     level();
