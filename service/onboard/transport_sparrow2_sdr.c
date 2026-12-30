@@ -65,7 +65,7 @@
  *   Tier 2 (>= 32):  primary-only to guarantee ring_drop == 0 with 16 slots headroom */
 #define SP2_GUARD_TIER1_DEPTH 16u
 #define SP2_GUARD_TIER2_DEPTH 32u
-#define SP2_REFUSALS 3
+#define SP2_REFUSALS 2
 #define SP2_LAT_RING          256u
 #define SP2_DEFAULT_GAIN_DB   (-5)
 #define SP2_ANT_HEALTHY_RATE  50.0
@@ -572,7 +572,6 @@ static void sp2_refused_counts(const ofdm_stage_stats_t *st, uint64_t out[SP2_RE
 {
     out[0] = st->ht_wide;
     out[1] = st->ht_streams;
-    out[2] = st->ht_sgi;
 }
 
 /* Once per program: which setting of the air unit has to change. Noise passes the 8-bit check of the header now and
@@ -582,7 +581,6 @@ static void sp2_report_refused(sp2_ctx_t *s, const uint64_t add[SP2_REFUSALS])
     static const char *const why[SP2_REFUSALS] = {
         "in a 40 MHz channel, more than the goggles' radio can take in: set the channel width chosen in this mod there",
         "two streams at once (MCS 8 or higher), which this receiver cannot tell apart: set MCS 7 or lower there",
-        "with a short guard interval, which this receiver cannot decode: turn it off there",
     };
     uint64_t least = __atomic_load_n(&s->fcs_ok, __ATOMIC_RELAXED);
     if (least < 8u) least = 8u;

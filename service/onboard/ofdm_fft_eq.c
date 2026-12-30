@@ -573,6 +573,7 @@ typedef struct {
     uint8_t  stbc;
     uint16_t psdu_len;
     uint8_t  ldpc;
+    uint8_t  sym_n;        /* samples of a data symbol: the FFT and a guard interval of 16, or of 8 when it is short */
     const int8_t  *tones;
     const uint8_t *deint;  /* where in a symbol each coded bit is, for the convolutional code only */
     size_t   n_tones, n_cbps, n_dbps, n_syms, info_bits;
@@ -609,17 +610,23 @@ static void note_frame_end(ofdm_rx_t *rx, size_t lsig_sym_start, uint8_t rate, u
     rx->frame_end_10m = lsig_sym_start + (1u + n_sym) * OFDM_SYM_N;
 }
 
+/* First sample of the FFT window in a data symbol: two samples before the guard interval ends */
+static inline size_t window_start(const data_mode_t *md)
+{
+    return md->sym_n - OFDM_FFT_N - 2u;
+}
+
 static void note_ht_end(ofdm_rx_t *rx, size_t lsig_sym_start, data_mode_t *md)
 {
     if (mode_sizes(md) != 0) return;
-    const size_t end = lsig_sym_start + ((md->stbc ? 6u : 5u) + md->n_syms) * OFDM_SYM_N;
+    const size_t end = lsig_sym_start + (md->stbc ? 6u : 5u) * OFDM_SYM_N + md->n_syms * md->sym_n;
     if (end > rx->frame_end_10m) rx->frame_end_10m = end;
 }
 
 static data_mode_t legacy_mode(uint8_t rate, uint16_t psdu_len)
 {
     data_mode_t md = {.mcs_or_rate = rate, .bpsc = 2u, .rate = OFDM_RATE_34, .psdu_len = psdu_len,
-                      .tones = g_ofdm_data_idx_48, .n_tones = 48u, .deint = ofdm_tbl_deint_96()};
+                      .tones = g_ofdm_data_idx_48, .n_tones = 48u, .sym_n = OFDM_SYM_N, .deint = ofdm_tbl_deint_96()};
     return md;
 }
 
@@ -630,8 +637,7 @@ static uint32_t bits_lsb_first(const uint8_t *bits, unsigned n)
     return v;
 }
 
-/* bits: HT-SIG after the Viterbi decoder. Returns 1 and the mode when the frame can be decoded, else -1. The short guard
- * interval would only give frames with a bad checksum; it is counted apart, because the remedy is a setting of the air unit. */
+/* bits: HT-SIG after the Viterbi decoder. Returns 1 and the mode when the frame can be decoded, else -1. */
 static int parse_htsig(ofdm_rx_t *rx, const uint8_t bits[48], data_mode_t *md)
 {
     static const uint8_t bpsc[8] = {1u, 2u, 2u, 4u, 4u, 6u, 6u, 6u};
@@ -651,7 +657,6 @@ static int parse_htsig(ofdm_rx_t *rx, const uint8_t bits[48], data_mode_t *md)
     rx->stats.ht_stbc += stbc != 0u;
     rx->stats.ht_ldpc += ldpc;
     rx->stats.ht_sgi += sgi;
-    if (sgi) return -1;
     if (mcs > 4u) return -1;
     if (len < 14u || len > OFDM_MAX_PSDU_BYTES) return -1;
 
@@ -662,6 +667,7 @@ static int parse_htsig(ofdm_rx_t *rx, const uint8_t bits[48], data_mode_t *md)
     md->rate = rate[mcs];
     md->stbc = (uint8_t)stbc;
     md->ldpc = (uint8_t)ldpc;
+    md->sym_n = sgi ? OFDM_FFT_N + 8u : OFDM_SYM_N;
     md->psdu_len = (uint16_t)len;
     md->tones = g_ofdm_data_idx_52;
     md->n_tones = 52u;
@@ -1766,8 +1772,8 @@ static int demod_stbc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs, size_t n, const
                       data_mode_t *md, ofdm_pkt_meta_t *meta, uint64_t t_start)
 {
     const uint8_t n_ants = sigs->n_ants;
-    const size_t data = ltf + 2u * OFDM_SYM_N; /* FFT window of the first data symbol */
-    if (mode_sizes(md) != 0 || data + md->n_syms * OFDM_SYM_N > n + 2u * OFDM_CP_N - 2u) {
+    const size_t data = ltf + 2u * OFDM_SYM_N + window_start(md) - (OFDM_CP_N - 2u); /* FFT window of the first data symbol */
+    if (mode_sizes(md) != 0 || data + md->n_syms * md->sym_n > n + window_start(md) + OFDM_CP_N) {
         rx->stats.ns_fft_eq += ofdm_now_ns() - t_start;
         return -2;
     }
@@ -1812,7 +1818,7 @@ static int demod_stbc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs, size_t n, const
     window_track_t win = {0, 0.0f};
     size_t syms = 0;
     for (; syms < md->n_syms; syms++) {
-        const size_t m = syms, off = data + m * OFDM_SYM_N + (size_t)win.shift;
+        const size_t m = syms, off = data + m * md->sym_n + (size_t)win.shift;
         if (off + 64u > n) break;
         float pr[4] = {0.0f}, pi[4] = {0.0f};
         const float pol = (float)g_ofdm_pilot_pol[(3u + m) % 127u];
@@ -2188,7 +2194,7 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
         return -1;
     }
     const size_t n_syms = md.n_syms;
-    if (data_sym_start + n_syms * OFDM_SYM_N > n_10m + OFDM_CP_N) {
+    if (data_sym_start + n_syms * md.sym_n > n_10m + OFDM_CP_N) {
         rx->stats.sync_fail++;
         rx->stats.ns_fft_eq += ofdm_now_ns() - t_start;
         return -1;
@@ -2198,7 +2204,7 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
     size_t actual_syms = 0;
     window_track_t win = {0, 0.0f};
     for (size_t m = 0; m < n_syms; m++) {
-        const size_t off = data_sym_start + m * OFDM_SYM_N + cp_off + (size_t)win.shift;
+        const size_t off = data_sym_start + m * md.sym_n + window_start(&md) + (size_t)win.shift;
         if (off + 64u > n_10m) break;
         fft_symbol_scaled(rx, off);
 
@@ -3219,7 +3225,7 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
         return -2;
     }
     const size_t n_syms = md.n_syms;
-    if (data_sym_start + n_syms * OFDM_SYM_N > n_min + OFDM_CP_N) {
+    if (data_sym_start + n_syms * md.sym_n > n_min + OFDM_CP_N) {
         /* Burst is shorter than the decoded L-SIG/HT-SIG length (truncated capture):
          * MRC cannot repair missing samples, so report not-applicable (-2). */
         rx->stats.ns_fft_eq += ofdm_now_ns() - t_start;
@@ -3231,7 +3237,7 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
     int32_t z_re[64], z_im[64];
     window_track_t win = {0, 0.0f};
     for (size_t m = 0; m < n_syms; m++) {
-        const size_t off = data_sym_start + m * OFDM_SYM_N + cp_off + (size_t)win.shift;
+        const size_t off = data_sym_start + m * md.sym_n + window_start(&md) + (size_t)win.shift;
         if (off + 64u > n_min) break;
         mrc_combine_symbol_cache(rx, m, data_idx, n_data_tones,
                                  sigs, hs_re, hs_im, w_q, off, z_re, z_im);

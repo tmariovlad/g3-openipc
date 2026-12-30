@@ -110,6 +110,18 @@ NEED=ht_ldpc start all_arrive ldpc_joined 4 1 --ldpc --mcs 2 --joined 80
 # Too weak for one antenna
 NEED=mrc_ok start all_arrive ldpc_rescued 8 4 --ldpc --mcs 3 --snr 8 --echo 0.5
 
+# Short guard interval: data symbols of 72 samples. The clocks still drift apart over a long frame.
+for mcs in 0 1 2 3 4; do
+  NEED=ht_sgi start all_arrive "sgi_mcs$mcs" 4 1 --sgi --mcs "$mcs" --echo 0.5
+  NEED=ht_sgi start all_arrive "sgi_4ant_mcs$mcs" 4 4 --sgi --mcs "$mcs" --echo 0.5
+  NEED=ht_sgi start all_arrive "sgi_stbc_mcs$mcs" 4 1 --sgi --stbc --mcs "$mcs" --echo 0.5
+  NEED=ht_sgi start all_arrive "sgi_ldpc_stbc_mcs$mcs" 3 4 --sgi --stbc --ldpc --mcs "$mcs" --echo 0.5
+done
+NEED=ht_sgi start all_arrive sgi_long_fast 2 1 --sgi --mcs 1 --bytes 4053 --ppm 40
+NEED=ht_sgi start all_arrive sgi_long_slow 2 1 --sgi --stbc --mcs 1 --bytes 4053 --ppm -40
+NEED=ht_sgi start all_arrive sgi_joined 4 1 --sgi --mcs 2 --joined 80
+NEED=mrc_ok start all_arrive sgi_rescued 8 4 --sgi --mcs 3 --snr 10
+
 # Too little silence for the squelch to end the burst: 4 us at 20 MHz. A frame of another station may come first.
 start all_arrive joined 4 1 --mcs 2 --joined 80
 start all_arrive joined_4ant 4 4 --mcs 2 --joined 80 --bytes 1400
