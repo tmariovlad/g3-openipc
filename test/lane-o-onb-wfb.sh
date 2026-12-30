@@ -32,6 +32,7 @@ OFDM_SRCS=(
   "$ONB/ofdm_resample.c"
   "$ONB/ofdm_fft_eq.c"
   "$ONB/ofdm_viterbi.c"
+  "$ONB/ofdm_ldpc.c"
   "$ONB/ofdm_rx.c"
 )
 

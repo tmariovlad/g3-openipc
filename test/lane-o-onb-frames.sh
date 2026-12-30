@@ -11,7 +11,7 @@ trap 'rm -rf "$work"' EXIT
 export OPENBLAS_NUM_THREADS=1
 
 cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
-  -I"$ONB" "$ONB"/ofdm_{tables,squelch,resample,fft_eq,viterbi,rx,bench_main}.c -lm -lpthread -o "$work/bench"
+  -I"$ONB" "$ONB"/ofdm_{tables,squelch,resample,fft_eq,viterbi,ldpc,rx,bench_main}.c -lm -lpthread -o "$work/bench"
 
 n=6
 fail=0

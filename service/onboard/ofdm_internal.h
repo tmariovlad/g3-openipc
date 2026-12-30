@@ -240,4 +240,7 @@ float ofdm_atan2f(float y, float x);
 int  ofdm_descramble_and_pack(const uint8_t *info_bits, size_t psdu_len,
                               uint8_t *psdu_out, uint8_t *seed_out);
 
+/* The same for SERVICE and PSDU as bytes, first bit lowest */
+int  ofdm_descramble_packed(const uint8_t *in, size_t psdu_len, uint8_t *psdu_out, uint8_t *seed_out);
+
 #endif /* FALCON_OFDM_INTERNAL_H */

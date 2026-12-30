@@ -11,10 +11,10 @@ trap 'rm -rf "$work"' EXIT
 export OPENBLAS_NUM_THREADS=1
 
 cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
-  -I"$ONB" "$ONB"/ofdm_{tables,squelch,resample,fft_eq,viterbi,rx,bench_main}.c -lm -lpthread -o "$work/bench"
+  -I"$ONB" "$ONB"/ofdm_{tables,squelch,resample,fft_eq,viterbi,ldpc,rx,bench_main}.c -lm -lpthread -o "$work/bench"
 
 cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
-  -I"$ONB" "$ROOT/test/oipc_onboard_burst_test.c" "$ONB"/ofdm_{tables,squelch,resample,fft_eq,viterbi,rx}.c \
+  -I"$ONB" "$ROOT/test/oipc_onboard_burst_test.c" "$ONB"/ofdm_{tables,squelch,resample,fft_eq,viterbi,ldpc,rx}.c \
   -Wl,--wrap=ofdm_resample_1536_to_1000 -Wl,--wrap=ofdm_viterbi_decode_r12_ex -Wl,--wrap=ofdm_viterbi_decode_r34_ex \
   -Wl,--wrap=ofdm_sync_and_demod -lm -lpthread -o "$work/burst_test"
 
@@ -94,6 +94,21 @@ start all_arrive mcs0_long_fast 2 1 --mcs 0 --bytes 4053 --ppm 40
 start all_arrive mcs0_long_slow 2 1 --mcs 0 --bytes 4053 --ppm -40
 start all_arrive mcs0_stbc 4 1 --mcs 0 --stbc --echo 0.5
 start all_arrive mcs0_stbc_4ant 4 4 --mcs 0 --stbc --echo 0.5
+
+# LDPC: no interleaver, no tail, and a symbol count of its own. 4053 bytes with STBC is what a stock air unit sends.
+for mcs in 0 1 2 3 4; do
+  NEED=ht_ldpc start all_arrive "ldpc_mcs$mcs" 4 1 --ldpc --mcs "$mcs" --echo 0.5
+  NEED=ht_ldpc start all_arrive "ldpc_stbc_mcs$mcs" 2 1 --ldpc --stbc --mcs "$mcs" --bytes 4053 --echo 0.5
+  NEED=ht_ldpc start all_arrive "ldpc_4ant_mcs$mcs" 4 4 --ldpc --mcs "$mcs" --echo 0.5
+done
+# Each length fills its last symbols in another way: shortened, punctured, repeated, one symbol more
+for bytes in 30 61 100 333 1021 1468; do
+  NEED=ht_ldpc start all_arrive "ldpc_$bytes" 3 1 --ldpc --mcs 1 --bytes "$bytes"
+  NEED=ht_ldpc start all_arrive "ldpc_stbc_$bytes" 3 4 --ldpc --stbc --mcs 4 --bytes "$bytes"
+done
+NEED=ht_ldpc start all_arrive ldpc_joined 4 1 --ldpc --mcs 2 --joined 80
+# Too weak for one antenna
+NEED=mrc_ok start all_arrive ldpc_rescued 8 4 --ldpc --mcs 3 --snr 8 --echo 0.5
 
 # Too little silence for the squelch to end the burst: 4 us at 20 MHz. A frame of another station may come first.
 start all_arrive joined 4 1 --mcs 2 --joined 80

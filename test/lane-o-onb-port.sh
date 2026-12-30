@@ -14,6 +14,7 @@ OFDM_SRCS=(
   "$ONB/ofdm_resample.c"
   "$ONB/ofdm_fft_eq.c"
   "$ONB/ofdm_viterbi.c"
+  "$ONB/ofdm_ldpc.c"
   "$ONB/ofdm_rx.c"
 )
 
@@ -109,7 +110,7 @@ synth mcs3_corrupt.iq --phy ht10 --mcs 3 --snr 28 "${COMMON[@]}" --max-packets 8
   --bad-fcs-indexes "$(seq -s, 2 5 79)"
 synth cfo.iq --phy ht10 --mcs 2 --snr 24 --cfo-ppm -94.865 --multipath 0.05 --duty 0.68 --max-packets 30 --seed 44
 synth noisy.iq --phy ht10 --mcs 2 --snr 10 --cfo-ppm 8 --multipath 0.05 --duty 0.68 --max-packets 60 --seed 55
-for flag in wide streams ldpc sgi; do
+for flag in wide streams sgi; do
   synth "flag_$flag.iq" --phy ht10 --mcs 2 --snr 26 --cfo-ppm 8 --multipath 0.08 --duty 0.70 \
     --max-packets 12 --seed 61 --ht-flags "$flag"
 done
@@ -152,7 +153,7 @@ PY
 
 # These two watch the time they take, so they run before the decoders load the machine.
 need unit_ht10.iq unit_mrc.iq pair_bad.iq mcs1.iq mcs2.iq mcs3.iq mcs4.iq ht10.iq 11a10.iq mcs3_corrupt.iq \
-  cfo.iq noisy.iq flag_wide.iq flag_streams.iq flag_ldpc.iq flag_sgi.iq flag_few.iq
+  cfo.iq noisy.iq flag_wide.iq flag_streams.iq flag_sgi.iq flag_few.iq
 "$work/onboard_iq_cap_tests"
 OIPC_ONBOARD_SYNTH_HT10="$work/build/unit_ht10.iq" OIPC_ONBOARD_SYNTH_MRC="$work/build/unit_mrc.iq" \
   OIPC_ONBOARD_SYNTH_FCS_GOOD="$work/build/pair.iq" OIPC_ONBOARD_SYNTH_FCS_BAD="$work/build/pair_bad.iq" \
@@ -166,7 +167,7 @@ said_of() { # file, how the message goes on
 }
 n="$(said_of flag_wide.iq "in a 40 MHz channel")"; require_eq "$n" 1 "40 MHz named once in the log"
 n="$(said_of flag_streams.iq "two streams")"; require_eq "$n" 1 "two streams named once in the log"
-n="$(said_of flag_ldpc.iq "with LDPC, which")"; require_eq "$n" 1 "LDPC named once in the log"
+n="$(said_of flag_sgi.iq "with a short guard")"; require_eq "$n" 1 "the short guard interval named once in the log"
 n="$(said_of flag_few.iq "")"; require_eq "$n" 0 "a few frames are no reason to name a setting"
 
 decode() { "$work/onboard_ofdm_bench_san" "$work/build/$1" --phy auto --ant "$2" --threads 1; }
@@ -272,7 +273,7 @@ for ant in best auto; do
 done
 start case_cfo
 start case_noisy
-for flag in wide streams ldpc sgi; do start case_flag "$flag"; done
+for flag in wide streams sgi; do start case_flag "$flag"; done
 start case_pair_bad
 start case_pair_trunc
 start case_mcs3_corrupt

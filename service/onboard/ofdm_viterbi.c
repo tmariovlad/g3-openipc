@@ -426,14 +426,12 @@ static void scr_init(void)
     }
 }
 
-int ofdm_descramble_and_pack(const uint8_t *info_bits, size_t psdu_len,
-                             uint8_t *psdu_out, uint8_t *seed_out)
+/* bits: the 7 SERVICE bits that show the scrambler's state and the 9 that must be zero. Returns where in g_scr_byte the PSDU
+ * begins, or -1. */
+static int scrambler_start(const uint8_t bits[16], uint8_t *seed_out)
 {
-    if (!info_bits || !psdu_out || psdu_len == 0 || psdu_len > OFDM_MAX_PSDU_BYTES) {
-        return -1;
-    }
     uint8_t b[7];
-    for (int i = 0; i < 7; i++) b[i] = (uint8_t)(info_bits[i] & 1u);
+    for (int i = 0; i < 7; i++) b[i] = (uint8_t)(bits[i] & 1u);
 
     uint8_t reg = 0;
     for (int i = 0; i < 7; i++) {
@@ -454,13 +452,40 @@ int ofdm_descramble_and_pack(const uint8_t *info_bits, size_t psdu_len,
     for (size_t i = 7; i < 16; i++) {
         uint8_t fb = (uint8_t)(((reg >> 6) ^ (reg >> 3)) & 1u);
         reg = (uint8_t)(((reg << 1) | fb) & 0x7Fu);
-        uint8_t dec = (uint8_t)((info_bits[i] & 1u) ^ fb);
+        uint8_t dec = (uint8_t)((bits[i] & 1u) ^ fb);
         if (dec != 0) svc_err++;
     }
     if (svc_err > 1) return -1;
 
     (void)pthread_once(&g_scr_once, scr_init);
-    unsigned pos = g_scr_pos[reg];
+    return g_scr_pos[reg];
+}
+
+int ofdm_descramble_packed(const uint8_t *in, size_t psdu_len, uint8_t *psdu_out, uint8_t *seed_out)
+{
+    if (!in || !psdu_out || psdu_len == 0 || psdu_len > OFDM_MAX_PSDU_BYTES) return -1;
+    uint8_t service[16];
+    for (unsigned i = 0; i < 16u; i++) service[i] = (uint8_t)(in[i / 8u] >> (i % 8u)) & 1u;
+    const int start = scrambler_start(service, seed_out);
+    if (start < 0) return -1;
+    unsigned pos = (unsigned)start;
+    for (size_t i = 0; i < psdu_len; i++) {
+        psdu_out[i] = in[2u + i] ^ g_scr_byte[pos];
+        pos += 8u;
+        if (pos >= 127u) pos -= 127u;
+    }
+    return 0;
+}
+
+int ofdm_descramble_and_pack(const uint8_t *info_bits, size_t psdu_len,
+                             uint8_t *psdu_out, uint8_t *seed_out)
+{
+    if (!info_bits || !psdu_out || psdu_len == 0 || psdu_len > OFDM_MAX_PSDU_BYTES) {
+        return -1;
+    }
+    const int start = scrambler_start(info_bits, seed_out);
+    if (start < 0) return -1;
+    unsigned pos = (unsigned)start;
     const uint8_t *in = info_bits + 16;
     for (size_t i = 0; i < psdu_len; i++, in += 8) {
         uint64_t v;

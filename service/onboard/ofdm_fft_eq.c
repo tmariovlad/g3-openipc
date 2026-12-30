@@ -15,6 +15,7 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 #include "ofdm_internal.h"
+#include "ofdm_ldpc.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -571,9 +572,11 @@ typedef struct {
     uint8_t  rate;         /* ofdm_code_rate_t */
     uint8_t  stbc;
     uint16_t psdu_len;
+    uint8_t  ldpc;
     const int8_t  *tones;
-    const uint8_t *deint;
+    const uint8_t *deint;  /* where in a symbol each coded bit is, for the convolutional code only */
     size_t   n_tones, n_cbps, n_dbps, n_syms, info_bits;
+    ofdm_ldpc_plan_t plan; /* with ldpc */
 } data_mode_t;
 
 /* The numbers that follow from the rate and the length. Returns 0 when the frame fits the buffers. */
@@ -583,6 +586,12 @@ static int mode_sizes(data_mode_t *md)
     const size_t step = md->stbc ? 2u : 1u; /* symbols are sent in pairs with STBC */
     md->n_cbps = md->n_tones * md->bpsc;
     md->n_dbps = md->n_cbps * num[md->rate] / den[md->rate];
+    if (md->ldpc) {
+        if (ofdm_ldpc_plan(md->psdu_len, (uint32_t)md->n_cbps, md->rate, (unsigned)step, &md->plan) != 0) return -1;
+        md->n_syms = md->plan.n_sym;
+        md->info_bits = md->plan.n_pld;
+        return md->plan.n_avbits <= OFDM_MAX_CODED_BITS && md->info_bits <= OFDM_MAX_INFO_BITS && md->n_syms <= OFDM_MAX_DATA_SYMS ? 0 : -1;
+    }
     md->info_bits = 16u + (size_t)md->psdu_len * 8u + 6u;
     md->n_syms = step * ((md->info_bits + step * md->n_dbps - 1u) / (step * md->n_dbps));
     return md->n_syms * md->n_cbps <= OFDM_MAX_CODED_BITS && md->n_syms * md->n_dbps <= OFDM_MAX_INFO_BITS &&
@@ -621,9 +630,8 @@ static uint32_t bits_lsb_first(const uint8_t *bits, unsigned n)
     return v;
 }
 
-/* bits: HT-SIG after the Viterbi decoder. Returns 1 and the mode when the frame can be decoded, else -1. LDPC and the short
- * guard interval would only give frames with a bad checksum; they are counted apart, because the remedy is a setting of
- * the air unit. */
+/* bits: HT-SIG after the Viterbi decoder. Returns 1 and the mode when the frame can be decoded, else -1. The short guard
+ * interval would only give frames with a bad checksum; it is counted apart, because the remedy is a setting of the air unit. */
 static int parse_htsig(ofdm_rx_t *rx, const uint8_t bits[48], data_mode_t *md)
 {
     static const uint8_t bpsc[8] = {1u, 2u, 2u, 4u, 4u, 6u, 6u, 6u};
@@ -643,7 +651,7 @@ static int parse_htsig(ofdm_rx_t *rx, const uint8_t bits[48], data_mode_t *md)
     rx->stats.ht_stbc += stbc != 0u;
     rx->stats.ht_ldpc += ldpc;
     rx->stats.ht_sgi += sgi;
-    if (ldpc || sgi) return -1;
+    if (sgi) return -1;
     if (mcs > 4u) return -1;
     if (len < 14u || len > OFDM_MAX_PSDU_BYTES) return -1;
 
@@ -653,6 +661,7 @@ static int parse_htsig(ofdm_rx_t *rx, const uint8_t bits[48], data_mode_t *md)
     md->bpsc = bpsc[mcs];
     md->rate = rate[mcs];
     md->stbc = (uint8_t)stbc;
+    md->ldpc = (uint8_t)ldpc;
     md->psdu_len = (uint16_t)len;
     md->tones = g_ofdm_data_idx_52;
     md->n_tones = 52u;
@@ -1125,6 +1134,19 @@ static void compute_hdd_from_derotated(ofdm_rx_t *rx, size_t actual_syms,
     }
 }
 
+/* The soft bits of one symbol, tone by tone, to the order of the code. LDPC frames are not interleaved. */
+static inline void store_llrs(int8_t *out, const int8_t *sym_raw, const data_mode_t *md)
+{
+    if (!md->ldpc) {
+        const uint8_t *deint = md->deint;
+        for (size_t k = 0; k < md->n_cbps; k++) out[k] = sym_raw[deint[k]];
+    } else if (md->bpsc == 1u) {
+        for (size_t k = 0; k < md->n_cbps; k++) out[k] = sym_raw[2u * k]; /* the imaginary parts carry nothing */
+    } else {
+        memcpy(out, sym_raw, md->n_cbps);
+    }
+}
+
 /* Dynamic H pre-scale + vectorized Q15 1-tap equalizer + 4-bit LLR + deinterleave.
  * When apply_cpe_sfo_inplace==1, CPE/SFO derotation is applied and stored back into sym_re/im
  * so an optional retry-only H_dd pass reuses already-derotated symbols with zero trig cost. */
@@ -1136,7 +1158,6 @@ static size_t eq_llr_deint_pass(ofdm_rx_t *rx, size_t actual_syms,
                                 int apply_cpe_sfo_inplace, double snr)
 {
     const size_t n_data_tones = md->n_tones, n_cbps = md->n_cbps;
-    const uint8_t *deint_bits = md->deint;
     const int qam16 = md->bpsc == 4u;
     double h2_sum = 0.0;
     int16_t h_max = 1;
@@ -1442,9 +1463,7 @@ static size_t eq_llr_deint_pass(ofdm_rx_t *rx, size_t actual_syms,
             }
 #endif
         }
-        for (size_t k = 0; k < n_cbps; k++) {
-            rx->llrs[llr_pos + k] = sym_raw[deint_bits[k]];
-        }
+        store_llrs(rx->llrs + llr_pos, sym_raw, md);
         llr_pos += n_cbps;
     }
     return llr_pos;
@@ -1485,21 +1504,39 @@ static void match_gain(const ofdm_rx_t *rx, size_t actual_syms, size_t n_data_to
     }
 }
 
+/* Limit per code word: a good one takes 2 to 5, and more than this seldom saves one */
+#define LDPC_ITERATIONS 12u
+
 enum { PAYLOAD_NONE = 0, PAYLOAD_BAD = 1, PAYLOAD_GOOD = 2 };
+
+/* rx->llrs -> rx->psdu for an LDPC frame; as ofdm_descramble_and_pack. */
+static int decode_ldpc(ofdm_rx_t *rx, size_t llr_pos, const data_mode_t *md, uint8_t *seed)
+{
+    _Static_assert((int)OFDM_RATE_12 == (int)OFDM_LDPC_R12 && (int)OFDM_RATE_23 == (int)OFDM_LDPC_R23 &&
+                   (int)OFDM_RATE_34 == (int)OFDM_LDPC_R34 && (int)OFDM_RATE_56 == (int)OFDM_LDPC_R56, "one numbering");
+    if (llr_pos < md->plan.n_avbits) memset(rx->llrs + llr_pos, 0, md->plan.n_avbits - llr_pos);
+    const int rc = ofdm_ldpc_decode(&md->plan, rx->llrs, md->plan.n_avbits, rx->info_bits, sizeof(rx->info_bits), LDPC_ITERATIONS, NULL);
+    if (rc < 0) return -1;
+    if (rc == 0) return ofdm_descramble_packed(rx->info_bits, md->psdu_len, rx->psdu, seed);
+    memset(rx->psdu, 0, md->psdu_len); /* a code word kept errors: nothing that follows was decoded, and the checksum fails */
+    return 0;
+}
 
 /* rx->llrs -> rx->psdu. NONE: no SERVICE field came out; BAD: the checksum is wrong. */
 static int decode_payload(ofdm_rx_t *rx, size_t llr_pos, const data_mode_t *md, uint8_t *seed)
 {
     const uint64_t t_vit = ofdm_now_ns();
     int rc;
-    if (md->rate == OFDM_RATE_12) {
+    if (md->ldpc) {
+        rc = decode_ldpc(rx, llr_pos, md, seed);
+    } else if (md->rate == OFDM_RATE_12) {
         const size_t need = md->info_bits * 2u;
         if (llr_pos < need) memset(rx->llrs + llr_pos, 0, need - llr_pos);
         rc = ofdm_viterbi_decode_r12_ex(rx->llrs, md->info_bits, rx->vit_dec, rx->info_bits, 1);
     } else {
         rc = ofdm_viterbi_decode_r34_ex(rx->llrs, llr_pos, md->info_bits, rx->vit_dec, rx->info_bits);
     }
-    if (rc == 0) rc = ofdm_descramble_and_pack(rx->info_bits, md->psdu_len, rx->psdu, seed);
+    if (rc == 0 && !md->ldpc) rc = ofdm_descramble_and_pack(rx->info_bits, md->psdu_len, rx->psdu, seed);
     rx->stats.ns_viterbi += ofdm_now_ns() - t_vit;
     if (rc != 0) return PAYLOAD_NONE;
     return ofdm_check_fcs32(rx->psdu, md->psdu_len) ? PAYLOAD_GOOD : PAYLOAD_BAD;
@@ -2690,7 +2727,6 @@ static size_t mrc_llr_pass(ofdm_rx_t *rx, size_t actual_syms,
                            double mean_p, double snr, int store_derotated)
 {
     const size_t n_data_tones = md->n_tones, n_cbps = md->n_cbps;
-    const uint8_t *deint_qpsk = md->deint;
     const int qam16 = md->bpsc == 4u;
     const int16_t *sin_lut = ofdm_tbl_sin_q15();
     const int16_t *cos_lut = ofdm_tbl_cos_q15();
@@ -2757,9 +2793,7 @@ static size_t mrc_llr_pass(ofdm_rx_t *rx, size_t actual_syms,
                 sym_raw[i * 4u + 3u] = (int8_t)l3;
             }
         }
-        for (size_t k = 0; k < n_cbps; k++) {
-            rx->llrs[llr_pos + k] = sym_raw[deint_qpsk[k]];
-        }
+        store_llrs(rx->llrs + llr_pos, sym_raw, md);
         llr_pos += n_cbps;
     }
     return llr_pos;

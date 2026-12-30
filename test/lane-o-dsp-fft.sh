@@ -13,7 +13,7 @@ trap 'rm -rf "$work"' EXIT
 ONB="$ROOT/service/onboard"
 cc -std=gnu11 -O2 -Wall -Wextra -Werror -shared -fPIC -I"$ONB" \
   "$ONB/ofdm_tables.c" "$ONB/ofdm_squelch.c" "$ONB/ofdm_resample.c" \
-  "$ONB/ofdm_fft_eq.c" "$ONB/ofdm_viterbi.c" "$ONB/ofdm_rx.c" \
+  "$ONB/ofdm_fft_eq.c" "$ONB/ofdm_viterbi.c" "$ONB/ofdm_ldpc.c" "$ONB/ofdm_rx.c" \
   -lm -lpthread -o "$work/onboard.so"
 PYTHONDONTWRITEBYTECODE=1 timeout 120 python3 -u test/dsp_fft64_test.py "$work/onboard.so"
 

@@ -3,7 +3,7 @@
 """HT mixed-format frames of every mode an OpenIPC air unit can send, written as FIQ1 captures for the onboard decoder.
 
 Written from the numerology of IEEE 802.11-2016 clauses 17 and 19; shares no table with the decoder or with
-tools/make_ofdm_vectors.py. One spatial stream: MCS 0-7, BCC, long or short guard interval, one chain, two chains that send
+tools/make_ofdm_vectors.py. One spatial stream: MCS 0-7, BCC or LDPC (from oipc_ldpc_ref.py), long or short guard interval, one chain, two chains that send
 the same stream with a cyclic delay, or STBC over two chains. The names and delays are those of a 20 MHz channel; at 10 MHz
 the same samples run at half the rate, and the decoder sees no difference.
 """
@@ -178,6 +178,16 @@ def frame(psdu: bytes, mcs: int, *, chains: int = 1, stbc: bool = False, sgi: bo
     return np.array([np.concatenate(o) for o in out])
 
 
+def ldpc_coder(ref):
+    """The coder that frame() takes, from the module oipc_ldpc_ref."""
+    def coder(bits, mcs, stbc):
+        n_cbps = 52 * BITS[mcs]
+        plan = ref.layout(len(bits) // 8 - 2, n_cbps, "%d/%d" % RATE[mcs], 2 if stbc else 1)
+        return np.asarray(ref.encode_frame(bits, plan), np.uint8)
+
+    return coder
+
+
 def block_ack(chains: int = 1) -> np.ndarray:
     """A legacy frame of 32 bytes at 24 Mb/s, as another station answers with: 16-QAM, rate 1/2."""
     psdu = bytes([0x94, 0]) + bytes(26)
@@ -266,6 +276,7 @@ def main() -> int:
     ap.add_argument("--mcs", type=int, default=2)
     ap.add_argument("--stbc", action="store_true")
     ap.add_argument("--sgi", action="store_true")
+    ap.add_argument("--ldpc", action="store_true")
     ap.add_argument("--chains", type=int, default=1)
     ap.add_argument("--antennas", type=int, default=1, choices=(1, 4))
     ap.add_argument("--bytes", type=int, default=600, help="PSDU length")
@@ -283,8 +294,12 @@ def main() -> int:
     a = ap.parse_args()
     rng = np.random.default_rng(a.seed)
     bits = {int(at): int(v) for at, v in (x.split("=") for x in a.ht_sig)}
-    frames = [frame(make_psdu(a.bytes, i, not a.bad_fcs), a.mcs, chains=a.chains, stbc=a.stbc, sgi=a.sgi, ht_sig=bits, l_len=a.l_sig_length,
-                    seed=1 + int(rng.integers(127))) for i in range(a.packets)]
+    ldpc = None
+    if a.ldpc:
+        import oipc_ldpc_ref
+        ldpc = ldpc_coder(oipc_ldpc_ref)
+    frames = [frame(make_psdu(a.bytes, i, not a.bad_fcs), a.mcs, chains=a.chains, stbc=a.stbc, sgi=a.sgi, ldpc=ldpc, ht_sig=bits,
+                    l_len=a.l_sig_length, seed=1 + int(rng.integers(127))) for i in range(a.packets)]
     if a.block_ack is not None:
         frames = [joined([block_ack(f.shape[0]), f], a.block_ack) for f in frames]
     if a.joined is not None:

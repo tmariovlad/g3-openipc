@@ -64,6 +64,7 @@
           "service/onboard/ofdm_squelch.c",
           "service/onboard/ofdm_tables.c",
           "service/onboard/ofdm_viterbi.c",
+          "service/onboard/ofdm_ldpc.c",
           "service/onboard/radio_guard.c",
           "service/onboard/transport_sparrow2_sdr.c"
         ],
