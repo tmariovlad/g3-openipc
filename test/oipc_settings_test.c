@@ -58,6 +58,28 @@ static void test_width_values(void)
     assert(oipc_settings_parse_width_mhz("", &w) != 0);
 }
 
+static void test_antennas_values(void)
+{
+    oipc_settings s;
+    oipc_settings_env env = {0};
+    int n = 7;
+
+    assert(oipc_settings_parse_antennas("4", &n) == 0 && n == 4);
+    assert(oipc_settings_parse_antennas("1", &n) == 0 && n == 1);
+    assert(oipc_settings_parse_antennas("2", &n) != 0 && n == 1);
+    assert(oipc_settings_parse_antennas("", &n) != 0);
+    assert(oipc_settings_parse_antennas("41", &n) != 0);
+    assert(oipc_settings_parse_antennas(NULL, &n) != 0);
+
+    oipc_settings_load(&s, "antennas=1\n", NULL);
+    assert(s.antennas == 1);
+    oipc_settings_load(&s, "antennas=3\n", NULL);
+    assert(s.antennas == 4);
+    env.antennas = "1";
+    oipc_settings_load(&s, "antennas=4\n", &env);
+    assert(s.antennas == 1);
+}
+
 static void test_link_id_bounds(void)
 {
     uint32_t id;
@@ -81,15 +103,16 @@ static void test_radio_width(void)
     assert(oipc_settings_radio_width_mhz(OIPC_SETTINGS_SRC_ONBOARD, 10) == 10);
 }
 
-/* The onboard radio takes 20 MHz only from a user who chose it; the adapter gets 20 MHz without a choice. */
+/* 20 MHz is what an OpenIPC unit sends out of the box: both sources get it without a choice, the onboard radio 10 MHz
+ * from a user who chose that. */
 static void test_untouched_width(void)
 {
     oipc_settings s;
 
     oipc_settings_load(&s, "source=onboard\n", NULL);
-    assert(oipc_settings_radio_width_mhz(s.source, s.width_mhz) == 10);
-    oipc_settings_load(&s, "source=onboard\nwidth_mhz=20\n", NULL);
     assert(oipc_settings_radio_width_mhz(s.source, s.width_mhz) == 20);
+    oipc_settings_load(&s, "source=onboard\nwidth_mhz=10\n", NULL);
+    assert(oipc_settings_radio_width_mhz(s.source, s.width_mhz) == 10);
     oipc_settings_load(&s, "source=usb\n", NULL);
     assert(oipc_settings_radio_width_mhz(s.source, s.width_mhz) == 20);
 }
@@ -149,7 +172,8 @@ static void test_defaults_match_manifest(void)
     oipc_settings_defaults(&s);
     assert(s.source == OIPC_SETTINGS_SRC_ONBOARD);
     assert(s.channel == 161);
-    assert(s.width_mhz == 10);
+    assert(s.width_mhz == 20);
+    assert(s.antennas == 4);
     assert(s.link_id == 7669206u);
     assert(!strcmp(s.codec, "h265"));
 }
@@ -161,6 +185,7 @@ int main(void)
     test_codec_values();
     test_channel_bounds();
     test_width_values();
+    test_antennas_values();
     test_link_id_bounds();
     test_radio_width();
     test_untouched_width();

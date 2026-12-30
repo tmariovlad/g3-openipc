@@ -16,7 +16,8 @@ HDR = ROOT / "include" / "oipc_settings.h"
 C_DEFAULTS = {
     "source": "onboard",
     "channel": 161,
-    "width_mhz": "10",
+    "width_mhz": "20",
+    "antennas": "4",
     "link_id": 7669206,
     "codec": "h265",
 }
@@ -24,6 +25,7 @@ C_DEFAULTS = {
 ENUMS = {
     "source": ["onboard", "usb"],
     "width_mhz": ["10", "20", "40"],
+    "antennas": ["4", "1"],
     "codec": ["h265", "h264"],
 }
 
@@ -43,6 +45,7 @@ def parse_c_macros(path: Path) -> dict[str, int]:
         "OIPC_SETTINGS_CHANNEL_MIN",
         "OIPC_SETTINGS_CHANNEL_MAX",
         "OIPC_SETTINGS_WIDTH_DEFAULT",
+        "OIPC_SETTINGS_ANTENNAS_DEFAULT",
         "OIPC_SETTINGS_LINK_ID_DEFAULT",
         "OIPC_SETTINGS_LINK_ID_MAX",
     ):
@@ -137,6 +140,12 @@ def main() -> int:
     assert wid["default"] == str(macros["OIPC_SETTINGS_WIDTH_DEFAULT"])
     # The air unit's own width has to match, and stock OpenIPC sends 20 MHz: the menu has to say what the default is for.
     assert re.search(r"onboard radio.*10 or 20", wid.get("help", ""), re.I)
+    assert re.search(r"OpenIPC starts on 20", wid.get("help", ""))
+
+    ant = cfg["antennas"]
+    assert ant["default"] == str(macros["OIPC_SETTINGS_ANTENNAS_DEFAULT"]) and ant["live"] is True
+    # It changes nothing at 10 MHz or with the adapter.
+    assert re.search(r"onboard radio at 20 MHz", ant.get("help", ""))
 
     lid = cfg["link_id"]
     assert lid["min"] == 0

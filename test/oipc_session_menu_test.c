@@ -209,6 +209,7 @@ static void env_common(const char *fake_bin, const char *log_path)
     unsetenv("OIPC_SESSION_CODEC");
     unsetenv("OIPC_SESSION_WIFI_CHANNEL");
     unsetenv("OIPC_SESSION_WIDTH_MHZ");
+    unsetenv("OIPC_SESSION_ANTENNAS");
     unsetenv("OIPC_SESSION_LINK_ID");
 }
 
@@ -616,6 +617,63 @@ static void test_radio_settings_restart(const char *fake_bin)
     }
 }
 
+/* The next run of a child is another process, with this in its arguments. */
+static void wait_new_child(const char *role, const char *log_name, const char *args, int *pid)
+{
+    char path[OIPC_TEST_PATH];
+
+    path_cat(path, sizeof path, g_case, log_name);
+    for (int i = 0; i < 400; i++) {
+        const int now = read_child_pid(role);
+        char *log = now > 0 && now != *pid ? read_all(path) : NULL;
+        const char *last = log;     /* the log keeps the runs before it */
+        int there;
+
+        for (const char *at = log; at != NULL && (at = strstr(at, "argv:")) != NULL; at++) {
+            last = at;
+        }
+        there = last != NULL && strstr(last, args) != NULL;
+        free(log);
+        if (there) {
+            *pid = now;
+            return;
+        }
+        usleep(25000);
+    }
+    fprintf(stderr, "no new %s with %s\n", role, args);
+    assert(0 && "expected a restart with the new setting");
+}
+
+/* Four antennas, one, and four again by the menu's setting: the radio program and oipc_rx start anew each time, and the
+ * viewer stays. */
+static void test_antennas_restart(const char *fake_bin)
+{
+    char log_path[OIPC_TEST_PATH];
+    int radio = 0;
+    int rx = 0;
+    int view;
+    pid_t sup;
+
+    case_begin("antennas");
+    path_cat(log_path, sizeof log_path, g_case, "/run/sup.log");
+    env_common(fake_bin, log_path);
+    write_config("source=onboard\n");
+    sup = start_supervisor();
+    wait_new_child("onboard", "/run/child_onboard.log", "--antennas 4", &radio);
+    wait_new_child("rx", "/run/child_rx.log", "-i ", &rx);
+    wait_pid("view", 8000);
+    view = read_child_pid("view");
+    write_config("source=onboard\nantennas=1\n");
+    wait_new_child("onboard", "/run/child_onboard.log", "--antennas 1", &radio);
+    wait_new_child("rx", "/run/child_rx.log", "-i ", &rx);
+    write_config("source=onboard\nantennas=4\n");
+    wait_new_child("onboard", "/run/child_onboard.log", "--antennas 4", &radio);
+    wait_new_child("rx", "/run/child_rx.log", "-i ", &rx);
+    assert(read_child_pid("view") == view);
+    kill(sup, SIGTERM);
+    assert(waitpid(sup, NULL, 0) == sup);
+}
+
 static void test_invalid_channel_default(const char *fake_bin)
 {
     char log_path[OIPC_TEST_PATH];
@@ -654,12 +712,14 @@ int main(int argc, char **argv)
     test_usb_channel_and_link(argv[1]);
     test_onboard_width(argv[1], "source=onboard\nwidth_mhz=40\nchannel=36\n", "--width 10");
     test_onboard_width(argv[1], "width_mhz=40\n", "--width 10"); /* the source nobody chose */
-    test_onboard_width(argv[1], "channel=149\n", "--width 10"); /* the width nobody chose */
+    test_onboard_width(argv[1], "channel=149\n", "--width 20"); /* the width nobody chose */
+    test_onboard_width(argv[1], "source=onboard\nwidth_mhz=10\n", "--width 10");
     test_onboard_width(argv[1], "source=onboard\nwidth_mhz=20\n", "--width 20");
     test_menu_toggle_start_stop(argv[1]);
     test_menu_supervisor_identity(argv[1]);
     test_menu_stale_pid_not_killed(argv[1]);
     test_radio_settings_restart(argv[1]);
+    test_antennas_restart(argv[1]);
     test_invalid_channel_default(argv[1]);
     {
         char cmd[OIPC_TEST_PATH + 32];

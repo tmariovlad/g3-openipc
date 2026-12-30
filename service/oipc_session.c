@@ -91,6 +91,7 @@ typedef struct {
     oipc_settings_source radio_source;
     int channel;
     int width_mhz;
+    int antennas;
     uint32_t link_id;
     int have_key;
 } oipc_session_children;
@@ -225,6 +226,7 @@ static void read_session_settings(oipc_session_children *ch, oipc_settings *cfg)
         .codec = getenv("OIPC_SESSION_CODEC"),
         .channel = getenv("OIPC_SESSION_WIFI_CHANNEL"),
         .width_mhz = getenv("OIPC_SESSION_WIDTH_MHZ"),
+        .antennas = getenv("OIPC_SESSION_ANTENNAS"),
         .link_id = getenv("OIPC_SESSION_LINK_ID"),
     };
 
@@ -235,6 +237,7 @@ static void read_session_settings(oipc_session_children *ch, oipc_settings *cfg)
     ch->source = cfg->source;
     ch->channel = cfg->channel;
     ch->width_mhz = cfg->width_mhz;
+    ch->antennas = cfg->antennas;
     ch->link_id = cfg->link_id;
     (void)snprintf(ch->codec, sizeof ch->codec, "%s", cfg->codec);
 }
@@ -1080,17 +1083,19 @@ static pid_t spawn_radio(const oipc_session_children *ch, uint32_t channel_id, i
     char ch_hex[16];
     char wifi[12];
     char width[12];
+    char antennas[12];
     char port[12];
 
     (void)snprintf(device, sizeof device, "%s", ch->device_path);
     (void)snprintf(ch_hex, sizeof ch_hex, "%08x", channel_id);
     (void)snprintf(wifi, sizeof wifi, "%d", ch->channel);
     (void)snprintf(width, sizeof width, "%d", width_mhz);
+    (void)snprintf(antennas, sizeof antennas, "%d", ch->antennas);
     (void)snprintf(port, sizeof port, "%d", agg_port);
 
     if (ch->source == OIPC_SETTINGS_SRC_ONBOARD) {
         char *argv[] = {(char *)"oipc_onboard", (char *)"--channel-id", ch_hex, (char *)"--wifi-channel", wifi,
-                        (char *)"--width", width, (char *)"--udp-port", port, NULL};
+                        (char *)"--width", width, (char *)"--antennas", antennas, (char *)"--udp-port", port, NULL};
 
         log_msg("start oipc_onboard channel_id=%s", ch_hex);
         return spawn_program("OIPC_SESSION_ONBOARD_BIN", argv);
@@ -1217,6 +1222,7 @@ static int session_loop(void)
     oipc_settings_source last_source = OIPC_SETTINGS_SRC_USB;
     int last_channel = OIPC_SETTINGS_CHANNEL_DEFAULT;
     int last_width_mhz = OIPC_SETTINGS_WIDTH_DEFAULT;
+    int last_antennas = OIPC_SETTINGS_ANTENNAS_DEFAULT;
     uint32_t last_link_id = OIPC_SETTINGS_LINK_ID_DEFAULT;
     char last_codec[sizeof ch.codec];
 
@@ -1231,11 +1237,12 @@ static int session_loop(void)
     last_source = ch.source;
     last_channel = ch.channel;
     last_width_mhz = ch.width_mhz;
+    last_antennas = ch.antennas;
     last_link_id = ch.link_id;
     (void)snprintf(last_codec, sizeof last_codec, "%s", ch.codec);
 
-    log_msg("oipc_session start source=%s channel=%d width=%d link_id=%u codec=%s key_present=%d",
-            ch.source == OIPC_SETTINGS_SRC_ONBOARD ? "onboard" : "usb", ch.channel, ch.width_mhz,
+    log_msg("oipc_session start source=%s channel=%d width=%d antennas=%d link_id=%u codec=%s key_present=%d",
+            ch.source == OIPC_SETTINGS_SRC_ONBOARD ? "onboard" : "usb", ch.channel, ch.width_mhz, ch.antennas,
             (unsigned)ch.link_id, ch.codec, ch.have_key);
     log_counters(&ctr);
 
@@ -1270,10 +1277,12 @@ static int session_loop(void)
             last_source = ch.source;
             last_channel = ch.channel;
             last_width_mhz = ch.width_mhz;
+            last_antennas = ch.antennas;
             last_link_id = ch.link_id;
-        } else if (ch.channel != last_channel || ch.width_mhz != last_width_mhz || ch.link_id != last_link_id) {
-            log_msg("radio settings changed channel=%d width=%d link_id=%u", ch.channel, ch.width_mhz,
-                    (unsigned)ch.link_id);
+        } else if (ch.channel != last_channel || ch.width_mhz != last_width_mhz || ch.antennas != last_antennas ||
+                   ch.link_id != last_link_id) {
+            log_msg("radio settings changed channel=%d width=%d antennas=%d link_id=%u", ch.channel, ch.width_mhz,
+                    ch.antennas, (unsigned)ch.link_id);
             stop_child_sync(&ch.radio_pid, radio_exit_counter(&ctr, ch.radio_source), OIPC_SESSION_CHILD_STOP_MS);
             stop_child_sync(&ch.rx_pid, &ctr.rx_exits, OIPC_SESSION_CHILD_STOP_MS);
             ch.radio_failures = 0;
@@ -1282,6 +1291,7 @@ static int session_loop(void)
             ch.rx_backoff_until_ms = 0;
             last_channel = ch.channel;
             last_width_mhz = ch.width_mhz;
+            last_antennas = ch.antennas;
             last_link_id = ch.link_id;
         }
         if (strcmp(ch.codec, last_codec) != 0) {

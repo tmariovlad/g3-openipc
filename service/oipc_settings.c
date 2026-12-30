@@ -45,6 +45,7 @@ void oipc_settings_defaults(oipc_settings *out)
     out->source = OIPC_SETTINGS_SRC_ONBOARD;
     out->channel = OIPC_SETTINGS_CHANNEL_DEFAULT;
     out->width_mhz = OIPC_SETTINGS_WIDTH_DEFAULT;
+    out->antennas = OIPC_SETTINGS_ANTENNAS_DEFAULT;
     out->link_id = OIPC_SETTINGS_LINK_ID_DEFAULT;
     (void)snprintf(out->codec, sizeof out->codec, "h265");
 }
@@ -117,6 +118,15 @@ int oipc_settings_parse_width_mhz(const char *value, int *out)
     return 0;
 }
 
+int oipc_settings_parse_antennas(const char *value, int *out)
+{
+    if (value == NULL || out == NULL || (strcmp(value, "1") != 0 && strcmp(value, "4") != 0)) {
+        return -1;
+    }
+    *out = value[0] - '0';
+    return 0;
+}
+
 int oipc_settings_parse_link_id(const char *value, uint32_t *out)
 {
     char *end = NULL;
@@ -177,6 +187,15 @@ static void apply_field_width(oipc_settings *s, const char *value)
     }
 }
 
+static void apply_field_antennas(oipc_settings *s, const char *value)
+{
+    int n;
+
+    if (oipc_settings_parse_antennas(value, &n) == 0) {
+        s->antennas = n;
+    }
+}
+
 static void apply_field_link_id(oipc_settings *s, const char *value)
 {
     uint32_t id;
@@ -208,6 +227,9 @@ void oipc_settings_load(oipc_settings *out, const char *config_text, const oipc_
         if (cfg_line_value(config_text, "width_mhz", v, sizeof v)) {
             apply_field_width(out, v);
         }
+        if (cfg_line_value(config_text, "antennas", v, sizeof v)) {
+            apply_field_antennas(out, v);
+        }
         if (cfg_line_value(config_text, "link_id", v, sizeof v)) {
             apply_field_link_id(out, v);
         }
@@ -225,6 +247,9 @@ void oipc_settings_load(oipc_settings *out, const char *config_text, const oipc_
         }
         if (env_present(env->width_mhz)) {
             apply_field_width(out, env->width_mhz);
+        }
+        if (env_present(env->antennas)) {
+            apply_field_antennas(out, env->antennas);
         }
         if (env_present(env->link_id)) {
             apply_field_link_id(out, env->link_id);

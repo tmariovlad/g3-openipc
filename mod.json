@@ -159,10 +159,18 @@
     "width_mhz": {
       "type": "enum",
       "label": "Channel width (MHz)",
-      "default": "10",
+      "default": "20",
       "options": ["10", "20", "40"],
       "live": true,
-      "help": "Must match the air unit. Onboard radio: 10 or 20 (40 counts as 10). USB adapter: 20 or 40 (10 counts as 20)."
+      "help": "Must match the air unit; OpenIPC starts on 20. Onboard radio: 10 or 20 (40 counts as 10). USB adapter: 20 or 40 (10 counts as 20)."
+    },
+    "antennas": {
+      "type": "enum",
+      "label": "Antennas",
+      "default": "4",
+      "options": ["4", "1"],
+      "live": true,
+      "help": "For the onboard radio at 20 MHz. 4: all four receive together, for more range. 1: try this if there is no picture with 4."
     },
     "link_id": {
       "type": "int",
