@@ -188,6 +188,25 @@ int iqcap_resolve_hook_path(const char *exe_path, char *out, size_t cap)
     return -1;
 }
 
+int iqcap_resolve_own_hook_path(const char *exe_path, char *out, size_t cap)
+{
+    if (!out || cap == 0) return -1;
+    int have_rel = 0;
+    const char *name = exe_path ? strrchr(exe_path, '/') : NULL;
+    const char *bin = NULL;     /* the slash before the program's directory */
+    for (const char *p = exe_path; name && p < name; p++) {
+        if (*p == '/') bin = p;
+    }
+    if (bin) {
+        const int n = snprintf(out, cap, "%.*s/assets/" IQCAP_OWN_HOOK_NAME, (int)(bin - exe_path), exe_path);
+        have_rel = n > 0 && (size_t)n < cap;
+        if (have_rel && access(out, R_OK) == 0) return 0;
+    }
+    const int there = access(IQCAP_OWN_HOOK_DEFAULT_PATH, R_OK) == 0;
+    if (there || !have_rel) snprintf(out, cap, "%s", IQCAP_OWN_HOOK_DEFAULT_PATH);
+    return there ? 0 : -1;
+}
+
 int iqcap_check_live_preflight(const char *analog_dir, const char *hook_path,
                                int *out_lock_fd, char *errbuf, size_t errlen)
 {

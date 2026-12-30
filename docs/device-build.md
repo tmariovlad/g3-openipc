@@ -6,6 +6,9 @@ This mod’s `mod.json` declares the C NDK programs (`openipc_info`, `oipc_sessi
 and exercise the C stack and manifest on the build host; goggles binaries need the Android NDK via
 `./tg dev pack` (tinkerglass SDK pinned in CI).
 
+`build.images` declares one program for the radio's own core, `openipc_radio_hook.bin` ([fw/hook](../fw/hook/README.md)):
+one C file, bare-metal Cortex-M7, no include directories or flags of its own, 5606 of 24576 bytes with NDK 26.1.
+
 ## What tinkerglass eb2565f9 can do today
 
 The builder in upstream tinkerglass at commit `eb2565f9` (`host/cli/src/build.ts`):
@@ -43,12 +46,14 @@ Sources are **not** committed here; see `THIRD-PARTY-NOTICES`.
 
 ## `oipc_onboard`
 
-`service/oipc_onboard.c` with `service/onboard/` is C and is declared in `build.bins`. The host tests
-(`test/lane-o-onb-*.sh`) do not compile its `__ANDROID__` parts: only an NDK build does. It is built
-for the goggles' processor (`-march=armv8.2-a+dotprod+fp16`); the host checks leave that flag out.
+`service/oipc_onboard.c` with `service/onboard/` is C and is declared in `build.bins`. The host tests compile its
+`__ANDROID__` parts only in `test/lane-o-onb-radio.sh`, with a faked radio; the code that loads and restores the radio
+runs in no host test. It is built for the goggles' processor (`-march=armv8.2-a+dotprod+fp16`); the host checks leave
+that flag out.
 
-It needs the Analog FPV mod installed and on: it loads that mod's `radio_hook.bin`, and that mod says
-whether an O4 aircraft is armed. Without it the program ends before it touches the radio, so a first
+It needs the Analog FPV mod installed and on: that mod says whether an O4 aircraft is armed, and for 10 MHz its
+`radio_hook.bin` is loaded. For 20 MHz `openipc_radio_hook.bin` from this mod's `assets` directory is loaded. Without
+the Analog mod, or without the file for the chosen width, the program ends before it touches the radio, so a first
 test of the picture alone (`oipc_view` fed with RTP on loopback port 5600) is safe with this package.
 
 ## Checking a release

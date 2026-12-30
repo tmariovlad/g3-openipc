@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import struct
 import sys
 import time
@@ -32,10 +33,17 @@ RATE_10M = 10_000_000
 RESAMPLE_UP = 192
 RESAMPLE_DOWN = 125
 RESAMPLE_TAPS = 24
-# Match service/onboard/ofdm_types.h onboard burst capture limits.
-OFDM_MAX_PSDU_BYTES = 2048
-OFDM_MAX_BURST_10M = 18_000
-OFDM_MAX_BURST_RAW = 26_624
+
+
+def decoder_limit(name: str) -> int:
+    """A buffer size of the decoder, from its own source"""
+    text = (Path(__file__).resolve().parent.parent / "service" / "onboard" / "ofdm_types.h").read_text(encoding="utf-8")
+    return int(re.search(rf"^#define\s+{name}\s+(\d+)", text, re.M).group(1))
+
+
+OFDM_MAX_PSDU_BYTES = decoder_limit("OFDM_MAX_PSDU_BYTES")
+OFDM_MAX_BURST_10M = decoder_limit("OFDM_MAX_BURST_10M")
+OFDM_MAX_BURST_RAW = decoder_limit("OFDM_MAX_BURST_RAW")
 # 10 -> 15.36 MS/s interpolation source is Nyquist-limited at 5.00 MHz.
 # Keep a transition band below 5 MHz for image rejection in this direction.
 RESAMPLE_CUTOFF_HZ = 4_750_000.0
@@ -341,12 +349,39 @@ def resample_10_to_1536(sig: np.ndarray) -> np.ndarray:
     return np.array(out, dtype=np.complex128)
 
 
+def bpsk_sig_symbol(coded48: Sequence[int], sym_idx: int, axis: complex) -> np.ndarray:
+    """One header symbol: 48 coded bits on the real axis (axis 1) or on the imaginary one (axis 1j)."""
+    f = np.zeros(64, dtype=np.complex128)
+    p = PILOT_POL[sym_idx]
+    for idx, pv in zip(PILOT_IDX, (p, p, p, -p)):
+        f[idx] = pv + 0j
+    for b, idx in zip(interleave_bits(coded48, INT_48), DATA_IDX_48):
+        f[idx] = axis if b else -axis
+    return ofdm_symbol(f)
+
+
+def lsig_symbol(rate_val: int, length: int) -> np.ndarray:
+    lsig_bits = [(rate_val >> i) & 1 for i in range(4)] + [0]
+    lsig_bits += [(length >> i) & 1 for i in range(12)]
+    lsig_bits.append(sum(lsig_bits) & 1)
+    lsig_bits += [0] * 6
+    return bpsk_sig_symbol(bcc_encode_r12(lsig_bits), 0, 1.0 + 0j)
+
+
 def modulate_ht10_psdu(
     psdu: bytes,
     mcs: int,
     scrambler_seed: int = 0x5D,
     data_gain: float = 1.0,
+    *,
+    announce_mcs: int | None = None,
+    stbc: int = 0,
+    ldpc: bool = False,
+    short_gi: bool = False,
+    bw40: bool = False,
 ) -> np.ndarray:
+    """The keyword options only change what HT-SIG announces, except short_gi, which also shortens the data symbols:
+    the data stay one BCC coded stream of `mcs`. Enough for a receiver that reads the header."""
     if mcs not in HT_NDBPS:
         raise ValueError(f"unsupported HT MCS {mcs} (use 1–4)")
     lstf, lltf = build_lstf_lltf()
@@ -354,45 +389,29 @@ def modulate_ht10_psdu(
     psdu_len = len(psdu)
     qam16 = mcs in (3, 4)
 
-    rate_val = LSIG_RATE_6MBPS
     n_syms_data = math.ceil((16 + psdu_len * 8 + 6) / float(HT_NDBPS[mcs]))
     # HT-mixed L-SIG LENGTH covers HT-SIG×2 + HT-STF + HT-LTF + N_SYM data (3 µs/symbol).
-    lsig_len = min(4095, 3 * n_syms_data + 9)
-    lsig_bits = [(rate_val >> i) & 1 for i in range(4)] + [0]
-    lsig_bits += [(lsig_len >> i) & 1 for i in range(12)]
-    lsig_bits.append(sum(lsig_bits) & 1)
-    lsig_bits += [0] * 6
-    lsig_coded = interleave_bits(bcc_encode_r12(lsig_bits), INT_48)
-    f = np.zeros(64, dtype=np.complex128)
-    p = PILOT_POL[0]
-    for idx, pv in zip(PILOT_IDX, (p, p, p, -p)):
-        f[idx] = pv + 0j
-    for b, idx in zip(lsig_coded, DATA_IDX_48):
-        f[idx] = (1.0 if b else -1.0) + 0j
-    parts.append(ofdm_symbol(f))
+    parts.append(lsig_symbol(LSIG_RATE_6MBPS, min(4095, 3 * n_syms_data + 9)))
 
     ht = [0] * 48
     for i in range(7):
-        ht[i] = (mcs >> i) & 1
-    ht[7] = 0
+        ht[i] = ((mcs if announce_mcs is None else announce_mcs) >> i) & 1
+    ht[7] = int(bw40)
     for i in range(16):
         ht[8 + i] = (psdu_len >> i) & 1
     ht[24] = 1
     ht[25] = 1
     ht[26] = 1
+    ht[28] = stbc & 1
+    ht[29] = (stbc >> 1) & 1
+    ht[30] = int(ldpc)
+    ht[31] = int(short_gi)
     crc = htsig_crc8(ht[:34])
     for i in range(8):
         ht[34 + i] = (crc >> (7 - i)) & 1
     ht_coded = bcc_encode_r12(ht)
     for s in range(2):
-        sym_bits = interleave_bits(ht_coded[s * 48 : (s + 1) * 48], INT_48)
-        f = np.zeros(64, dtype=np.complex128)
-        p = PILOT_POL[1 + s]
-        for idx, pv in zip(PILOT_IDX, (p, p, p, -p)):
-            f[idx] = pv + 0j
-        for b, idx in zip(sym_bits, DATA_IDX_48):
-            f[idx] = 1j if b else -1j
-        parts.append(ofdm_symbol(f))
+        parts.append(bpsk_sig_symbol(ht_coded[s * 48 : (s + 1) * 48], 1 + s, 1j))
 
     parts.append(lstf[:80])
     parts.append(ofdm_symbol(HTLTF_FREQ.astype(np.complex128)))
@@ -437,7 +456,7 @@ def modulate_ht10_psdu(
                 iv = (2 * b0 - 1) * (2 - (2 * b1 - 1))
                 qv = (2 * b2 - 1) * (2 - (2 * b3 - 1))
                 f[idx] = complex(iv * SQRT10_INV, qv * SQRT10_INV)
-        sym = ofdm_symbol(f)
+        sym = ofdm_symbol(f, 8 if short_gi else OFDM_CP_LEN)
         if data_gain != 1.0:
             sym = sym * data_gain
         parts.append(sym)
@@ -820,7 +839,7 @@ def _decode_lsig_fields(Y: np.ndarray) -> tuple[int, int]:
     return rate, length
 
 
-def _decode_htsig_fields(Y1: np.ndarray, Y2: np.ndarray) -> tuple[int, int]:
+def _decode_htsig_bits(Y1: np.ndarray, Y2: np.ndarray) -> list[int]:
     coded: list[int] = []
     for i, Y in enumerate((Y1, Y2), start=1):
         _assert_legacy_pilots(Y, i, "HT-SIG")
@@ -828,12 +847,17 @@ def _decode_htsig_fields(Y1: np.ndarray, Y2: np.ndarray) -> tuple[int, int]:
         coded.extend(deinterleave_bits(rx, INT_48))
     ht_bits = _viterbi_r12_hard([6 if b else -6 for b in coded], 48, tail_zero=True)
     ht = ht_bits[:42]
-    mcs = sum((ht[i] & 1) << i for i in range(7))
-    psdu_len = sum((ht[8 + i] & 1) << i for i in range(16))
     crc = htsig_crc8(ht[:34])
     crc_rx = sum((ht[34 + i] & 1) << (7 - i) for i in range(8))
     if crc != crc_rx:
         raise AssertionError("HT-SIG CRC mismatch")
+    return ht
+
+
+def _decode_htsig_fields(Y1: np.ndarray, Y2: np.ndarray) -> tuple[int, int]:
+    ht = _decode_htsig_bits(Y1, Y2)
+    mcs = sum((ht[i] & 1) << i for i in range(7))
+    psdu_len = sum((ht[8 + i] & 1) << i for i in range(16))
     return mcs, psdu_len
 
 

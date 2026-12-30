@@ -9,7 +9,7 @@
   "name": "OpenIPC",
   "version": "0.1.0",
   "summary": "Receive OpenIPC (wfb-ng) video on DJI Goggles 3 with the goggles' own radio.",
-  "description": "Work in progress. The goggles' own radio receives a 10 MHz wfb-ng link; the Analog FPV mod must be installed and on, because its radio program is used. The onboard radio program (oipc_onboard, service/onboard/) is compiled for the goggles but has never run on them; neither has the rest of this mod. The air unit must transmit 10 MHz, MCS 1 to 4, without STBC and LDPC. A USB Wi-Fi adapter is the second way to receive: that C++ program (oipc_usb) is host-tested only against stubs and is not in build.bins because stock tinkerglass cannot produce it yet. Both radio programs feed one wfb-ng decryptor (oipc_rx) and RTP player (oipc_view).",
+  "description": "Work in progress. The goggles' own radio receives a wfb-ng link of 10 MHz with the Analog FPV mod's radio program, or of 20 MHz with this mod's own; the Analog FPV mod must be installed and on for both, because it also tells whether an O4 aircraft is armed. The onboard radio program (oipc_onboard, service/onboard/) is compiled for the goggles but has never run on them; neither has the rest of this mod. The air unit must transmit the width that is set, MCS 1 to 4, without STBC and LDPC. A USB Wi-Fi adapter is the second way to receive: that C++ program (oipc_usb) is host-tested only against stubs and is not in build.bins because stock tinkerglass cannot produce it yet. Both radio programs feed one wfb-ng decryptor (oipc_rx) and RTP player (oipc_view).",
   "authors": [
     {
       "name": "wdunn001",
@@ -23,7 +23,7 @@
     "core.menu": "^1.0.0"
   },
   "capabilities": [
-    "restarts the goggles' O4 radio with the Analog FPV mod's receive program in its RAM while it runs, and with DJI's firmware afterwards",
+    "restarts the goggles' O4 radio with a receive program in its RAM while it runs (the Analog FPV mod's, or this mod's own for 20 MHz), and with DJI's firmware afterwards",
     "switches off the goggles' 2.4 GHz link to DJI's remotes while the onboard radio is used",
     "shows the received picture over DJI's UI while there is one",
     "keeps the ground station key you upload (gs.key) in the mod's data directory"
@@ -103,6 +103,13 @@
         "include": ["include"],
         "libs": ["dl", "m"]
       }
+    },
+    "images": {
+      "openipc_radio_hook.bin": {
+        "src": "fw/hook/hook.c",
+        "ld": "fw/hook/hook.ld",
+        "max": 24576
+      }
     }
   },
   "menu": [
@@ -148,10 +155,10 @@
     "width_mhz": {
       "type": "enum",
       "label": "Channel width (MHz)",
-      "default": "20",
+      "default": "10",
       "options": ["10", "20", "40"],
       "live": true,
-      "help": "Onboard radio uses 10 MHz only; USB maps 10 to 20 MHz for devourer."
+      "help": "Must match the air unit. Onboard radio: 10 or 20 (40 counts as 10). USB adapter: 20 or 40 (10 counts as 20)."
     },
     "link_id": {
       "type": "int",

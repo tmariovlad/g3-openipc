@@ -41,6 +41,8 @@
 #include <unistd.h>
 
 #ifdef __ANDROID__
+#include "oipc_radio_hook.h"
+
 #include <dirent.h>
 #include <linux/usbdevice_fs.h>
 #include <poll.h>
@@ -68,6 +70,15 @@
 #define SP2_REFUSALS 2
 #define SP2_LAT_RING          256u
 #define SP2_DEFAULT_GAIN_DB   (-5)
+/* Rounding to 8 bits is 4.6 of the radio's steps, the receiver's own noise 0.33 at 0 dB (OpenOFDM, view/gain.h, at half
+ * this bandwidth; here 3 dB more). They are equal at about +20 dB: below it a weak signal drowns in the rounding. The
+ * price is that a strong one clips, from about -95 + 66 - 20 = -49 dBm at its peaks (the level formula of OpenOFDM's
+ * view/iq_capture.c). FALCON_GAIN_DB sets another. */
+#define SP2_DEFAULT_GAIN_20_DB 20
+#define SP2_CLIP_PEAK          120u        /* of 127 */
+#define SP2_CLIP_TELL_US       10000000ULL /* say it again */
+/* At 20 MHz the radio sends one antenna. 2 is the one its program prefers and OpenOFDM's recorder falls back to. */
+#define SP2_ONE_ANT_DEFAULT   2
 #define SP2_ANT_HEALTHY_RATE  50.0
 #define SP2_ANT_HEALTHY_RATIO 0.50
 #define SP2_ANT_LOSS_RATE     20.0
@@ -138,14 +149,29 @@ typedef struct {
     uint32_t ts_ms;
 } sp2_out_slot_t;
 
+/* What the longest burst can hold, at 30.72 MS/s: a frame takes 40 us (1228 samples) with one data symbol, and a symbol of
+ * 4 us (3072/25 samples) has 260 data bits at the fastest rate of one spatial stream. Half-clocked frames are the same,
+ * sample for sample. */
+#define SP2_BURST_FRAMES      (OFDM_MAX_BURST_RAW / 1228u + 1u)
+#define SP2_BURST_BYTES       (OFDM_MAX_BURST_RAW * 1625u / 6144u)
+_Static_assert(SP2_BURST_BYTES >= SP2_OUT_MAX_BYTES, "a burst holds the longest frame");
+
+/* The decoded frames of one burst, in the order they were sent */
+typedef struct {
+    size_t   count, used;       /* frames, and bytes in data */
+    struct {
+        size_t len;
+        int    have_meta;
+        ofdm_pkt_meta_t meta;
+    } frame[SP2_BURST_FRAMES];
+    uint8_t  data[SP2_BURST_BYTES];
+} sp2_frames_t;
+
 typedef struct {
     int      ready;
-    int      have_meta;
-    size_t   len;
     uint32_t ts_ms;
     uint64_t seq;
-    ofdm_pkt_meta_t meta;
-    uint8_t  data[SP2_OUT_MAX_BYTES];
+    sp2_frames_t frames;
 } sp2_reorder_slot_t;
 
 typedef struct {
@@ -189,7 +215,8 @@ typedef struct {
     uint64_t reorder_wait_since_ns;
     uint64_t reorder_hold_ns;
     uint64_t reorder_to;        /* reorder window timeouts / forced skips */
-    uint64_t reorder_drop;      /* late bursts dropped rather than emitted out of order */
+    uint64_t reorder_drop;      /* frames of late bursts, dropped rather than emitted out of order */
+    uint64_t frame_drop;        /* frames that did not fit in their burst's slot */
     uint32_t last_out_ts_ms;    /* last emitted capture time (monotonic clamp) */
     int have_out_ts;
     size_t o_head, o_tail, o_count;
@@ -243,6 +270,9 @@ typedef struct {
     int th_workers_started;
 
 #ifdef __ANDROID__
+    const struct sp2_stream *stream;
+    uint32_t stream_flags;
+    int one_ant;                /* the antenna a one-antenna stream has, -1 when all four come */
     char analog_dir[256];
     char run_root[256];
     char hook_path[512];
@@ -313,17 +343,25 @@ static void sp2_out_push_locked(sp2_ctx_t *s, const uint8_t *data, size_t len, u
     pthread_cond_signal(&s->o_cv);
 }
 
+/* Hands on what a burst gave and frees its slot. */
+static void sp2_emit_locked(sp2_ctx_t *s, sp2_reorder_slot_t *rs)
+{
+    const sp2_frames_t *f = &rs->frames;
+    const uint8_t *data = f->data;
+    for (size_t i = 0; rs->ready && i < f->count; i++) {
+        sp2_out_push_locked(s, data, f->frame[i].len, rs->ts_ms, &f->frame[i].meta, f->frame[i].have_meta);
+        data += f->frame[i].len;
+    }
+    rs->ready = 0;
+}
+
 static void sp2_reorder_flush_locked(sp2_ctx_t *s, uint64_t now_ns)
 {
     for (;;) {
         for (;;) {
             sp2_reorder_slot_t *rs = &s->reorder[s->o_next_seq % SP2_REORDER_SLOTS];
             if (!rs->ready || rs->seq != s->o_next_seq) break;
-            if (rs->len > 0) {
-                sp2_out_push_locked(s, rs->data, rs->len, rs->ts_ms,
-                                    rs->have_meta ? &rs->meta : NULL, rs->have_meta);
-            }
-            rs->ready = 0;
+            sp2_emit_locked(s, rs);
             s->o_next_seq++;
         }
 
@@ -364,13 +402,7 @@ static void sp2_reorder_flush_locked(sp2_ctx_t *s, uint64_t now_ns)
             if (max_seq < s->o_next_seq + SP2_REORDER_SLOTS) {
                 for (uint64_t seq = s->o_next_seq; seq <= max_seq; seq++) {
                     sp2_reorder_slot_t *rs = &s->reorder[seq % SP2_REORDER_SLOTS];
-                    if (rs->ready && rs->seq == seq) {
-                        if (rs->len > 0) {
-                            sp2_out_push_locked(s, rs->data, rs->len, rs->ts_ms,
-                                                rs->have_meta ? &rs->meta : NULL, rs->have_meta);
-                        }
-                        rs->ready = 0;
-                    }
+                    if (rs->seq == seq) sp2_emit_locked(s, rs);
                 }
                 s->o_next_seq = max_seq + 1u;
             } else {
@@ -383,9 +415,7 @@ static void sp2_reorder_flush_locked(sp2_ctx_t *s, uint64_t now_ns)
     }
 }
 
-static void sp2_seq_complete(sp2_ctx_t *s, uint64_t seq, uint64_t enq_ns,
-                             const uint8_t *data, size_t len, uint32_t ts_ms,
-                             const ofdm_pkt_meta_t *meta, int have_meta)
+static void sp2_seq_complete(sp2_ctx_t *s, uint64_t seq, uint64_t enq_ns, const sp2_frames_t *f, uint32_t ts_ms)
 {
     uint64_t now_ns = sp2_now_ns();
     uint32_t lat_us = (uint32_t)((now_ns > enq_ns ? (now_ns - enq_ns) : 0u) / 1000ULL);
@@ -398,10 +428,9 @@ static void sp2_seq_complete(sp2_ctx_t *s, uint64_t seq, uint64_t enq_ns,
     /* If a slow worker lags far behind, advance window so pipeline never stalls. */
     while (seq >= s->o_next_seq + SP2_REORDER_SLOTS) {
         sp2_reorder_slot_t *old = &s->reorder[s->o_next_seq % SP2_REORDER_SLOTS];
-        if (old->ready && old->seq == s->o_next_seq && old->len > 0) {
+        if (old->ready && old->seq == s->o_next_seq && old->frames.count > 0) {
             s->reorder_to++;
-            sp2_out_push_locked(s, old->data, old->len, old->ts_ms,
-                                old->have_meta ? &old->meta : NULL, old->have_meta);
+            sp2_emit_locked(s, old);
         }
         old->ready = 0;
         s->o_next_seq++;
@@ -410,34 +439,27 @@ static void sp2_seq_complete(sp2_ctx_t *s, uint64_t seq, uint64_t enq_ns,
     if (seq < s->o_next_seq) {
         /* Late burst after a timeout: never emit it out of order (that scrambles SBI
          * blocks and wipes video sync). Drop it; the block-id gap is handled downstream. */
-        if (len > 0) s->reorder_drop++;
+        s->reorder_drop += f->count;
         pthread_mutex_unlock(&s->o_mu);
         return;
     }
     sp2_reorder_slot_t *rs = &s->reorder[seq % SP2_REORDER_SLOTS];
-    if (rs->ready && rs->seq != seq && rs->len > 0) {
-        sp2_out_push_locked(s, rs->data, rs->len, rs->ts_ms,
-                            rs->have_meta ? &rs->meta : NULL, rs->have_meta);
-    }
+    if (rs->seq != seq) sp2_emit_locked(s, rs);
     rs->ready = 1;
     rs->seq = seq;
-    rs->len = len;
     rs->ts_ms = ts_ms;
-    rs->have_meta = (have_meta && meta) ? 1 : 0;
-    if (rs->have_meta && meta) rs->meta = *meta;
-    if (len > 0) memcpy(rs->data, data, len);
+    rs->frames.count = f->count;
+    rs->frames.used = f->used;
+    memcpy(rs->frames.frame, f->frame, f->count * sizeof(f->frame[0]));
+    memcpy(rs->frames.data, f->data, f->used);
     sp2_reorder_flush_locked(s, now_ns);
     pthread_mutex_unlock(&s->o_mu);
 }
 
 typedef struct {
     sp2_ctx_t *s;
-    int got_mpdu;
-    int have_meta;
-    size_t pay_len;
     uint32_t ts_ms;
-    ofdm_pkt_meta_t meta;
-    uint8_t pay[SP2_OUT_MAX_BYTES];
+    sp2_frames_t frames;
 } sp2_worker_cb_t;
 
 static void sp2_on_burst_common(sp2_ctx_t *s,
@@ -533,8 +555,11 @@ static void sp2_on_burst_common(sp2_ctx_t *s,
 static void sp2_on_burst(const int8_t *i_raw, const int8_t *q_raw,
                          size_t n_raw, uint8_t ant_used, void *user)
 {
-    sp2_on_burst_common((sp2_ctx_t *)user, i_raw, q_raw, NULL, NULL, NULL,
-                        n_raw, ant_used, 0xFFu);
+    sp2_ctx_t *s = (sp2_ctx_t *)user;
+#ifdef __ANDROID__
+    if (s->one_ant >= 0) ant_used = (uint8_t)s->one_ant;    /* the squelch counts it as the first */
+#endif
+    sp2_on_burst_common(s, i_raw, q_raw, NULL, NULL, NULL, n_raw, ant_used, 0xFFu);
 }
 
 static void sp2_on_burst2(const int8_t *i1, const int8_t *q1,
@@ -555,16 +580,20 @@ static void sp2_on_mpdu(const uint8_t *psdu, size_t len,
                         const ofdm_pkt_meta_t *meta, void *user)
 {
     sp2_worker_cb_t *cb = (sp2_worker_cb_t *)user;
-    if (!psdu || len == 0u || len > SP2_OUT_MAX_BYTES) return;
-    if (meta) {
-        cb->meta = *meta;
-        cb->have_meta = 1;
-    } else {
-        cb->have_meta = 0;
+    sp2_frames_t *f = &cb->frames;
+    if (!psdu || len == 0u) return;
+    if (len > SP2_OUT_MAX_BYTES || f->count == SP2_BURST_FRAMES || len > SP2_BURST_BYTES - f->used) {
+        if (__atomic_fetch_add(&cb->s->frame_drop, 1u, __ATOMIC_RELAXED) == 0u) {
+            fprintf(stderr, "oipc_onboard: a burst had more frames than fit, the rest is lost (frame_drop counts them)\n");
+        }
+        return;
     }
-    memcpy(cb->pay, psdu, len);
-    cb->pay_len = len;
-    cb->got_mpdu = 1;
+    f->frame[f->count].len = len;
+    f->frame[f->count].have_meta = meta != NULL;
+    if (meta) f->frame[f->count].meta = *meta;
+    memcpy(f->data + f->used, psdu, len);
+    f->used += len;
+    f->count++;
 }
 
 /* What the air unit sends that cannot be received, counted apart */
@@ -667,8 +696,7 @@ static void *sp2_worker_thread(void *arg)
 
         ofdm_rx_set_retry_tier(rx, sp2_load_tier(q_depth));
 
-        cb.got_mpdu = 0;
-        cb.pay_len = 0;
+        cb.frames.count = cb.frames.used = 0;
         /* Capture/enqueue time, NOT worker completion time: concurrent workers finish out
          * of order, and completion timestamps went backwards on the wire-ordered queue,
          * making falcon_core restart streams several times per second. */
@@ -747,9 +775,7 @@ static void *sp2_worker_thread(void *arg)
             __atomic_fetch_add(&s->dec_attempts, cur_att - prev_attempts, __ATOMIC_RELAXED);
             prev_attempts = cur_att;
         }
-        sp2_seq_complete(s, local_seq, local_enq_ns,
-                         cb.pay, cb.got_mpdu ? cb.pay_len : 0u, cb.ts_ms,
-                         cb.have_meta ? &cb.meta : NULL, cb.have_meta);
+        sp2_seq_complete(s, local_seq, local_enq_ns, &cb.frames, cb.ts_ms);
     }
 
     const ofdm_stage_stats_t *st = ofdm_rx_stats(rx);
@@ -760,11 +786,7 @@ static void *sp2_worker_thread(void *arg)
         /* Drain any remaining reorder entries on clean shutdown. */
         for (size_t i = 0; i < SP2_REORDER_SLOTS; i++) {
             sp2_reorder_slot_t *rs = &s->reorder[(s->o_next_seq + i) % SP2_REORDER_SLOTS];
-            if (rs->ready && rs->len > 0) {
-                sp2_out_push_locked(s, rs->data, rs->len, rs->ts_ms,
-                                    rs->have_meta ? &rs->meta : NULL, rs->have_meta);
-            }
-            rs->ready = 0;
+            sp2_emit_locked(s, rs);
         }
     }
     pthread_cond_broadcast(&s->o_cv);
@@ -811,20 +833,24 @@ static void sp2_squelch_flush(sp2_ctx_t *s, ofdm_rx_t *sq_rx, uint8_t fmt)
 #ifdef __ANDROID__
 
 #define SP2_URBS            128
-#define SP2_CHUNK_FRAMES    64u
 #define SP2_RADIO_FRAME_MAX 32768u
 #define SP2_HOOK_MAGIC      0x494a444fu
 #define SP2_IQP_MAGIC       0x31505149u
 #define SP2_IQP_STATS_MAGIC 0x53505149u
 #define SP2_IQP_FMT_IQ8X4   4u
+#define SP2_IQP_FMT_IQ88    12u
 #define SP2_IQP_FMT_MASK    0x0fu
+#define SP2_IQP_F_IQ88      0x0001u      /* with OFDM30: 8 bits instead of 4 */
 #define SP2_IQP_F_CONTINUE  0x0002u
 #define SP2_IQP_F_KEEP      0x0004u
 #define SP2_IQP_F_CACHED    0x0008u
 #define SP2_IQP_F_HOLD      0x0020u
 #define SP2_IQP_F_FOUR      0x0080u
 #define SP2_IQP_F_BW(c)     (((uint32_t)(c) & 15u) << 8)
-#define SP2_IQP_F_STRIDE(w) (((uint32_t)(w) & 15u) << 12)
+#define SP2_IQP_F_OFDM30    0x00200000u  /* one antenna's 30.72 MS/s as they are */
+#define SP2_IQP_F_WIDE_RF   0x10000000u  /* filters of +/-16.5 MHz instead of about +/-9.5 MHz */
+#define SP2_IQP_F_NCO_500K  0x20000000u
+#define SP2_IQP_SHIFT_MAX   8u
 #define SP2_STATUS_N(st)    ((st) & 0xffffu)
 #define SP2_STATUS_FMT(st)  (((st) >> 16) & 0xffu)
 #define SP2_CMD_STREAM      15u
@@ -846,6 +872,29 @@ struct sp2_iqp_stats {
     uint32_t magic, frames, samples, lost, ticks;
     uint32_t pack_cycles_lo, pack_cycles_hi, cycles_per_tick, ccr, max_backlog;
     uint32_t usb_cycles_lo, usb_cycles_hi, paused, pauses;
+};
+
+#define SP2_IQP_STATS_MAX   256u
+
+/*
+ * What the radio is asked for. The requests and frames are those of OpenOFDM's iq_pack.h and view/radio.c.
+ *
+ * 20 MHz: 31744-byte frames of 15864 samples, 0.516 ms each and 61.4 MB/s, 48 to a request. The transfers stay 32 KiB,
+ * one packet more than the frame, so that the empty packet after a frame ends the frame's own transfer.
+ */
+struct sp2_stream {
+    uint32_t fmt, bytes_per_sample, frame_samples, chunk_frames, flags;
+    uint8_t iq_fmt;             /* for the squelch */
+};
+
+static const struct sp2_stream SP2_STREAM_10 = {
+    SP2_IQP_FMT_IQ8X4, 8u, (SP2_RADIO_FRAME_MAX - 1024u - (unsigned)sizeof(struct sp2_iqp_hdr)) / 8u, 64u,
+    SP2_IQP_F_CACHED | SP2_IQP_F_HOLD | SP2_IQP_F_FOUR | SP2_IQP_F_BW(4u), FIQ1_FMT_IQ8X4
+};
+static const struct sp2_stream SP2_STREAM_20 = {
+    SP2_IQP_FMT_IQ88, 2u, (SP2_RADIO_FRAME_MAX - 1024u - (unsigned)sizeof(struct sp2_iqp_hdr)) / 2u, 48u,
+    SP2_IQP_F_CACHED | SP2_IQP_F_HOLD | SP2_IQP_F_BW(5u) | SP2_IQP_F_OFDM30 | SP2_IQP_F_WIDE_RF | SP2_IQP_F_IQ88,
+    FIQ1_FMT_IQ8
 };
 
 /* File-scope URB arrays avoid clang -Wgnu-variable-sized-type-not-at-end. */
@@ -952,14 +1001,17 @@ static int sp2_read_exact(sp2_usb_t *u, void *dst, unsigned n, const volatile in
 
 /* Unconditional raw-ADC peak/saturation sensing across raw USB IQ frames.
  * Runs regardless of squelch burst detection so heavy saturation can never blind AGC. */
-static void sp2_sample_raw_adc(sp2_ctx_t *s, const uint8_t *iq8x4, uint32_t n_samps)
+static void sp2_sample_raw_adc(sp2_ctx_t *s, const uint8_t *iq, uint32_t n_samps)
 {
-    const int8_t *samples = (const int8_t *)iq8x4;
+    const int8_t *samples = (const int8_t *)iq;
+    const size_t stride = s->stream->bytes_per_sample;
     const uint32_t sn = (n_samps > 256u) ? 256u : n_samps;
     if (sn == 0u) return;
 
     int start_a = 0, end_a = 4;
-    if (s->forced_ant >= 0) {
+    if (s->one_ant >= 0) {
+        end_a = 1;
+    } else if (s->forced_ant >= 0) {
         start_a = s->forced_ant & 3;
         end_a = start_a + 1;
     }
@@ -978,8 +1030,8 @@ static void sp2_sample_raw_adc(sp2_ctx_t *s, const uint8_t *iq8x4, uint32_t n_sa
         uint64_t sum_sq = 0, sat_cnt = 0;
         uint32_t peak = 0;
         for (uint32_t i = 0; i < sn; i++) {
-            int32_t iv = samples[(size_t)i * 8u + off];
-            int32_t qv = samples[(size_t)i * 8u + off + 1u];
+            int32_t iv = samples[(size_t)i * stride + off];
+            int32_t qv = samples[(size_t)i * stride + off + 1u];
             si += iv;
             sq += qv;
             sum_sq += (uint64_t)(iv * iv + qv * qv);
@@ -1016,8 +1068,21 @@ static void sp2_sample_raw_adc(sp2_ctx_t *s, const uint8_t *iq8x4, uint32_t n_sa
     if (f_peak > s->agc_raw_peak) s->agc_raw_peak = f_peak;
     s->agc_raw_sat += (uint64_t)f_sat;
     s->agc_raw_cnt += (uint64_t)sn;
-    if (f_peak >= 120u) {
+    if (f_peak >= SP2_CLIP_PEAK) {
         __atomic_store_n(&s->last_clip_us, sp2_now_us(), __ATOMIC_RELEASE);
+    }
+}
+
+/* A frame's 8 bits are bits [shift+7 : shift] of the radio's samples, which are 12 bits: v stands for
+ * (2v+1) << (shift-1). This mod's program always sends the top 8, on the scale of the four-antenna stream, so that the
+ * squelch, the burst levels and the gain control mean the same at both widths. OpenOFDM's program for the same stream
+ * picks the shift per frame, and the level would jump inside a packet: bring such frames to the one scale. */
+static void sp2_level_frame(int8_t *iq, uint32_t n_samps, uint32_t shift)
+{
+    if (shift == OIPC_HOOK_SHIFT) return;
+    for (uint32_t i = 0; i < n_samps * 2u; i++) {
+        const int v = iq[i] * (1 << shift) >> OIPC_HOOK_SHIFT;
+        iq[i] = (int8_t)(v > 127 ? 127 : v < -128 ? -128 : v);
     }
 }
 
@@ -1055,6 +1120,7 @@ static void *sp2_watchdog_thread(void *arg)
     int hushed = 0;
     uint32_t steps = 0;
     int64_t known_ms = sp2_uptime_ms();
+    uint64_t clip_told_us = 0;
     while (!__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
         struct timespec req = { .tv_sec = 0, .tv_nsec = 500000000L };
         nanosleep(&req, NULL);
@@ -1076,6 +1142,12 @@ static void *sp2_watchdog_thread(void *arg)
                 sp2_fatal(s, EIO, "the radio's guardian is gone -- stopped SDR");
                 break;
             }
+        }
+        const uint64_t clip_us = __atomic_load_n(&s->last_clip_us, __ATOMIC_ACQUIRE);
+        if (s->bw_mhz == 20 && !s->agc_en && clip_us != 0 &&
+            (clip_told_us == 0 || clip_us > clip_told_us + SP2_CLIP_TELL_US)) {
+            clip_told_us = clip_us;
+            fprintf(stderr, "oipc_onboard: the signal clips at a gain of %d dB, set FALCON_GAIN_DB lower\n", s->gain_db);
         }
         if (!hushed && oipc_gfsk_may_stop(now_ms)) {
             hushed = 1;
@@ -1115,25 +1187,56 @@ static int sp2_stream_chunk(sp2_ctx_t *s, sp2_usb_t *u, const sp2_req_t *q, cons
     }
     uint32_t nf = SP2_STATUS_N(r.status);
     uint32_t fmt = SP2_STATUS_FMT(r.status);
-    uint32_t fbytes = nf * 8u + (uint32_t)sizeof(struct sp2_iqp_hdr);
-    if (fmt != SP2_IQP_FMT_IQ8X4 || fbytes > SP2_RADIO_FRAME_MAX) return -1;
+    const struct sp2_stream *st_want = s->stream;
+    const uint32_t bps = st_want->bytes_per_sample;
+    uint32_t fbytes = nf * bps + (uint32_t)sizeof(struct sp2_iqp_hdr);
+    if (st_want->fmt == SP2_IQP_FMT_IQ88 && r.status == 0u && r.len == 0u) {
+        /* It does not depend on the moment: asking again gets the same answer. */
+        sp2_fatal(s, EPROTO, q->a[3] & SP2_IQP_F_NCO_500K
+                  ? "the radio's program refuses the stream, perhaps because of the 500 kHz shift (OIPC_ONBOARD_NCO) -- "
+                    "restoring O4"
+                  : "the radio's program refuses the stream -- restoring O4");
+        return -1;
+    }
+    if (st_want->fmt == SP2_IQP_FMT_IQ88 && nf > 0u && fmt != SP2_IQP_FMT_IQ88) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "the radio's program does not send 8-bit samples at 30.72 MS/s (format %u)", fmt);
+        sp2_fatal(s, EPROTO, msg);
+        return -1;
+    }
+    if (fmt != st_want->fmt || fbytes > SP2_RADIO_FRAME_MAX) return -1;
+    /* The 20 MHz program's statistics are longer and may grow; only their beginning is used. */
+    uint32_t more_stats = 0;
+    if (st_want->fmt == SP2_IQP_FMT_IQ88) {
+        const uint32_t stats = r.len - q->a[0] * fbytes;
+        if (stats < sizeof(struct sp2_iqp_stats) || stats > SP2_IQP_STATS_MAX) return -1;
+        more_stats = stats - (uint32_t)sizeof(struct sp2_iqp_stats);
+    }
     if (next && sp2_ask(u, next) < 0) return -1;
 
     for (uint32_t i = 0; i < q->a[0]; i++) {
         if (sp2_read_exact(u, fbuf, fbytes, &s->stop) < 0) return -1;
         struct sp2_iqp_hdr fh;
         memcpy(&fh, fbuf, sizeof(fh));
-        if (fh.magic != SP2_IQP_MAGIC || (fh.fmt & SP2_IQP_FMT_MASK) != SP2_IQP_FMT_IQ8X4 ||
-            (uint32_t)fh.n * 8u + (uint32_t)sizeof(fh) > fbytes) {
+        if (fh.magic != SP2_IQP_MAGIC || (fh.fmt & SP2_IQP_FMT_MASK) != st_want->fmt ||
+            (uint32_t)fh.n * bps + (uint32_t)sizeof(fh) > fbytes) {
             return -1;
         }
-        const uint8_t *iq = fbuf + sizeof(fh);
+        uint8_t *iq = fbuf + sizeof(fh);
+        if (st_want->fmt == SP2_IQP_FMT_IQ88) {
+            if (fh.shift > SP2_IQP_SHIFT_MAX) return -1;
+            sp2_level_frame((int8_t *)iq, fh.n, fh.shift);
+            /* The peak before packing: with a small shift the samples saturate below full scale. */
+            const uint32_t peak = (uint32_t)fh.peak >> OIPC_HOOK_SHIFT;
+            if (peak > s->agc_raw_peak) s->agc_raw_peak = peak;
+            if (peak >= SP2_CLIP_PEAK) __atomic_store_n(&s->last_clip_us, sp2_now_us(), __ATOMIC_RELEASE);
+        }
         /* Unconditional raw-ADC peak/saturation sensing every 4th USB frame (never burst-gated). */
         if (((s->raw_frame_ctr++) & 3u) == 0u && fh.n >= 64u) {
             sp2_sample_raw_adc(s, iq, fh.n);
         }
-        /* Zero-copy inline NEON SDOT squelch with per-burst 4-ant non-clipping selection. */
-        sp2_squelch_feed(s, sq_rx, (const int8_t *)iq, fh.n, FIQ1_FMT_IQ8X4);
+        /* Zero-copy inline NEON SDOT squelch; four antennas: with per-burst non-clipping selection. */
+        sp2_squelch_feed(s, sq_rx, (const int8_t *)iq, fh.n, st_want->iq_fmt);
         (*frames_good)++;
         sp2_fed(s);
     }
@@ -1144,7 +1247,7 @@ static int sp2_stream_chunk(sp2_ctx_t *s, sp2_usb_t *u, const sp2_req_t *q, cons
         return -1;
     }
     __atomic_fetch_add(&s->usb_lost, st.lost, __ATOMIC_RELAXED);
-    return 0;
+    return more_stats > 0u ? sp2_read_exact(u, fbuf, more_stats, &s->stop) : 0;
 }
 
 static int sp2_send_gapless_gain(sp2_ctx_t *s, sp2_usb_t *u, int db)
@@ -1160,6 +1263,28 @@ static int sp2_send_gapless_gain(sp2_ctx_t *s, sp2_usb_t *u, int db)
         return -1;
     }
     return 0;
+}
+
+/* The 20 MHz stream needs this mod's own program in the radio. A program that was there before answers PING too, and a
+ * wrong one would take the request for something else: ask before anything is written or tuned. */
+static int sp2_check_program(const sp2_ctx_t *s, const sp2_usb_t *u, char *err, size_t errlen)
+{
+    uint32_t proto = 0, words[16];
+    if (s->stream->fmt != SP2_IQP_FMT_IQ88) return 0;
+    const int n = iqcap_radio_ping(u->fd, u->ep_in, u->ep_out, &proto, words, 16u);
+    if (n < 0) {
+        snprintf(err, errlen, "the program in the radio does not answer -- restoring O4");
+        return -1;
+    }
+    if (proto != OIPC_HOOK_PROTO) {
+        snprintf(err, errlen, "the program in the radio answers 0x%08x, not 0x%08x: it is not " IQCAP_OWN_HOOK_NAME
+                 " -- restoring O4", proto, OIPC_HOOK_PROTO);
+        return -1;
+    }
+    char line[16u * 9u + 1u] = "";
+    for (int i = 0; i < n; i++) snprintf(line + 9 * i, sizeof(line) - 9u * (unsigned)i, " %08x", words[i]);
+    fprintf(stderr, "oipc_onboard: the radio's program says:%s\n", line);
+    return iqcap_radio_check_image(u->fd, u->ep_in, u->ep_out, s->hook_path, err, errlen);
 }
 
 static void *sp2_usb_feeder_thread(void *arg)
@@ -1208,7 +1333,8 @@ static void *sp2_usb_feeder_thread(void *arg)
     u->ep_out = ep_out;
 
     char err[160] = "";
-    if (iqcap_radio_park_and_tune(u->fd, u->ep_in, u->ep_out, s->freq_mhz, s->gain_db, &s->stop_sig,
+    if (sp2_check_program(s, u, err, sizeof(err)) < 0 ||
+        iqcap_radio_park_and_tune(u->fd, u->ep_in, u->ep_out, s->freq_mhz, s->gain_db, &s->stop_sig,
                                   err, sizeof(err)) < 0) {
         close(u->fd);
         free(u->buf);
@@ -1220,10 +1346,8 @@ static void *sp2_usb_feeder_thread(void *arg)
     }
 
     /* Fixed manual gain ONLY: IQP_F_FAST_GAIN OFF and IQP_F_CP_OFFLOAD OFF. */
-    uint32_t flags = SP2_IQP_F_CACHED | SP2_IQP_F_HOLD | SP2_IQP_F_FOUR |
-                     SP2_IQP_F_BW(s->bw_code) | SP2_IQP_F_KEEP;
-    if (s->bw_code == 5u) flags |= SP2_IQP_F_STRIDE(4u);
-    uint32_t samps_per_frame = (SP2_RADIO_FRAME_MAX - 1024u - (unsigned)sizeof(struct sp2_iqp_hdr)) / 8u;
+    const uint32_t flags = s->stream_flags | SP2_IQP_F_KEEP;
+    const uint32_t ant_mask = s->one_ant >= 0 ? 1u << s->one_ant : 0x0fu;
 
     int tries = 0;
     sp2_agc_t agc;
@@ -1255,7 +1379,8 @@ static void *sp2_usb_feeder_thread(void *arg)
         for (unsigned i = 0; i < SP2_URBS; i++) {
             if (sp2_submit_in(u, i) < 0) { ok = 0; break; }
         }
-        sp2_req_t first = { SP2_HOOK_MAGIC, SP2_CMD_STREAM, { SP2_CHUNK_FRAMES, 0x0fu, samps_per_frame, flags } };
+        sp2_req_t first = { SP2_HOOK_MAGIC, SP2_CMD_STREAM, { s->stream->chunk_frames, ant_mask,
+                                                             s->stream->frame_samples, flags } };
         sp2_req_t more = first;
         more.a[3] |= SP2_IQP_F_CONTINUE;
         sp2_req_t last = first;
@@ -1329,7 +1454,7 @@ static void *sp2_usb_feeder_thread(void *arg)
     }
 
     if (!__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
-        sp2_squelch_flush(s, sq_rx, FIQ1_FMT_IQ8X4);
+        sp2_squelch_flush(s, sq_rx, s->stream->iq_fmt);
     }
     close(u->fd);
     /* Free URB buffer strictly after close(fd) so kernel cannot DMA into freed memory. */
@@ -1474,7 +1599,18 @@ static int sp2_take_radio(sp2_ctx_t *s, const volatile sig_atomic_t *stop, char 
     sp2_env_path(s->run_root, sizeof(s->run_root), "TG_RUN_ROOT", "/data/tinkerglass/run");
     snprintf(own, sizeof(own), "%s/openipc", s->run_root);
     sp2_env_path(run_dir, sizeof(run_dir), "TG_RUN_DIR", own);
-    sp2_resolve_hook_path(s->hook_path, sizeof(s->hook_path));
+    if (s->stream->fmt == SP2_IQP_FMT_IQ88) {
+        char exe[512];
+        const ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1u);
+        exe[n > 0 ? n : 0] = '\0';
+        if (iqcap_resolve_own_hook_path(exe, s->hook_path, sizeof(s->hook_path)) != 0) {
+            snprintf(err, errlen, "the radio program for 20 MHz is missing: %.200s", s->hook_path);
+            errno = ENOENT;
+            return -1;
+        }
+    } else {
+        sp2_resolve_hook_path(s->hook_path, sizeof(s->hook_path));
+    }
 
     errno = 0;
     if (oipc_radio_claim(&s->radio, run_dir, s->run_root, OIPC_RADIO_CLAIM_MS, stop, err, errlen) != 0) return -1;
@@ -1515,12 +1651,14 @@ static int sparrow2_open(falcon_rx_transport_t *t, falcon_rx_transport_opts_t *o
         return -1;
     }
 
-    int init_gain = SP2_DEFAULT_GAIN_DB;
+    int init_gain = bw_mhz == 20 ? SP2_DEFAULT_GAIN_20_DB : SP2_DEFAULT_GAIN_DB;
     if (opts && opts->gain_set) init_gain = iqcap_clamp_gain_db(opts->gain_db);
     const char *env_gain = getenv("FALCON_GAIN_DB");
     if (env_gain && *env_gain) init_gain = iqcap_clamp_gain_db((int)strtol(env_gain, NULL, 10));
 
-    int init_agc = 1;
+    /* At 20 MHz the gain stays where it is set until it was seen to follow packets there: they last half as long, and
+     * a change of gain can stop the radio at this rate (OpenOFDM saw it with four antennas). */
+    int init_agc = bw_mhz != 20;
     if (opts && opts->agc_set) init_agc = opts->agc_en ? 1 : 0;
     const char *env_agc = getenv("FALCON_SDR_AGC");
     if (env_agc && *env_agc) init_agc = (strtol(env_agc, NULL, 10) != 0);
@@ -1546,6 +1684,23 @@ static int sparrow2_open(falcon_rx_transport_t *t, falcon_rx_transport_opts_t *o
     s->live_gain_db = init_gain;
     s->agc_en = init_agc;
     s->forced_ant = init_ant;
+#ifdef __ANDROID__
+    s->stream = bw_mhz == 20 ? &SP2_STREAM_20 : &SP2_STREAM_10;
+    s->stream_flags = s->stream->flags;
+    s->one_ant = -1;
+    if (bw_mhz == 20) {
+        /* The tuner's steps lie 500 kHz above the channels, and the radio can move the samples back. Off by default: the
+         * decoder follows that much offset, whether it is there or not, and it takes the tuner's own leak away only
+         * while that is at 0 Hz. */
+        const char *env_nco = getenv("OIPC_ONBOARD_NCO");
+        const int nco = env_nco && *env_nco && strtol(env_nco, NULL, 10) != 0;
+        if (nco) s->stream_flags |= SP2_IQP_F_NCO_500K;
+        s->one_ant = s->forced_ant >= 0 ? s->forced_ant : SP2_ONE_ANT_DEFAULT;
+        s->forced_ant = s->one_ant;
+        fprintf(stderr, "oipc_onboard: 20 MHz, antenna %d, 500 kHz shift %s, gain %d dB %s\n", s->one_ant,
+                nco ? "on" : "off", init_gain, init_agc ? "automatic" : "fixed");
+    }
+#endif
     if (opts) {
         s->onboard_frame_cb = opts->onboard_frame_cb;
         s->onboard_frame_user = opts->onboard_frame_user;
@@ -1809,7 +1964,7 @@ static int sparrow2_format_stats(falcon_rx_transport_t *t, char *out, size_t cap
     int n = snprintf(out, cap,
                      "sdr: ch=%d ant=%d gain=%d agc=%d bw=%u bursts=%llu fcs_ok=%llu fcs_bad=%llu "
                      "usb_lost=%llu ring_drop=%llu cpu_pct=%.1f q_max=%u p95_ms=%.1f hdd_pct=%.1f "
-                     "hdd_skip=%llu mrc_retry=%llu mrc_ok=%llu mrc_skip=%llu reorder_to=%llu reorder_drop=%llu clip=%d",
+                     "hdd_skip=%llu mrc_retry=%llu mrc_ok=%llu mrc_skip=%llu reorder_to=%llu reorder_drop=%llu frame_drop=%llu clip=%d",
                      s->channel, ant, __atomic_load_n(&s->live_gain_db, __ATOMIC_RELAXED), s->agc_en,
                      (unsigned)s->bw_code,
                      (unsigned long long)bursts,
@@ -1822,7 +1977,7 @@ static int sparrow2_format_stats(falcon_rx_transport_t *t, char *out, size_t cap
                      (unsigned long long)mrc_r, (unsigned long long)mrc_ok,
                      (unsigned long long)mrc_skip,
                      (unsigned long long)reorder_to, (unsigned long long)reorder_drop,
-                     clip_now);
+                     (unsigned long long)__atomic_load_n(&s->frame_drop, __ATOMIC_RELAXED), clip_now);
     if (n > 0 && (size_t)n < cap && tc > 0) {
         int m = snprintf(out + n, cap - (size_t)n, " temp=%dC", tc);
         if (m > 0) n += m;

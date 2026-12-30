@@ -16,7 +16,7 @@ HDR = ROOT / "include" / "oipc_settings.h"
 C_DEFAULTS = {
     "source": "onboard",
     "channel": 161,
-    "width_mhz": "20",
+    "width_mhz": "10",
     "link_id": 7669206,
     "codec": "h265",
 }
@@ -135,6 +135,8 @@ def main() -> int:
 
     wid = cfg["width_mhz"]
     assert wid["default"] == str(macros["OIPC_SETTINGS_WIDTH_DEFAULT"])
+    # The air unit's own width has to match, and stock OpenIPC sends 20 MHz: the menu has to say what the default is for.
+    assert re.search(r"onboard radio.*10 or 20", wid.get("help", ""), re.I)
 
     lid = cfg["link_id"]
     assert lid["min"] == 0

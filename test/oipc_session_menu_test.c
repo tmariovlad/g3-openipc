@@ -399,7 +399,7 @@ static void test_usb_channel_and_link(const char *fake_bin)
     assert(waitpid(sup, NULL, 0) == sup);
 }
 
-static void test_onboard_forces_10mhz(const char *fake_bin, const char *config)
+static void test_onboard_width(const char *fake_bin, const char *config, const char *want)
 {
     char log_path[OIPC_TEST_PATH];
     char onb_log_path[OIPC_TEST_PATH];
@@ -416,7 +416,7 @@ static void test_onboard_forces_10mhz(const char *fake_bin, const char *config)
     path_cat(onb_log_path, sizeof onb_log_path, g_case, "/run/child_onboard.log");
     onb_log = read_all(onb_log_path);
     assert(onb_log != NULL);
-    assert(strstr(onb_log, "--width 10") != NULL);
+    assert(strstr(onb_log, want) != NULL);
     free(onb_log);
     kill(sup, SIGTERM);
     assert(waitpid(sup, NULL, 0) == sup);
@@ -652,8 +652,10 @@ int main(int argc, char **argv)
     g_cleanup_armed = 1;
     test_usb_width_10_maps_to_20(argv[1]);
     test_usb_channel_and_link(argv[1]);
-    test_onboard_forces_10mhz(argv[1], "source=onboard\nwidth_mhz=40\nchannel=36\n");
-    test_onboard_forces_10mhz(argv[1], "width_mhz=40\n"); /* the source nobody chose */
+    test_onboard_width(argv[1], "source=onboard\nwidth_mhz=40\nchannel=36\n", "--width 10");
+    test_onboard_width(argv[1], "width_mhz=40\n", "--width 10"); /* the source nobody chose */
+    test_onboard_width(argv[1], "channel=149\n", "--width 10"); /* the width nobody chose */
+    test_onboard_width(argv[1], "source=onboard\nwidth_mhz=20\n", "--width 20");
     test_menu_toggle_start_stop(argv[1]);
     test_menu_supervisor_identity(argv[1]);
     test_menu_stale_pid_not_killed(argv[1]);
