@@ -7,7 +7,8 @@ You record a second of what the air unit sends, and the computer tells you
 
 You can record with a HackRF One, or later with the goggles themselves. Recording only listens.
 
-**Not tried yet with a real air unit, HackRF or goggles.** The tool was tested with artificial recordings only.
+Tried with a HackRF One and one real air unit (RTL8812EU, 20 MHz, MCS 0 to 7, with and without LDPC, STBC and the short
+guard interval): the tool named each setting rightly. **Not tried yet with a recording of the goggles.**
 
 You need this repository, [Python 3](https://www.python.org/downloads/) and numpy (`pip install numpy`). Run the
 commands in the folder of the repository. On Windows, if `python3` is not found, write `python`.
@@ -52,6 +53,17 @@ hackrf_transfer -r channel161.iq -f 5805000000 -s 20000000 -b 20000000 -a 0 -l 1
 | `-n 40000000` | stop after 2 seconds. The file has 80 MB |
 
 A disk that is too slow loses samples; use the internal SSD. Two seconds are enough.
+
+**HackRF with a PortaPack.** The HackRF then takes its clock from the PortaPack, not from its own crystal. With the one we
+tried, that clock was so unsteady (more than 80 kHz at 5.8 GHz) that the tool saw the packets but nothing decoded. Look at
+the clock after a recording:
+
+```sh
+hackrf_debug --si5351c -n 29 -r
+```
+
+`0x0e` means the HackRF's own crystal, `0x26` the clock from outside. If it is `0x26` and nothing decodes, take the
+PortaPack off, or switch its clock off in its firmware.
 
 **Gain.** The next step says under `Level` whether it was right:
 
