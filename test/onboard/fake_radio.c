@@ -12,6 +12,8 @@
  *   OIPC_FAKE_RADIO_FAULTY how many streams have the fault (default: all)
  *   OIPC_FAKE_RADIO_FAULT_FROM how many good frames such a stream has first (default: none)
  *   OIPC_FAKE_RADIO_US     microseconds a frame takes (default 200)
+ *   OIPC_FAKE_RADIO_LATE   milliseconds until the first answer of a stream (default 0)
+ *   OIPC_FAKE_RADIO_DEAF   the same for the first answer to a request that continues a stream
  *   OIPC_FAKE_RADIO_PEAK   peak of the quiet signal (default 80: the gain control leaves it alone)
  *   OIPC_FAKE_RADIO_PING   what PING answers
  *   OIPC_FAKE_RADIO_FLIP   the byte of the loaded program that arrived wrong (default: none)
@@ -255,10 +257,27 @@ static unsigned make_stats(const job_t *j, uint8_t *out)
     return stats_bytes(asked_fmt(&j->q));
 }
 
+/* How many ms the answer that is next still takes. */
+static long late_ms(void)
+{
+    if (g_jobs_n == 0u || g_jobs[0].q.cmd != CMD_STREAM || g_part != PART_ANSWER) return 0;
+    static unsigned streams, deaf;
+    static struct timespec from[2];
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    const int more = (g_jobs[0].q.a[3] & OIPC_HOOK_F_CONTINUE) != 0u;
+    if (more ? !deaf : streams != g_streams) from[more] = t;
+    if (more) deaf = 1u;
+    else streams = g_streams;
+    const long all = env_num(more ? "OIPC_FAKE_RADIO_DEAF" : "OIPC_FAKE_RADIO_LATE", 0);
+    const long left = all - ((t.tv_sec - from[more].tv_sec) * 1000 + (t.tv_nsec - from[more].tv_nsec) / 1000000);
+    return left > 0 ? left : 0;
+}
+
 /* The next transfer the radio sends, 0 when it has nothing to say. */
 static unsigned next_transfer(uint8_t *out)
 {
-    if (g_jobs_n == 0u) return 0;
+    if (g_jobs_n == 0u || late_ms() > 0) return 0;
     job_t *j = &g_jobs[0];
     unsigned len;
     int ended = 0;
@@ -458,10 +477,13 @@ int __wrap_poll(struct pollfd *p, nfds_t n, int ms)
 {
     if (n != 1u || p->fd != g_fd || g_fd < 0) return __real_poll(p, n, ms);
     /* reap() just said that there is nothing. */
+    const long late = late_ms();
+    const int comes = late > 0 && late <= ms;
+    if (comes) ms = (int)late;
     struct timespec t = { ms / 1000, (long)(ms % 1000) * 1000000L };
     nanosleep(&t, NULL);
-    p->revents = 0;
-    return 0;
+    p->revents = comes ? POLLOUT : 0;
+    return comes;
 }
 
 int __wrap_iqcap_radio_open_hooked(int *ep_in, int *ep_out, const volatile sig_atomic_t *stop)

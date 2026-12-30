@@ -185,6 +185,7 @@ typedef struct {
     int gain_db;
     int live_gain_db;
     int agc_en;
+    int agc_asked;  /* what agc_en is with one antenna */
     int forced_ant; /* -1 = auto, 0..3 = manual lock */
     oipc_onboard_frame_cb onboard_frame_cb;
     void *onboard_frame_user;
@@ -948,6 +949,7 @@ static int sp2_submit_in(sp2_usb_t *u, unsigned i)
 
 static struct usbdevfs_urb *sp2_reap(sp2_usb_t *u, int ms, const volatile int *stop)
 {
+    int left = ms;
     for (;;) {
         struct usbdevfs_urb *urb = NULL;
         if (ioctl(u->fd, USBDEVFS_REAPURBNDELAY, &urb) == 0) {
@@ -958,8 +960,11 @@ static struct usbdevfs_urb *sp2_reap(sp2_usb_t *u, int ms, const volatile int *s
         if (errno != EAGAIN) return NULL;
         if (stop && __atomic_load_n(stop, __ATOMIC_ACQUIRE)) return NULL;
         struct pollfd p = { .fd = u->fd, .events = POLLOUT };
-        int pr = poll(&p, 1, ms);
-        if (pr <= 0 || (p.revents & ~POLLOUT)) return NULL;
+        const int step = left < 500 ? left : 500;       /* a stop does not wait for all of it */
+        const int pr = poll(&p, 1, step);
+        if (pr < 0 || (p.revents & ~POLLOUT)) return NULL;
+        if (pr > 0) left = ms;
+        else if ((left -= step) <= 0) return NULL;
     }
 }
 
@@ -981,7 +986,12 @@ static int sp2_ask(sp2_usb_t *u, const sp2_req_t *q)
     return 0;
 }
 
-static int sp2_read_exact(sp2_usb_t *u, void *dst, unsigned n, const volatile int *stop)
+/* The radio answers the first request of a stream only once its receivers run: with its program's own waits after up to
+ * 0.9 s. Everything after that comes at once. */
+#define SP2_FIRST_ANSWER_MS   2000
+#define SP2_ANSWER_MS         1000
+
+static int sp2_read_exact(sp2_usb_t *u, void *dst, unsigned n, int ms, const volatile int *stop)
 {
     uint8_t *o = (uint8_t *)dst;
     while (n > 0) {
@@ -997,7 +1007,7 @@ static int sp2_read_exact(sp2_usb_t *u, void *dst, unsigned n, const volatile in
             u->have = 0;
             if (sp2_submit_in(u, (u->head + SP2_URBS - 1u) % SP2_URBS) < 0) return -1;
         }
-        struct usbdevfs_urb *urb = sp2_reap(u, 1000, stop);
+        struct usbdevfs_urb *urb = sp2_reap(u, ms, stop);
         if (!urb || urb->status != 0) return -1;
         if (urb == &g_sp2_out_urb) continue;
         if (urb != &g_sp2_in_urbs[u->head]) return -1;
@@ -1154,7 +1164,7 @@ static void *sp2_watchdog_thread(void *arg)
             }
         }
         const uint64_t clip_us = __atomic_load_n(&s->last_clip_us, __ATOMIC_ACQUIRE);
-        if (s->bw_mhz == 20 && !s->agc_en && clip_us != 0 &&
+        if (s->bw_mhz == 20 && !__atomic_load_n(&s->agc_en, __ATOMIC_RELAXED) && clip_us != 0 &&
             (clip_told_us == 0 || clip_us > clip_told_us + SP2_CLIP_TELL_US)) {
             clip_told_us = clip_us;
             fprintf(stderr, "oipc_onboard: the signal clips at a gain of %d dB, set FALCON_GAIN_DB lower\n", s->gain_db);
@@ -1194,7 +1204,8 @@ static int sp2_stream_chunk(sp2_ctx_t *s, sp2_usb_t *u, const sp2_req_t *q, cons
                             uint8_t *fbuf, ofdm_rx_t *sq_rx, uint32_t *frames_good)
 {
     sp2_rsp_t r;
-    if (sp2_read_exact(u, &r, (unsigned)sizeof(r), &s->stop) < 0 ||
+    const int wait_ms = (q->a[3] & SP2_IQP_F_CONTINUE) ? SP2_ANSWER_MS : SP2_FIRST_ANSWER_MS;
+    if (sp2_read_exact(u, &r, (unsigned)sizeof(r), wait_ms, &s->stop) < 0 ||
         r.magic != SP2_HOOK_MAGIC || r.cmd != SP2_CMD_STREAM) {
         return -1;
     }
@@ -1232,7 +1243,7 @@ static int sp2_stream_chunk(sp2_ctx_t *s, sp2_usb_t *u, const sp2_req_t *q, cons
     if (next && sp2_ask(u, next) < 0) return -1;
 
     for (uint32_t i = 0; i < q->a[0]; i++) {
-        if (sp2_read_exact(u, fbuf, fbytes, &s->stop) < 0) return -1;
+        if (sp2_read_exact(u, fbuf, fbytes, SP2_ANSWER_MS, &s->stop) < 0) return -1;
         struct sp2_iqp_hdr fh;
         memcpy(&fh, fbuf, sizeof(fh));
         if (fh.magic != SP2_IQP_MAGIC || (fh.fmt & SP2_IQP_FMT_MASK) != st_want->fmt ||
@@ -1260,12 +1271,12 @@ static int sp2_stream_chunk(sp2_ctx_t *s, sp2_usb_t *u, const sp2_req_t *q, cons
     }
 
     struct sp2_iqp_stats st;
-    if (sp2_read_exact(u, &st, (unsigned)sizeof(st), &s->stop) < 0 ||
+    if (sp2_read_exact(u, &st, (unsigned)sizeof(st), SP2_ANSWER_MS, &s->stop) < 0 ||
         st.magic != SP2_IQP_STATS_MAGIC) {
         return -1;
     }
     __atomic_fetch_add(&s->usb_lost, st.lost, __ATOMIC_RELAXED);
-    return more_stats > 0u ? sp2_read_exact(u, fbuf, more_stats, &s->stop) : 0;
+    return more_stats > 0u ? sp2_read_exact(u, fbuf, more_stats, SP2_ANSWER_MS, &s->stop) : 0;
 }
 
 static int sp2_send_gapless_gain(sp2_ctx_t *s, sp2_usb_t *u, int db)
@@ -1276,7 +1287,7 @@ static int sp2_send_gapless_gain(sp2_ctx_t *s, sp2_usb_t *u, int db)
     if (sp2_urb_submit(u->fd, &g_sp2_out_urb, u->ep_out, gmsg, (int)glen) < 0) return -1;
     u->out_busy = 1;
     sp2_rsp_t grsp;
-    if (sp2_read_exact(u, &grsp, (unsigned)sizeof(grsp), &s->stop) < 0 ||
+    if (sp2_read_exact(u, &grsp, (unsigned)sizeof(grsp), SP2_ANSWER_MS, &s->stop) < 0 ||
         grsp.magic != SP2_HOOK_MAGIC || grsp.cmd != 8u || grsp.status != 19u || grsp.len != 0u) {
         return -1;
     }
@@ -1309,7 +1320,20 @@ static void sp2_one_antenna(sp2_ctx_t *s, const char *why)
 {
     __atomic_store_n(&s->four, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&s->active_ant, s->one_ant, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->agc_en, s->agc_asked, __ATOMIC_RELAXED);
     fprintf(stderr, "oipc_onboard: no four antennas (%s): one antenna (%d) instead\n", why, s->one_ant);
+}
+
+static void sp2_agc_begin(sp2_ctx_t *s, sp2_agc_t *agc, int gain_db)
+{
+    sp2_agc_init(agc, s->agc_en, gain_db);
+    s->agc_rms_sum = 0.0;
+    s->agc_rms_cnt = 0u;
+    s->agc_peak = 0u;
+    s->agc_bursts_win = 0u;
+    s->agc_raw_peak = 0u;
+    s->agc_raw_sat = 0u;
+    s->agc_raw_cnt = 0u;
 }
 
 static void *sp2_usb_feeder_thread(void *arg)
@@ -1373,16 +1397,9 @@ static void *sp2_usb_feeder_thread(void *arg)
     /* Fixed manual gain ONLY: IQP_F_FAST_GAIN OFF and IQP_F_CP_OFFLOAD OFF. */
     int tries = 0, four_fails = 0;
     sp2_agc_t agc;
-    sp2_agc_init(&agc, s->agc_en, s->gain_db);
+    sp2_agc_begin(s, &agc, s->gain_db);
     int cur_gain = agc.gain_db;
     __atomic_store_n(&s->live_gain_db, cur_gain, __ATOMIC_RELAXED);
-    s->agc_rms_sum = 0.0;
-    s->agc_rms_cnt = 0u;
-    s->agc_peak = 0u;
-    s->agc_bursts_win = 0u;
-    s->agc_raw_peak = 0u;
-    s->agc_raw_sat = 0u;
-    s->agc_raw_cnt = 0u;
     s->raw_frame_ctr = 0u;
     if (s->forced_ant >= 0) {
         ofdm_rx_set_ant(sq_rx, s->forced_ant);
@@ -1473,6 +1490,7 @@ static void *sp2_usb_feeder_thread(void *arg)
             const char *why = "their stream keeps failing";
             if (got == SP2_NO_FOUR) why = four_fails ? "the radio's second core fell silent" : "the radio's program refuses them";
             sp2_one_antenna(s, why);
+            sp2_agc_begin(s, &agc, cur_gain);
             tries = -1;
         }
         if (++tries > 3) {
@@ -1749,7 +1767,7 @@ static int sparrow2_open(falcon_rx_transport_t *t, falcon_rx_transport_opts_t *o
     init_gain = sp2_agc_clamp(init_gain);
     s->gain_db = init_gain;
     s->live_gain_db = init_gain;
-    s->agc_en = init_agc;
+    s->agc_en = s->agc_asked = init_agc;
     s->forced_ant = init_ant;
 #ifdef __ANDROID__
     s->stream = bw_mhz == 20 ? &SP2_STREAM_20 : &SP2_STREAM_10;

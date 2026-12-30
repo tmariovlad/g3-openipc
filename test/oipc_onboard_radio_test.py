@@ -430,6 +430,15 @@ def test_four_level(binary: Path, tmp: str) -> None:
         assert said == (1 if level == 2047 else 0) and run.stat("clip") == said, (level, run.err)
 
 
+def test_four_gain_afterwards(binary: Path, tmp: str) -> None:
+    """The gain control that was asked for works once one antenna took over, at the start or in the middle."""
+    for env in ({"four": "refused"}, {"second": "page kept"}):
+        run = Run(binary, tmp, 20, antennas=4, peak=127, shifts="2", level=2047, us=100, **env)
+        run.env.update(FALCON_SDR_AGC="1", FALCON_GAIN_DB="-5")
+        check_gain(run.start(), requests_20()[1])
+        assert run.stat("agc") == 1, (env, run.err)
+
+
 def test_four_decodes(binary: Path, tmp: str) -> None:
     run = Run(binary, tmp, 20, antennas=4, iq=capture("mcs2.one"), us=1500)
     assert decoded(run) == PACKETS and "ant=all " in run.err, run.err
@@ -587,6 +596,25 @@ def test_20_faults(binary: Path, tmp: str) -> None:
     for fault in ("length", "magic", "count", "short", "stall"):
         expect_stream_failure(Run(binary, tmp, 20, fault=fault), requests_20()[0])
     expect_stream_failure(Run(binary, tmp, 20, shifts="9"), requests_20()[0])
+
+
+def test_20_late(binary: Path, tmp: str) -> None:
+    """The first answer of a stream may take over a second, the ones that follow may not. A stop does not wait for it."""
+    run = Run(binary, tmp, 20, late=1500).start()
+    run.wait_outs(6)
+    assert run.end(stop=True) == 0, run.err
+    assert starts(run) == [requests_20()[0]], starts(run)
+    run = Run(binary, tmp, 20, late=30000).start()
+    run.wait_outs(1)
+    begin = time.monotonic()
+    assert run.end(stop=True) == 0, run.err
+    assert time.monotonic() - begin < 1.5, "the stop waited for the radio"
+    run = Run(binary, tmp, 20, deaf=1500).start()
+    end = time.monotonic() + 10
+    while len(starts(run)) < 2 and time.monotonic() < end:
+        time.sleep(0.05)
+    assert run.end(stop=True) == 0, run.err
+    assert len(starts(run)) == 2, starts(run)
 
 
 def test_20_lost(binary: Path, tmp: str) -> None:
