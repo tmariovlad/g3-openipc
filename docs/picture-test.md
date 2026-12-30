@@ -32,7 +32,9 @@ adb push film.h265 /data/local/tmp/
 tg dev shell /vendor/tinkerglass/current/mods/openipc/bin/oipc_play /data/local/tmp/film.h265
 ```
 
-It plays three times, 60 pictures a second. `-l 0` repeats it until it is stopped, `-r 30` is for a film of 30 pictures a second.
+It plays three times, 60 pictures a second, and its messages come when it has ended. `-r 30` is for a film of 30 pictures a second.
+`-l 0` repeats it until Ctrl-C: only from `tg dev shell` without a command, since with one it waits two minutes at most.
+In Git Bash, `export MSYS_NO_PATHCONV=1` first, or it changes the paths of the goggles.
 `-n` sends only, to an `oipc_view` that runs already.
 
 ## What it says
