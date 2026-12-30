@@ -204,7 +204,10 @@ tests is `test/onboard/fake_radio.c`; nothing has run on goggles.**
   recording has the radio's weights and scale in it.
 
 - **Not known:** whether the goggles' processor decodes 20 MHz in real time, how
-  well one antenna receives compared with four, and the right gain.
+  well one antenna receives compared with four, and the right gain. When it does not
+  keep up, the queue of 48 bursts stays full: new bursts are dropped, and the waiting
+  ones are still decoded, 16 decoding times late with three workers. Measure the time
+  for a burst first; a limit on their age belongs there if it is needed.
 
 ### Four antennas
 
