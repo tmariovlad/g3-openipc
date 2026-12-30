@@ -160,9 +160,32 @@ static int test_slope(void)
     return 0;
 }
 
+/* The largest samples the resampler gives: all of one sign, a square wave, and random. */
+static int test_autocorr(void)
+{
+    for (long t = 0; t < 2000; t++) {
+        int16_t re[64], im[64];
+        const uint32_t range = t % 4 == 3 ? 1u + rnd(9336) : 9336u;
+        int64_t want[3] = {0, 0, 0}, got[3];
+        for (int k = 0; k < 64; k++) {
+            const int sign_re = t % 4 == 0 ? 1 : t % 4 == 1 ? ((k >> 3) & 1 ? -1 : 1) : (rnd(2) ? 1 : -1), sign_im = rnd(2) ? 1 : -1;
+            re[k] = (int16_t)(sign_re * (int)(t % 4 == 3 ? rnd(range) : range - 1u));
+            im[k] = (int16_t)(sign_im * (int)(t % 4 == 3 ? rnd(range) : range - 1u));
+        }
+        for (int k = 16; k < 64; k++) {
+            want[0] += (int64_t)re[k] * re[k - 16] + (int64_t)im[k] * im[k - 16];
+            want[1] += (int64_t)im[k] * re[k - 16] - (int64_t)re[k] * im[k - 16];
+            want[2] += (int64_t)re[k] * re[k] + (int64_t)im[k] * im[k];
+        }
+        stf_autocorr_at(re, im, 16, &got[0], &got[1], &got[2]);
+        if (memcmp(want, got, sizeof(want))) return fail("correlation of the short training symbols", t);
+    }
+    return 0;
+}
+
 int main(void)
 {
-    if (test_idle_power() || test_burst_across_calls() || test_llr64() || test_slope()) return 1;
+    if (test_autocorr() || test_idle_power() || test_burst_across_calls() || test_llr64() || test_slope()) return 1;
     printf("OK: forms agree\n");
     return 0;
 }

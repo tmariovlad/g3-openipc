@@ -2019,6 +2019,53 @@ static int demod_stbc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs, size_t n, const
     return finish_frame(rx, md, result, seed, meta);
 }
 
+/* Sums over 48 samples from i on, against those 16 earlier: the short training symbols repeat. The resampler gives at most 9335
+ * in re and im, so four products fit in 32 bits, but the 96 of a strongly clipped signal do not. */
+static inline void stf_autocorr_at(const int16_t *sr, const int16_t *si, size_t i,
+                                   int64_t *rr, int64_t *ri, int64_t *pwr)
+{
+#if defined(__ARM_FEATURE_QRDMX) && defined(__ARM_NEON)
+    int64x2_t sum_r = vdupq_n_s64(0), sum_i = vdupq_n_s64(0), sum_p = vdupq_n_s64(0);
+    for (size_t k = 0; k < 48u; k += 8u) {
+        int32x4_t acc_r = vdupq_n_s32(0), acc_i = vdupq_n_s32(0), acc_p = vdupq_n_s32(0);
+        int16x8_t ar = vld1q_s16(sr + i + k);
+        int16x8_t ai = vld1q_s16(si + i + k);
+        int16x8_t br = vld1q_s16(sr + i + k - 16u);
+        int16x8_t bi = vld1q_s16(si + i + k - 16u);
+        acc_r = vmlal_s16(acc_r, vget_low_s16(ar), vget_low_s16(br));
+        acc_r = vmlal_s16(acc_r, vget_low_s16(ai), vget_low_s16(bi));
+        acc_r = vmlal_high_s16(acc_r, ar, br);
+        acc_r = vmlal_high_s16(acc_r, ai, bi);
+        acc_i = vmlal_s16(acc_i, vget_low_s16(ai), vget_low_s16(br));
+        acc_i = vmlsl_s16(acc_i, vget_low_s16(ar), vget_low_s16(bi));
+        acc_i = vmlal_high_s16(acc_i, ai, br);
+        acc_i = vmlsl_high_s16(acc_i, ar, bi);
+        acc_p = vmlal_s16(acc_p, vget_low_s16(ar), vget_low_s16(ar));
+        acc_p = vmlal_s16(acc_p, vget_low_s16(ai), vget_low_s16(ai));
+        acc_p = vmlal_high_s16(acc_p, ar, ar);
+        acc_p = vmlal_high_s16(acc_p, ai, ai);
+        sum_r = vpadalq_s32(sum_r, acc_r);
+        sum_i = vpadalq_s32(sum_i, acc_i);
+        sum_p = vpadalq_s32(sum_p, acc_p);
+    }
+    *rr = vaddvq_s64(sum_r);
+    *ri = vaddvq_s64(sum_i);
+    *pwr = vaddvq_s64(sum_p);
+#else
+    int64_t r = 0, im = 0, p = 0;
+    for (size_t k = 0; k < 48u; k++) {
+        int64_t ar = sr[i + k], ai = si[i + k];
+        int64_t br = sr[i + k - 16u], bi = si[i + k - 16u];
+        r += ar * br + ai * bi;
+        im += ai * br - ar * bi;
+        p += ar * ar + ai * ai;
+    }
+    *rr = r;
+    *ri = im;
+    *pwr = p;
+#endif
+}
+
 int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
 {
     if (!rx || n_10m < 560u) return -1;
@@ -2042,39 +2089,8 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
     float cfo_coarse_rad = 0.0f;
 
     for (size_t i = search_start; i + 48u < search_end; i += 4) {
-        int64_t rr = 0, ri = 0, pwr = 0;
-#if defined(__ARM_FEATURE_QRDMX) && defined(__ARM_NEON)
-        int32x4_t acc_r = vdupq_n_s32(0), acc_i = vdupq_n_s32(0), acc_p = vdupq_n_s32(0);
-        for (size_t k = 0; k < 48u; k += 8u) {
-            int16x8_t ar = vld1q_s16(rx->sig_re + i + k);
-            int16x8_t ai = vld1q_s16(rx->sig_im + i + k);
-            int16x8_t br = vld1q_s16(rx->sig_re + i + k - 16u);
-            int16x8_t bi = vld1q_s16(rx->sig_im + i + k - 16u);
-            acc_r = vmlal_s16(acc_r, vget_low_s16(ar), vget_low_s16(br));
-            acc_r = vmlal_s16(acc_r, vget_low_s16(ai), vget_low_s16(bi));
-            acc_r = vmlal_high_s16(acc_r, ar, br);
-            acc_r = vmlal_high_s16(acc_r, ai, bi);
-            acc_i = vmlal_s16(acc_i, vget_low_s16(ai), vget_low_s16(br));
-            acc_i = vmlsl_s16(acc_i, vget_low_s16(ar), vget_low_s16(bi));
-            acc_i = vmlal_high_s16(acc_i, ai, br);
-            acc_i = vmlsl_high_s16(acc_i, ar, bi);
-            acc_p = vmlal_s16(acc_p, vget_low_s16(ar), vget_low_s16(ar));
-            acc_p = vmlal_s16(acc_p, vget_low_s16(ai), vget_low_s16(ai));
-            acc_p = vmlal_high_s16(acc_p, ar, ar);
-            acc_p = vmlal_high_s16(acc_p, ai, ai);
-        }
-        rr = (int64_t)vaddvq_s32(acc_r);
-        ri = (int64_t)vaddvq_s32(acc_i);
-        pwr = (int64_t)vaddvq_s32(acc_p);
-#else
-        for (size_t k = 0; k < 48u; k++) {
-            int64_t ar = rx->sig_re[i + k],       ai = rx->sig_im[i + k];
-            int64_t br = rx->sig_re[i + k - 16u], bi = rx->sig_im[i + k - 16u];
-            rr += ar * br + ai * bi;
-            ri += ai * br - ar * bi;
-            pwr += ar * ar + ai * ai;
-        }
-#endif
+        int64_t rr, ri, pwr;
+        stf_autocorr_at(rx->sig_re, rx->sig_im, i, &rr, &ri, &pwr);
         if (pwr > 10000) {
             float fr = (float)rr, fi = (float)ri, fp = (float)pwr;
             float norm_m2 = (fr * fr + fi * fi) / (fp * fp);
@@ -2481,47 +2497,6 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
  * A weak/faded antenna therefore cannot pollute a clean one, while in noise-limited links the
  * combined SNR approaches the sum of both antennas (+3 dB for two equal antennas in AWGN).
  * ========================================================================================== */
-
-static inline void stf_autocorr_at(const int16_t *sr, const int16_t *si, size_t i,
-                                   int64_t *rr, int64_t *ri, int64_t *pwr)
-{
-#if defined(__ARM_FEATURE_QRDMX) && defined(__ARM_NEON)
-    int32x4_t acc_r = vdupq_n_s32(0), acc_i = vdupq_n_s32(0), acc_p = vdupq_n_s32(0);
-    for (size_t k = 0; k < 48u; k += 8u) {
-        int16x8_t ar = vld1q_s16(sr + i + k);
-        int16x8_t ai = vld1q_s16(si + i + k);
-        int16x8_t br = vld1q_s16(sr + i + k - 16u);
-        int16x8_t bi = vld1q_s16(si + i + k - 16u);
-        acc_r = vmlal_s16(acc_r, vget_low_s16(ar), vget_low_s16(br));
-        acc_r = vmlal_s16(acc_r, vget_low_s16(ai), vget_low_s16(bi));
-        acc_r = vmlal_high_s16(acc_r, ar, br);
-        acc_r = vmlal_high_s16(acc_r, ai, bi);
-        acc_i = vmlal_s16(acc_i, vget_low_s16(ai), vget_low_s16(br));
-        acc_i = vmlsl_s16(acc_i, vget_low_s16(ar), vget_low_s16(bi));
-        acc_i = vmlal_high_s16(acc_i, ai, br);
-        acc_i = vmlsl_high_s16(acc_i, ar, bi);
-        acc_p = vmlal_s16(acc_p, vget_low_s16(ar), vget_low_s16(ar));
-        acc_p = vmlal_s16(acc_p, vget_low_s16(ai), vget_low_s16(ai));
-        acc_p = vmlal_high_s16(acc_p, ar, ar);
-        acc_p = vmlal_high_s16(acc_p, ai, ai);
-    }
-    *rr = (int64_t)vaddvq_s32(acc_r);
-    *ri = (int64_t)vaddvq_s32(acc_i);
-    *pwr = (int64_t)vaddvq_s32(acc_p);
-#else
-    int64_t r = 0, im = 0, p = 0;
-    for (size_t k = 0; k < 48u; k++) {
-        int64_t ar = sr[i + k], ai = si[i + k];
-        int64_t br = sr[i + k - 16u], bi = si[i + k - 16u];
-        r += ar * br + ai * bi;
-        im += ai * br - ar * bi;
-        p += ar * ar + ai * ai;
-    }
-    *rr = r;
-    *ri = im;
-    *pwr = p;
-#endif
-}
 
 /* Joint L-LTF1+L-LTF2 matched-filter timing search across antennas (sum of normalized energies). */
 static int find_ltf12_mrc(int16_t *const *re, int16_t *const *im, uint8_t n_ants,

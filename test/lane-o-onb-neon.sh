@@ -54,4 +54,8 @@ done
 same 1 --mcs 7 --stbc --ldpc --bytes 2468 --snr 34
 same 4 --mcs 7 --stbc --ldpc --bytes 2468 --snr 34
 same 4 --mcs 4 --sgi --echo 0.3 --snr 34
+# Much too strong: a quarter and six tenths of the samples are clipped
+for level in 120 200; do
+  for mcs in 0 1; do same 1 --mcs "$mcs" --level "$level" --snr 34; done
+done
 echo "lane-o-onb-neon passed"
