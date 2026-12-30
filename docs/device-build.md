@@ -6,8 +6,9 @@ This mod’s `mod.json` declares the C NDK programs (`openipc_info`, `oipc_sessi
 and exercise the C stack and manifest on the build host; goggles binaries need the Android NDK via
 `./tg dev pack` (tinkerglass SDK pinned in CI).
 
-`build.images` declares one program for the radio's own core, `openipc_radio_hook.bin` ([fw/hook](../fw/hook/README.md)):
-one C file, bare-metal Cortex-M7, no include directories or flags of its own, 5606 of 24576 bytes with NDK 26.1.
+`build.images` declares two programs for the radio's own cores ([fw/hook](../fw/hook/README.md)), each one C file,
+bare-metal Cortex-M7, no include directories or flags of its own. With NDK 26.1: `openipc_radio_hook.bin`, 12626 of 24576
+bytes, and `openipc_radio_cp.bin` for the second core, 2228 of 6912, which only the stream of four antennas needs.
 
 ## What tinkerglass eb2565f9 can do today
 
