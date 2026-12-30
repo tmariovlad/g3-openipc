@@ -93,8 +93,8 @@ NEED=ht_stbc start all_arrive stbc_long 2 1 --stbc --mcs 1 --bytes 4053 --ppm 40
 NEED=ht_stbc start all_arrive stbc_odd 3 1 --stbc --mcs 2 --bytes 100
 NEED=ht_stbc start all_arrive stbc_even 3 1 --stbc --mcs 2 --bytes 110
 # Too weak for one antenna
-NEED=mrc_ok start all_arrive stbc_rescued_mcs3 8 4 --stbc --mcs 3 --snr 10
-NEED=mrc_ok start all_arrive stbc_rescued_mcs4 8 4 --stbc --mcs 4 --snr 13
+NEED=mrc_ok start all_arrive stbc_rescued_mcs3 8 4 --stbc --mcs 3 --snr 8
+NEED=mrc_ok start all_arrive stbc_rescued_mcs4 8 4 --stbc --mcs 4 --snr 11
 
 # MCS 0: ten milliseconds of BPSK for the largest packet
 start all_arrive mcs0 4 1 --mcs 0 --echo 0.5
@@ -117,7 +117,7 @@ for bytes in 30 61 100 333 1021 1468; do
 done
 NEED=ht_ldpc start all_arrive ldpc_joined 4 1 --ldpc --mcs 2 --joined 80
 # Too weak for one antenna
-NEED=mrc_ok start all_arrive ldpc_rescued 8 4 --ldpc --mcs 3 --snr 8 --echo 0.5
+NEED=mrc_ok start all_arrive ldpc_rescued 8 4 --ldpc --mcs 3 --snr 6 --echo 0.5
 # A word with many weak bits takes more iterations than the others
 NEED=ht_ldpc start all_arrive ldpc_slow_word 4 1 --ldpc --stbc --mcs 1 --snr 5 --echo 0.5 --bytes 1468 --seed 29
 
@@ -131,7 +131,7 @@ done
 NEED=ht_sgi start all_arrive sgi_long_fast 2 1 --sgi --mcs 1 --bytes 4053 --ppm 40
 NEED=ht_sgi start all_arrive sgi_long_slow 2 1 --sgi --stbc --mcs 1 --bytes 4053 --ppm -40
 NEED=ht_sgi start all_arrive sgi_joined 4 1 --sgi --mcs 2 --joined 80
-NEED=mrc_ok start all_arrive sgi_rescued 8 4 --sgi --mcs 3 --snr 10
+NEED=mrc_ok start all_arrive sgi_rescued 8 4 --sgi --mcs 3 --snr 7.5
 
 # What one real unit sends with the settings -B 20 -M 7 -S 1 -L 1
 NEED=ht_ldpc start all_arrive unit_mcs7 4 1 --stbc --ldpc --mcs 7 --bytes 2468 --echo 0.3 --snr 34
@@ -149,8 +149,8 @@ for mcs in 5 6 7; do
   start all_arrive "qam64_short_mcs$mcs" 12 1 --mcs "$mcs" --bytes 30 --snr 34
 done
 # Too weak for one antenna, although the others would call this a clean signal
-NEED=mrc_ok start all_arrive qam64_rescued_mcs5 8 4 --mcs 5 --snr 16.5 --bytes 1400 --echo 0.97 --echo-delay 1.5
-NEED=mrc_ok start all_arrive qam64_rescued_mcs7 8 4 --mcs 7 --snr 21 --bytes 1400 --echo 0.97 --echo-delay 1.5
+NEED=mrc_ok start all_arrive qam64_rescued_mcs5 8 4 --mcs 5 --snr 14 --bytes 1400 --echo 0.97 --echo-delay 1.5
+NEED=mrc_ok start all_arrive qam64_rescued_mcs7 8 4 --mcs 7 --snr 19 --bytes 1400 --echo 0.97 --echo-delay 1.5
 
 # Too little silence for the squelch to end the burst: 4 us at 20 MHz. A frame of another station may come first.
 start all_arrive joined 4 1 --mcs 2 --joined 80
@@ -170,6 +170,10 @@ start all_arrive low_level_4ant 8 4 --mcs 1 --snr 9 --level 2
 start all_arrive loud_noise 4 1 --mcs 1 --snr 8 --level 60 --lead 500000
 # The two chains cancel each other on some carriers of the header, a pilot among them.
 start all_arrive header_notches 48 1 --mcs 0 --stbc --bytes 100 --snr 5 --level 20
+
+# A sender with two chains gives one training symbol to learn the channel from.
+start all_arrive two_chains 24 1 --mcs 3 --chains 2 --snr 11.7
+start all_arrive two_chains_ldpc 24 1 --mcs 4 --stbc --ldpc --snr 12
 
 # Two symbols of 16-QAM: the preamble must not decide what the amplifier does.
 start all_arrive short_mcs4 24 1 --mcs 4 --bytes 30

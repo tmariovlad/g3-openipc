@@ -837,6 +837,67 @@ static int ltf_same_channel(const int16_t lr[64], const int16_t li[64], const in
     return left <= 2.0 * 1.5 * sigma2 * n + 0.01 * all;
 }
 
+/* Takes noise out of the channel of an HT frame. One training symbol gives every tone as much noise as the data have, but
+ * echoes come within a short time, so the channel is a sum of few functions of the tone. How many it is judged by the
+ * expected error: what a sum leaves over, and the noise it lets through. Without a sum that is better all stays as it was.
+ * sigma2: noise power of a tone in re, im. */
+static void smooth_channel(int16_t re[64], int16_t im[64], double sigma2)
+{
+    const float (*basis)[56] = ofdm_tbl_echo_basis();
+    float xr[56], xi[56], yr[56], yi[56], cr[OFDM_ECHO_BASIS], ci[OFDM_ECHO_BASIS], rot_r[56], rot_i[56];
+    /* The middle of the delays turns the phase from tone to tone: turned back, half as many functions do. */
+    float ar = 0.0f, ai = 0.0f, power = 0.0f;
+    for (int i = 0; i < 56; i++) {
+        const int b = (i < 28 ? i - 28 : i - 27) & 63;
+        xr[i] = (float)re[b];
+        xi[i] = (float)im[b];
+        power += xr[i] * xr[i] + xi[i] * xi[i];
+        if (i == 0 || i == 28) continue;
+        ar += xr[i] * xr[i - 1] + xi[i] * xi[i - 1];
+        ai += xi[i] * xr[i - 1] - xr[i] * xi[i - 1];
+    }
+    if (power <= 0.0f || sigma2 <= 0.0) return;
+    const float turn = ofdm_atan2f(ai, ar);
+    for (int i = 0; i < 56; i++) {
+        const float a = turn * (float)(i < 28 ? i - 28 : i - 27);
+        rot_r[i] = cosf(a);
+        rot_i[i] = sinf(a);
+        yr[i] = xr[i] * rot_r[i] + xi[i] * rot_i[i];
+        yi[i] = xi[i] * rot_r[i] - xr[i] * rot_i[i];
+    }
+    float left = power, least = 2.0f * 56.0f * (float)sigma2;
+    unsigned used = 0;
+    for (unsigned r = 0; r < OFDM_ECHO_BASIS; r++) {
+        float sr = 0.0f, si = 0.0f;
+        for (int i = 0; i < 56; i++) {
+            sr += basis[r][i] * yr[i];
+            si += basis[r][i] * yi[i];
+        }
+        cr[r] = sr;
+        ci[r] = si;
+        left -= sr * sr + si * si;
+        const float error = left + 2.0f * (float)(r + 1u) * (float)sigma2;
+        if (!(r & 1u) && error < least) {
+            least = error;
+            used = r + 1u;
+        }
+    }
+    if (used == 0) return;
+    memset(yr, 0, sizeof(yr));
+    memset(yi, 0, sizeof(yi));
+    for (unsigned r = 0; r < used; r++) {
+        for (int i = 0; i < 56; i++) {
+            yr[i] += cr[r] * basis[r][i];
+            yi[i] += ci[r] * basis[r][i];
+        }
+    }
+    for (int i = 0; i < 56; i++) {
+        const int b = (i < 28 ? i - 28 : i - 27) & 63;
+        re[b] = q15_sat((int32_t)lrintf(yr[i] * rot_r[i] - yi[i] * rot_i[i]));
+        im[b] = q15_sat((int32_t)lrintf(yi[i] * rot_r[i] + yr[i] * rot_i[i]));
+    }
+}
+
 /* Linear least-squares fit y(x) = a + b * (x - x_mean) for n points x = 0..n-1. */
 static void fit_linear_f(const float *y, size_t n, float *out_mean, float *out_slope)
 {
@@ -1851,22 +1912,31 @@ static int demod_stbc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs, size_t n, const
         fft_symbol_scaled_buf(sigs->re[a] + ltf, sigs->im[a] + ltf, xr, xi);
         fft_symbol_scaled_buf(sigs->re[a] + ltf + OFDM_SYM_N, sigs->im[a] + ltf + OFDM_SYM_N, yr, yi);
         t->weight = low / sigma2[a];
+        for (int b = 0; b < 64; b++) {
+            const int v = g_ofdm_htltf_freq[b], dr = xr[b] - yr[b], di = xi[b] - yi[b];
+            yr[b] = (int16_t)(v * (xr[b] + yr[b]) / 2);
+            yi[b] = (int16_t)(v * (xi[b] + yi[b]) / 2);
+            xr[b] = (int16_t)(v * dr / 2);
+            xi[b] = (int16_t)(v * di / 2);
+        }
+        smooth_channel(xr, xi, 0.5 * sigma2[a]);
+        smooth_channel(yr, yi, 0.5 * sigma2[a]);
         for (size_t i = 0; i < md->n_tones; i++) {
-            const int b = md->tones[i], v = g_ofdm_htltf_freq[b];
-            t->h1_re[i] = (int16_t)(v * (xr[b] - yr[b]) / 2);
-            t->h1_im[i] = (int16_t)(v * (xi[b] - yi[b]) / 2);
-            t->h2_re[i] = (int16_t)(v * (xr[b] + yr[b]) / 2);
-            t->h2_im[i] = (int16_t)(v * (xi[b] + yi[b]) / 2);
+            const int b = md->tones[i];
+            t->h1_re[i] = xr[b];
+            t->h1_im[i] = xi[b];
+            t->h2_re[i] = yr[b];
+            t->h2_im[i] = yi[b];
             gain += ((double)t->h1_re[i] * t->h1_re[i] + (double)t->h1_im[i] * t->h1_im[i] +
                      (double)t->h2_re[i] * t->h2_re[i] + (double)t->h2_im[i] * t->h2_im[i]) / sigma2[a];
         }
         for (int i = 0; i < 4; i++) {
             const int b = g_ofdm_pilot_idx[i];
-            const float w = 0.5f * (float)g_ofdm_htltf_freq[b] * (float)t->weight;
-            pilot_re[a][0][i] = w * (float)(xr[b] - yr[b]);
-            pilot_im[a][0][i] = w * (float)(xi[b] - yi[b]);
-            pilot_re[a][1][i] = w * (float)(xr[b] + yr[b]);
-            pilot_im[a][1][i] = w * (float)(xi[b] + yi[b]);
+            const float w = (float)t->weight;
+            pilot_re[a][0][i] = w * (float)xr[b];
+            pilot_im[a][0][i] = w * (float)xi[b];
+            pilot_re[a][1][i] = w * (float)yr[b];
+            pilot_im[a][1][i] = w * (float)yi[b];
         }
     }
     const double snr = gain / (double)md->n_tones;
@@ -2222,6 +2292,7 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
                     rx->h_im[k] = (int16_t)ei;
                 }
             }
+            smooth_channel(rx->h_re, rx->h_im, same ? sigma2_est / 3.0 : sigma2_est);
             data_sym_start = lsig_sym_start + OFDM_SYM_N * 5u;
             pilot_base = 3u;
         } else if (hr < 0) {
@@ -3173,6 +3244,7 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
                         h_im_a[a][k] = (int16_t)ei;
                     }
                 }
+                smooth_channel(h_re_a[a], h_im_a[a], same ? sigma2[a] / 3.0 : sigma2[a]);
             }
             /* Rebuild weights/H_sc from the final 56-tone HT channel. */
             if (mrc_build_weights(h_re_a, h_im_a, sigma2, n_ants,

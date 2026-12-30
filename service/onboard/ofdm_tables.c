@@ -76,11 +76,39 @@ static uint8_t s_d48[48], s_d52[52], s_d96[96], s_d104[104], s_d208[208];
 static uint16_t s_d312[312];
 static int16_t s_sin[OFDM_TRIG_LUT_N], s_cos[OFDM_TRIG_LUT_N];
 static int16_t s_tw_re[64], s_tw_im[64];
+static float s_echo[OFDM_ECHO_BASIS][56] __attribute__((aligned(16)));
 
 static pthread_once_t g_tables_once = PTHREAD_ONCE_INIT;
 
+static void build_echo_basis(void)
+{
+    double q[OFDM_ECHO_BASIS][56];
+    for (size_t r = 0; r < OFDM_ECHO_BASIS; r++) {
+        const double w = 2.0 * M_PI * (double)((r + 1u) / 2u) / 64.0;
+        for (int i = 0; i < 56; i++) {
+            const int k = i < 28 ? i - 28 : i - 27;
+            q[r][i] = r & 1u ? sin(w * k) : cos(w * k);
+        }
+        /* Gram-Schmidt, twice: with some tones missing the later rows are nearly sums of the earlier ones. */
+        for (size_t p = 0; p < 2u * r; p++) {
+            double dot = 0.0;
+            for (int i = 0; i < 56; i++) dot += q[r][i] * q[p % r][i];
+            for (int i = 0; i < 56; i++) q[r][i] -= dot * q[p % r][i];
+        }
+        double len = 0.0;
+        for (int i = 0; i < 56; i++) len += q[r][i] * q[r][i];
+        len = sqrt(len);
+        for (int i = 0; i < 56; i++) {
+            q[r][i] /= len;
+            s_echo[r][i] = (float)q[r][i];
+        }
+    }
+}
+
 static void build_tables(void)
 {
+    build_echo_basis();
+
     /* Q15 sin/cos LUT */
     for (size_t i = 0; i < OFDM_TRIG_LUT_N; i++) {
         double a = 2.0 * M_PI * (double)i / (double)OFDM_TRIG_LUT_N;
@@ -157,6 +185,7 @@ void ofdm_tables_init(void)
 }
 
 /* Clean accessors matching internal headers */
+const float  (*ofdm_tbl_echo_basis(void))[56] { return (const float (*)[56])s_echo; }
 const int8_t  *ofdm_tbl_lltf_td_re(void)     { return s_lltf_re; }
 const int8_t  *ofdm_tbl_lltf_td_im(void)     { return s_lltf_im; }
 const int16_t *ofdm_tbl_lltf_td_re_s16(void) { return s_lltf_re_s16; }

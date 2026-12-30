@@ -185,6 +185,10 @@ extern const int8_t  g_ofdm_pilot_idx[4];
 extern const int8_t  g_ofdm_data_idx_48[48];
 extern const int8_t  g_ofdm_data_idx_52[52];
 void ofdm_tables_init(void);
+/* Channels of short echoes: row 0 is constant over the 56 HT tones (-28 first, no DC), rows 2d-1 and 2d add what a delay of
+ * d samples either way adds. Orthonormal. */
+#define OFDM_ECHO_BASIS 27u
+const float  (*ofdm_tbl_echo_basis(void))[56];
 const int8_t  *ofdm_tbl_lltf_td_re(void);
 const int8_t  *ofdm_tbl_lltf_td_im(void);
 const int16_t *ofdm_tbl_lltf_td_re_s16(void);
