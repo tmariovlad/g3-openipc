@@ -168,7 +168,12 @@ static unsigned make_frame(const job_t *j, uint8_t *out)
     if (bytes + sizeof(struct frame_hdr) > FRAME_CAP) abort();
     int8_t *iq = (int8_t *)out + sizeof(struct frame_hdr);
     size_t got = g_iq ? fread(iq, 1, bytes, g_iq) : 0u;
-    for (size_t i = got; i < bytes; i++) iq[i] = (int8_t)((int)(i * 7u % 5u) - 2);
+    /* Noise: anything that repeats would be a preamble to the decoder. */
+    static uint32_t noise = 1u;
+    for (size_t i = got; i < bytes; i++) {
+        noise = noise * 1664525u + 1013904223u;
+        iq[i] = (int8_t)((int)((noise >> 16) % 5u) - 2);
+    }
     if (got == 0u) {
         const int8_t peak = (int8_t)env_num("OIPC_FAKE_RADIO_PEAK", 80);
         for (unsigned a = 0; a < sample_bytes(fmt); a += 2u) iq[10u * sample_bytes(fmt) + a] = peak;

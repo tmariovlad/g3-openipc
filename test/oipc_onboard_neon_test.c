@@ -51,7 +51,7 @@ static int test_idle_power(void)
                 if ((uint32_t)abs(a) > want_peak) want_peak = (uint32_t)abs(a);
                 if ((uint32_t)abs(b) > want_peak) want_peak = (uint32_t)abs(b);
             }
-            const int64_t ac = e / (int64_t)n - (si * si + sq * sq) / (int64_t)(n * n);
+            const int64_t ac = 256 * e / (int64_t)n - 256 * (si * si + sq * sq) / (int64_t)(n * n);
             if (ac > want) want = ac;
         }
         const uint32_t got = coarse_idle_power(x, n, ants == 4u ? FIQ1_FMT_IQ8X4 : FIQ1_FMT_IQ8, only, &peak);

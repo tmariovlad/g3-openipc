@@ -28,6 +28,8 @@
 #define SQ_IDLE_TAIL_SAMPLES 256u
 /* More blocks than the longest burst has: noise is heard between two frames, so the least power in so many is noise. */
 #define SQ_FLOOR_BLOCKS      4096u
+#define SQ_FIRST_FLOOR       (64u << 8) /* at most: the first block may be signal */
+#define SQ_LEAST             64u /* a quarter of a step squared: rare single steps in silence are no signal */
 _Static_assert(SQ_FLOOR_BLOCKS * OFDM_SQUELCH_BLOCK > OFDM_MAX_BURST_RAW, "the window holds a pause");
 #define SQ_CLIP_PEAK         110u /* headroom penalty threshold */
 #define SQ_SAT_PEAK          120u /* near-full-scale sample */
@@ -361,6 +363,16 @@ static void extract_raw_span(const int8_t *raw, size_t n, uint8_t fmt, int ant,
     }
 }
 
+/* Mean power of n samples without that of their mean, in 1/256 of a step of the samples squared: at a low gain the noise of
+ * the receiver is less than one step. */
+static uint32_t ac_power(uint64_t sum_sq, int64_t si, int64_t sq, size_t n)
+{
+    if (n == 0) return 0;
+    const uint64_t mean = sum_sq * 256u / n;
+    const uint64_t dc = (uint64_t)(si * si + sq * sq) * 256u / (n * n);
+    return mean > dc ? (uint32_t)(mean - dc) : 0u;
+}
+
 /* AC power and peak of one antenna in a block, from all its samples: stride is the distance between two of them in bytes. */
 static uint32_t idle_power(const int8_t *samples, size_t blk, size_t stride, uint32_t *out_peak)
 {
@@ -394,10 +406,7 @@ static uint32_t idle_power(const int8_t *samples, size_t blk, size_t stride, uin
         if (abs_i32(qv) > peak) peak = abs_i32(qv);
     }
     *out_peak = peak;
-    if (blk == 0) return 0;
-    const uint32_t mean = sum_sq / (uint32_t)blk;
-    const uint32_t dc = (uint32_t)(((int64_t)si * si + (int64_t)sq * sq) / (int64_t)(blk * blk));
-    return mean > dc ? mean - dc : 0u;
+    return ac_power(sum_sq, si, sq, blk);
 }
 
 /* AC power for idle blocks (no extraction, no full history copy), of the strongest antenna when a1 < 0. */
@@ -448,10 +457,7 @@ static uint32_t coarse_idle_power(const int8_t *samples, size_t blk, uint8_t fmt
                     if (ap > peak) peak = ap;
                     cnt++;
                 }
-                if (cnt == 0) continue;
-                uint64_t mean = (uint64_t)sum_sq / cnt;
-                uint64_t dc = (uint64_t)(si * si + sq * sq) / (uint64_t)(cnt * cnt);
-                uint32_t ac = (uint32_t)(mean > dc ? mean - dc : 0u);
+                const uint32_t ac = ac_power((uint64_t)sum_sq, si, sq, cnt);
                 if (ac > best) best = ac;
             }
             *out_peak = peak;
@@ -492,12 +498,7 @@ static uint32_t coarse_idle_power(const int8_t *samples, size_t blk, uint8_t fmt
                 if (ap > peak) peak = ap;
                 cnt++;
             }
-            if (cnt > 0) {
-                uint64_t mean = (uint64_t)sum_sq / cnt;
-                uint64_t dc = (uint64_t)(si * si + sq * sq) / (uint64_t)(cnt * cnt);
-                uint32_t ac = (uint32_t)(mean > dc ? mean - dc : 0u);
-                if (ac > best) best = ac;
-            }
+            best = ac_power((uint64_t)sum_sq, si, sq, cnt);
         }
         *out_peak = peak;
         return best;
@@ -587,8 +588,8 @@ static void update_peak_stats(ofdm_rx_t *rx, uint32_t peak)
 /* The noise floor falls fast, so that the next preamble crosses the threshold, and drifts up slowly. */
 static void follow_floor(ofdm_rx_t *rx, uint32_t power)
 {
-    if (power < (rx->noise_q8 >> 8)) rx->noise_q8 = (rx->noise_q8 * 3u + (power << 8)) >> 2;
-    else rx->noise_q8 = (rx->noise_q8 * 63u + (power << 8)) >> 6;
+    if (power < rx->noise_q8) rx->noise_q8 = (rx->noise_q8 * 3u + power) >> 2;
+    else rx->noise_q8 = (rx->noise_q8 * 63u + power + 32u) >> 6;
 }
 
 /* Every block passes here, noise or not. A floor far below the noise takes all of it for signal and learns nothing from it;
@@ -597,14 +598,8 @@ static void raise_floor(ofdm_rx_t *rx, uint32_t power)
 {
     if (rx->floor_blocks == 0 || power < rx->floor_min) rx->floor_min = power;
     if (++rx->floor_blocks < SQ_FLOOR_BLOCKS) return;
-    if (rx->floor_min > (rx->noise_q8 >> 8)) rx->noise_q8 = rx->floor_min << 8;
+    if (rx->floor_min > rx->noise_q8) rx->noise_q8 = rx->floor_min;
     rx->floor_blocks = 0;
-}
-
-static uint32_t noise_floor(const ofdm_rx_t *rx)
-{
-    const uint32_t floor = rx->noise_q8 >> 8;
-    return floor < 2u ? 2u : floor;
 }
 
 static void squelch_feed_impl(ofdm_rx_t *rx, const int8_t *samples, size_t n_samples,
@@ -675,14 +670,12 @@ static void squelch_feed_impl(ofdm_rx_t *rx, const int8_t *samples, size_t n_sam
             uint32_t cpwr = coarse_idle_power(samples + pos * bps, blk, fmt,
                                               cw_a1, &cpeak);
             if (!rx->noise_init) {
-                uint32_t n0 = cpwr > 0 ? cpwr : 1u;
-                if (n0 > 64u) n0 = 64u;
-                rx->noise_q8 = n0 << 8;
+                rx->noise_q8 = cpwr < SQ_FIRST_FLOOR ? cpwr : SQ_FIRST_FLOOR;
                 rx->noise_init = 1;
             }
             raise_floor(rx, cpwr);
-            const uint32_t noise_est = noise_floor(rx);
-            uint32_t coag_thr = noise_est * 2u + 8u;
+            const uint32_t noise_est = rx->noise_q8;
+            uint32_t coag_thr = noise_est * 2u + SQ_LEAST;
             if (cpwr <= coag_thr) {
                 /* Coarse idle skip: no extraction, no history memmove, no preroll copy. */
                 update_peak_stats(rx, cpeak);
@@ -731,18 +724,15 @@ static void squelch_feed_impl(ofdm_rx_t *rx, const int8_t *samples, size_t n_sam
 
         int32_t sum_i = 0, sum_q = 0;
         uint32_t e_blk = dot_i8_energy_and_sum(bi, bq, blk, &sum_i, &sum_q);
-        uint32_t p_mean = e_blk / (uint32_t)(blk ? blk : 1u);
-        uint32_t p_dc = (uint32_t)(((int64_t)sum_i * sum_i + (int64_t)sum_q * sum_q) /
-                                   (int64_t)(blk * blk));
-        uint32_t p_ac = (p_mean > p_dc) ? (p_mean - p_dc) : 0u;
+        const uint32_t p_ac = ac_power(e_blk, sum_i, sum_q, blk);
 
         if (!rx->in_burst) {
-            const uint32_t noise_est = noise_floor(rx);
-            if (p_ac <= noise_est * 4u + 16u) {
+            const uint32_t noise_est = rx->noise_q8;
+            if (p_ac <= noise_est * 4u + 2u * SQ_LEAST) {
                 /* May still be noise: the floor follows it. */
                 follow_floor(rx, p_ac);
             }
-            if (p_ac <= noise_est * 2u + 8u) {
+            if (p_ac <= noise_est * 2u + SQ_LEAST) {
                 /* Candidate false alarm: skip history/preroll work. Above this the preamble decides: a signal
                  * no stronger than the noise is twice the noise alone, and MCS 0 and 1 are readable near there. */
                 pos += blk;
@@ -789,7 +779,7 @@ static void squelch_feed_impl(ofdm_rx_t *rx, const int8_t *samples, size_t n_sam
             update_peak_stats(rx, bpeak);
 
             const size_t hbase = OFDM_SQUELCH_BLOCK * 3u;
-            int trigger = (p_ac > noise_est * 8u + 32u);
+            int trigger = (p_ac > noise_est * 8u + 4u * SQ_LEAST);
             if (!trigger && rx->sq_delay_valid >= 96u) {
                 int32_t re25 = 0, im25 = 0, re12 = 0, im12 = 0;
                 dot_i8_autocorr(rx->sq_i_tmp + hbase, rx->sq_q_tmp + hbase, blk, 25u, &re25, &im25);
@@ -837,8 +827,8 @@ static void squelch_feed_impl(ofdm_rx_t *rx, const int8_t *samples, size_t n_sam
         if (rx->in_burst) {
             if (p_ac > rx->burst_peak_pwr) rx->burst_peak_pwr = p_ac;
             raise_floor(rx, p_ac);
-            const uint32_t noise_est = noise_floor(rx);
-            uint32_t end_thr = noise_est * 2u + 8u;
+            const uint32_t noise_est = rx->noise_q8;
+            uint32_t end_thr = noise_est * 2u + SQ_LEAST;
             /* A weak signal and the noise together are little more than that: a third of the way up from the noise then,
              * or a pause is seen in the middle of the frame. */
             if (rx->burst_peak_pwr > noise_est && noise_est + (rx->burst_peak_pwr - noise_est) / 3u < end_thr)

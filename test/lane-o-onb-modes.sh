@@ -153,6 +153,10 @@ start all_arrive after_block_ack_4ant 4 4 --mcs 4 --block-ack 80
 start all_arrive weak_mcs0 8 1 --mcs 0 --snr 7 --level 5
 start all_arrive weak_mcs0_4ant 8 4 --mcs 0 --snr 5 --level 14
 start all_arrive weak_mcs1_4ant 8 4 --mcs 1 --snr 5 --level 14
+# At a low gain a signal well above the receiver's noise is still only a step or two of the samples.
+start all_arrive low_level_mcs1 8 1 --mcs 1 --snr 12 --level 2
+start all_arrive low_level_mcs2 8 1 --mcs 2 --snr 14 --level 3
+start all_arrive low_level_4ant 8 4 --mcs 1 --snr 9 --level 2
 # Noise louder than any signal elsewhere: after a while it has to count as noise all the same.
 start all_arrive loud_noise 4 1 --mcs 1 --snr 8 --level 60 --lead 500000
 # The two chains cancel each other on some carriers of the header, a pilot among them.
