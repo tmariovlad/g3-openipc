@@ -88,7 +88,7 @@ mode behind `tools/run_wfb_tx_guard.sh`, and `tools/make_ofdm_vectors.py` turns 
   the whole device build, because the tinkerglass builder compiles only C.
 - **Only two lanes run `__ANDROID__` code:** `lane-o-onb-radio.sh` (`transport_sparrow2_sdr.c`, parking and tuning in
   `iq_cap_radio.c`) against the USB calls of `test/onboard/fake_radio.c`, and `lane-o-onb-guard.sh` the reads over the boot
-  loader's console. Loading and restoring the radio are faked. Cross-compile
+  loader's console and what is asked before the reset. The rest of loading and restoring the radio is faked. Cross-compile
   with an NDK after every change. Decisions that can be tested belong in `radio_guard.c` or `iq_cap_safety.c`.
 - **The 10 MHz requests are frozen** in `test/oipc_onboard_radio_test.py`: the Analog mod's program has to understand them.
 - **`oipc_onboard` rejects channels below 94.** It accepts only 5470-5969 MHz; the setting allows 36 and up, for USB.
