@@ -144,7 +144,8 @@ void ofdm_nco_derotate_q15(const int16_t *in_re, const int16_t *in_im,
         vst1q_s16(out_im + i, ii);
         ph += (step << 3);
     }
-    for (; i < n; i++) {
+    /* Counted down from at most 7: with "i < n" GCC 12 warns of an index beyond the end of memory. */
+    for (size_t left = n & 7u; left > 0u; left--, i++) {
         unsigned idx = (ph >> 12) & (OFDM_TRIG_LUT_N - 1u);
         int16_t c = cos_t[idx];
         int16_t s = (int16_t)(-sin_t[idx]);
