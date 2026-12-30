@@ -63,6 +63,15 @@ burst_order() {
   echo "burst_order: $out"
 }
 
+# The carrier may be 250 kHz off at 10 MHz and 500 at 20 MHz, and is reported as what it is.
+offset() { # width, Hz
+  local out got
+  out="$(burst "offset$1$2" --mcs 2 --packets 1 --width "$1" --cfo "$2")"
+  got="$(grep -oE 'cfo_hz=-?[0-9]+' <<<"$out" | cut -d= -f2)"
+  [[ "$out" == *"frames=1 "* ]] && [ "$((got - $2))" -lt 1500 ] && [ "$(($2 - got))" -lt 1500 ] || { echo "ERROR: offset: $* $out"; return 1; }
+  echo "offset: $1 MHz, $2 Hz, found $got"
+}
+
 failed=0
 start() {
   while [ "$(jobs -rp | wc -l)" -ge 2 ]; do wait -n || failed=1; done
@@ -171,6 +180,7 @@ start all_arrive notches_mcs4 12 1 --mcs 4 --echo 0.97 --echo-delay 1.5 --bytes 
 
 # Anyone can send many short frames, or headers with a good check and nothing behind them, in one burst.
 start burst_order
+for hz in 40000 -250000; do start offset 10 "$hz"; start offset 20 "$((2 * hz))"; done
 start burst_cost flood 150 frames=8
 start burst_cost flood_bad 150 bad=8 --bad-fcs
 start burst_cost flood_bad_4ant 150 "bad=8 tier_asked=7 mrc=2" --bad-fcs --antennas 4 --snr 14

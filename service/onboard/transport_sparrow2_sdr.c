@@ -151,7 +151,8 @@ typedef struct {
 
 /* What the longest burst can hold, at 30.72 MS/s: a frame takes 40 us (1228 samples) with one data symbol, and a symbol of
  * 4 us (3072/25 samples) has 260 data bits at the fastest rate of one spatial stream. Half-clocked frames are the same,
- * sample for sample. */
+ * sample for sample. Symbols with the short guard interval are a tenth shorter, but the decoder takes at most 8 frames from
+ * a burst (MAX_FRAMES_PER_BURST in ofdm_rx.c), and those fit. */
 #define SP2_BURST_FRAMES      (OFDM_MAX_BURST_RAW / 1228u + 1u)
 #define SP2_BURST_BYTES       (OFDM_MAX_BURST_RAW * 1625u / 6144u)
 _Static_assert(SP2_BURST_BYTES >= SP2_OUT_MAX_BYTES, "a burst holds the longest frame");
@@ -660,6 +661,7 @@ static void *sp2_worker_thread(void *arg)
     cfg.mac_filter = 0;
     cfg.on_mpdu = sp2_on_mpdu;
     cfg.load_tier = sp2_load_tier_now;
+    cfg.sample_rate = s->bw_mhz * (OFDM_SAMPLE_RATE_IN / 10u);
     cfg.user = &cb;
     cfg.ant_shared = s->ant_shared;
     ofdm_rx_t *rx = ofdm_rx_create(&cfg);

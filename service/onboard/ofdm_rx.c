@@ -594,6 +594,7 @@ static void publish_mpdu(ofdm_rx_t *rx, const uint8_t *psdu, size_t len,
 {
     meta->ant_used = ant_used;
     meta->mac_matched = 0;
+    if (rx->cfg.sample_rate) meta->cfo_hz = (int32_t)((int64_t)meta->cfo_hz * rx->cfg.sample_rate / OFDM_SAMPLE_RATE_IN);
     if (fcs_ok) {
         rx->stats.fcs_ok++;
         rx->stats.pkts_mac_ok++;

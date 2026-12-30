@@ -233,10 +233,12 @@ def make_psdu(length: int, seq: int, good: bool = True) -> bytes:
 
 def receive(rng, frames, antennas: int, snr_db: float, echo: float = 0.0, ppm: float = 0.0,
             echo_delay: float = 2.0, level: float = 28.0,
-            lead: int = 3000) -> np.ndarray:
+            lead: int = 3000, cfo: float = 0.0, wander: float = 0.0) -> np.ndarray:
     """What the radio samples at 192/125 of the channel's rate, [antennas, n, 2] int8. Every chain reaches every antenna with
     its own phase and, with echo > 0, one echo of that amplitude so many samples later. ppm: how much faster the sender's clock is.
-    level: rms of the samples during a frame. lead: samples of noise before the first."""
+    level: rms of the samples during a frame. lead: samples of noise before the first.
+    cfo: how much higher its carrier is, over the sample rate. wander: the oscillators' phase swings so many rad either way in
+    25 data symbols."""
     fs_ratio = 192 / 125
     parts = [np.zeros((antennas, lead), complex)]
     for w in frames:
@@ -259,16 +261,18 @@ def receive(rng, frames, antennas: int, snr_db: float, echo: float = 0.0, ppm: f
             r = y1 + 0.5 * u * (y2 - y0 + u * (2 * y0 - 5 * y1 + 4 * y2 - y3 + u * (3 * (y1 - y2) + y3 - y0)))
         parts += [r, np.zeros((antennas, 2000), complex)]
     x = np.concatenate(parts, 1)
+    turns = cfo * np.arange(x.shape[1]) + wander / (2 * np.pi) * np.sin(2 * np.pi * np.arange(x.shape[1]) / (25 * 80 * fs_ratio))
+    x = x * np.exp(2j * np.pi * turns)
     noise = 10 ** (-snr_db / 20) / np.sqrt(2) * np.sqrt(fs_ratio)
     x = x + noise * (rng.normal(size=x.shape) + 1j * rng.normal(size=x.shape))
     x *= level / np.sqrt(1 + echo * echo + 2 * noise * noise)
     return np.clip(np.rint(np.stack((x.real, x.imag), -1)), -127, 127).astype(np.int8)
 
 
-def write_capture(path: Path, iq: np.ndarray) -> None:
+def write_capture(path: Path, iq: np.ndarray, rate: int = 15_360_000) -> None:
     antennas, n = iq.shape[:2]
     fmt = {1: 1, 4: 4}[antennas]
-    header = struct.pack("<IHHIIBBBBiQQQQ8s", 0x31514946, 1, 64, 15_360_000, 5745, 4, fmt, 2 ** antennas - 1, 0, 0, n, 0, 0, 0, b"")
+    header = struct.pack("<IHHIIBBBBiQQQQ8s", 0x31514946, 1, 64, rate, 5745, 5 if rate > 20e6 else 4, fmt, 2 ** antennas - 1, 0, 0, n, 0, 0, 0, b"")
     path.write_bytes(header + iq.transpose(1, 0, 2).tobytes())
 
 
@@ -294,6 +298,9 @@ def main() -> int:
     ap.add_argument("--ht-sig", action="append", default=[], metavar="BIT=VALUE", help="change a bit of HT-SIG only")
     ap.add_argument("--level", type=float, default=28.0, help="rms of the samples during a frame")
     ap.add_argument("--lead", type=int, default=3000, help="samples of noise before the first frame")
+    ap.add_argument("--cfo", type=float, default=0.0, metavar="HZ")
+    ap.add_argument("--wander", type=float, default=0.0, metavar="RAD")
+    ap.add_argument("--width", type=int, default=10, choices=(10, 20), help="MHz: the same samples, at half or full rate")
     ap.add_argument("--seed", type=int, default=5)
     a = ap.parse_args()
     rng = np.random.default_rng(a.seed)
@@ -308,7 +315,8 @@ def main() -> int:
         frames = [joined([block_ack(f.shape[0]), f], a.block_ack) for f in frames]
     if a.joined is not None:
         frames = [joined(frames, a.joined)]
-    write_capture(a.out, receive(rng, frames, a.antennas, a.snr, a.echo, a.ppm, a.echo_delay, a.level, a.lead))
+    rate = 1_536_000 * a.width
+    write_capture(a.out, receive(rng, frames, a.antennas, a.snr, a.echo, a.ppm, a.echo_delay, a.level, a.lead, a.cfo / rate, a.wander), rate)
     return 0
 
 
