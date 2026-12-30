@@ -174,7 +174,7 @@ four side by side, and the decoder here combines them. **Tested against
   a page that is not clear, leave the second core as DJI has it: the start goes on with one antenna.
   When a transfer broke off, or the idle word can be neither set nor put back,
   the radio is reset and loaded once more, without the second program. When the radio's program
-  refuses the stream, or three streams failed, one antenna takes over in
+  refuses the stream, or three streams failed without one of 5 s between them, one antenna takes over in
   the running program. Each case writes one line, "no four antennas (...): one
   antenna (2) instead", and there is no way back to four until the next start.
 - **Level.** The radio scales the sum so that packets fill the 8 bits and noise is
@@ -188,17 +188,20 @@ four side by side, and the decoder here combines them. **Tested against
 - **Going back.** The second core's program, its idle word and the calibration
   that a stream of four antennas changes (the receivers' delays) are in the radio's memory only.
   The guardian resets the chip and starts DJI's service, which has to load
-  the firmware anew. That a reset leaves no firmware is what our own
-  loader builds on: after the same reset the chip waits in its boot ROM, and
-  gets all images again, with those of both cores and of the receiver (`cp.img`, `ap.img`, `l1c.img`).
+  the firmware anew. Our own loader works that way: after the same reset the chip waits
+  in its boot ROM and gets all images again, with those of both cores and of
+  the receiver (`cp.img`, `ap.img`, `l1c.img`). The memory itself may keep its
+  content over a reset. But the idle word lies inside the second core's firmware, so
+  that image overwrites our jump; our program lies behind it, where without
+  the jump nothing runs it.
   A radio start brings the calibration back; OpenOFDM's authors measured that
   on goggles (`pk_cal_align()` in `fw/hook/hook.c`). DJI's service is off
   while our program is in the radio, so it cannot save the changed one.
   **Not proven until goggles are here:** that DJI's service loads the same
   images, that the idle word is DJI's again after a restore and at a second
   start, and the calibration after our own restore. To check: read
-  `0x70004118` and the tables at `0x7120ec30` before the first start and
-  after a restore.
+  the idle word (`G3_CP_IDLE_AT` in `fw/hook/g3_fw.h`) and the calibration tables
+  (`TG_CAL_MODE_G2`) before the first start and after a restore.
 
 The 10 MHz stream still uses the installed Analog mod's `radio_hook.bin`, which
 this tree does not ship.

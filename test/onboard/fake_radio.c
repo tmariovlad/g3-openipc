@@ -10,6 +10,7 @@
  *                          signal without it and after its end
  *   OIPC_FAKE_RADIO_FAULT  what goes wrong, see the calls of fault()
  *   OIPC_FAKE_RADIO_FAULTY how many streams have the fault (default: all)
+ *   OIPC_FAKE_RADIO_FAULT_FROM how many good frames such a stream has first (default: none)
  *   OIPC_FAKE_RADIO_US     microseconds a frame takes (default 200)
  *   OIPC_FAKE_RADIO_PEAK   peak of the quiet signal (default 80: the gain control leaves it alone)
  *   OIPC_FAKE_RADIO_PING   what PING answers
@@ -85,6 +86,7 @@ static job_t g_jobs[MAX_JOBS];
 static unsigned g_jobs_n, g_part;
 static uint32_t g_frame, g_streams;
 static uint64_t g_frames_sent;
+static long g_stream_frames;        /* sent of the present stream */
 static int g_second_runs;           /* the second core runs our program */
 static uint16_t g_seq;
 
@@ -97,7 +99,7 @@ static long env_num(const char *name, long fallback)
 static int fault(const job_t *j, const char *name)
 {
     const char *v = getenv("OIPC_FAKE_RADIO_FAULT");
-    return j->faulty && v && strcmp(v, name) == 0;
+    return j->faulty && v && strcmp(v, name) == 0 && g_stream_frames >= env_num("OIPC_FAKE_RADIO_FAULT_FROM", 0);
 }
 
 static void note(const char *fmt, ...)
@@ -233,6 +235,7 @@ static unsigned next_transfer(uint8_t *out)
         len = (unsigned)sizeof(r);
         ended = 1;
     } else if (g_part == PART_ANSWER) {
+        if (!(j->q.a[3] & OIPC_HOOK_F_CONTINUE)) g_stream_frames = 0;
         len = make_answer(j, out);
         g_part = PART_FRAMES;
         g_frame = 0;
@@ -246,6 +249,7 @@ static unsigned next_transfer(uint8_t *out)
         nanosleep(&t, NULL);
         len = make_frame(j, out);
         g_frames_sent++;
+        g_stream_frames++;
         if (++g_frame == j->q.a[0]) g_part = PART_STATS;
     } else {
         len = make_stats(j, out);

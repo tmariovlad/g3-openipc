@@ -78,7 +78,8 @@
 #define SP2_CLIP_TELL_US       10000000ULL /* say it again */
 /* The antenna when one is asked for at 20 MHz. 2 is the one its program prefers and OpenOFDM's recorder falls back to. */
 #define SP2_ONE_ANT_DEFAULT   2
-#define SP2_FOUR_FAILS        3   /* so many failed streams of four antennas, then one antenna for good */
+#define SP2_FOUR_FAILS        3   /* so many failed streams of four antennas, then one antenna for good; */
+#define SP2_FOUR_STEADY       10000u /* those before a stream of so many frames, 5 s, do not count */
 #define SP2_ANT_HEALTHY_RATE  50.0
 #define SP2_ANT_HEALTHY_RATIO 0.50
 #define SP2_ANT_LOSS_RATE     20.0
@@ -1440,6 +1441,7 @@ static void *sp2_usb_feeder_thread(void *arg)
 
         if (__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) break;
         if (frames_good > 500u) tries = 0;
+        if (frames_good >= SP2_FOUR_STEADY) four_fails = 0;
         if (four && (got == SP2_NO_FOUR || ++four_fails >= SP2_FOUR_FAILS)) {
             /* One antenna needs no second core. It starts with all its tries. */
             const char *why = "their stream keeps failing";

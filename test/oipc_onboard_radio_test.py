@@ -386,6 +386,19 @@ def test_four_recovers(binary: Path, tmp: str) -> None:
     assert starts(run) == [requests_four()[0]] * 3 and "instead" not in run.err, (starts(run), run.err)
 
 
+def test_four_rare_failures(binary: Path, tmp: str) -> None:
+    """Failures far apart do not add up over a flight; streams that all end early do."""
+    four, one = requests_four()[0], requests_20()[0]
+    run = Run(binary, tmp, 20, antennas=4, fault="magic", faulty=4, fault_from=10080, us=0).start()
+    run.wait_outs(4 * 211 + 6, seconds=90)
+    assert run.end(stop=True) == 0, run.err
+    assert starts(run) == [four] * 5 and ONE_INSTEAD not in run.err, (starts(run), run.err)
+    run = Run(binary, tmp, 20, antennas=4, fault="magic", faulty=3, fault_from=960, us=0).start()
+    run.wait_outs(3 * 21 + 6)
+    assert run.end(stop=True) == 0, run.err
+    assert starts(run) == [four] * 3 + [one] and run.err.count(ONE_INSTEAD) == 1, (starts(run), run.err)
+
+
 def test_four_then_nothing(binary: Path, tmp: str) -> None:
     """One antenna gets its own tries after four failed; then the radio goes back."""
     run = Run(binary, tmp, 20, antennas=4, fault="magic")
