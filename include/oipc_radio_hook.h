@@ -15,7 +15,7 @@
 #define OIPC_HOOK_PING_FAST      8u          /* where frames are made: an address 0x200xxxxx is the core's fast RAM. 0: the firmware
                                               * had no room there, they are made in shared RAM, which costs time */
 
-/* The one stream it sends: [int8 I, int8 Q] a sample, one antenna, a 16-byte header before each frame's samples */
+/* The stream it sends: [int8 I, int8 Q] a sample, a 16-byte header before each frame's samples */
 #define OIPC_HOOK_FMT            12u
 #define OIPC_HOOK_RATE           30720000u
 /* A frame header's `shift`, the same in every frame: a value is the ring's sample without its low 4 bits. The ring holds the
@@ -35,5 +35,13 @@
 #define OIPC_HOOK_F_WIDE_RF      0x10000000u
 #define OIPC_HOOK_F_KEEP         0x00000004u
 #define OIPC_HOOK_F_CONTINUE     0x00000002u
+
+/* All four antennas combined into one, in the same frames: this antenna mask, this flag and OIPC_HOOK_F_CACHED together,
+ * else refused. Also refused, before anything on the radio is changed, if the program for its second core does not answer.
+ * The status then has OIPC_HOOK_STATUS_FOUR. A sample is weighted and scaled by the hook, burst by burst: its size says nothing
+ * of the receiver's level. Take that from `peak`, the highest of the four antennas on the one-antenna scale. */
+#define OIPC_HOOK_F_FOUR         0x00000080u
+#define OIPC_HOOK_ANT_ALL        0x0fu
+#define OIPC_HOOK_STATUS_FOUR    0x04000000u
 
 #endif /* OIPC_RADIO_HOOK_H */

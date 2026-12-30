@@ -9,15 +9,17 @@
  * receives: what it refuses to write is in write_rule.h.
  *
  * Copied from fw/hook/hook.c of https://github.com/OpenOFDM/openofdm at commit d744b93 (v0.2.4), itself reduced from
- * OpenDJI's hook. Changed: it sends one antenna at 30.72 MS/s and 8 + 8 bits and nothing else. The other formats, the
- * choice and the combining of antennas, the second core, the signal processor and the Goggles N3 are gone. The rule for
- * writes is wider, a frame is never larger than its buffer, a request for any other stream is refused, and the
+ * OpenDJI's hook. Changed: it sends one antenna, or all four combined, at 30.72 MS/s and 8 + 8 bits and nothing else. The
+ * other formats, the choice of an antenna, the signal processor and the Goggles N3 are gone. The combining with the second
+ * core's help is its own way of the original's: other weights (ap_mrc4.h), a frame in two parts. The rule for writes is wider, a frame is never larger than its buffer, a request for any other stream is refused, and the
  * same bits of a sample are sent in every frame (iq_pack.h). The waiting, the gap measurement, the cache handling and the
  * order of the radio's start are as they were.
  */
 #include <stddef.h>
 #include <stdint.h>
 #include "g3_cpu.h"
+#include "ap_mrc4.h"
+#include "cp_offload.h"
 #include "iq_pack.h"
 #include "stream_req.h"
 #include "write_rule.h"
@@ -460,6 +462,135 @@ static uint32_t pk_cycles_per_tick(void)
     return REG32(DWT_CYCCNT) - c0;
 }
 
+/* ---- Four antennas ----
+ * The ring's records then hold all four, int8 I and Q each, still 8 bytes a sample. Combining them takes more than one core has
+ * time for, so a frame is made in two parts at once: its header and FOUR_OWN samples here, the rest by the second core
+ * (cp_hook.c) at G3_CP_OUT. Each part is a multiple of 1024 bytes, whole USB packets, and is sent from where it was made. */
+#define FOUR_OWN_BYTES 15872u
+#define FOUR_OWN       ((FOUR_OWN_BYTES - (uint32_t)sizeof(struct iqp_frame_hdr)) / 2u)
+#define FOUR_CP_TICKS  40u              /* a part takes the second core a quarter of a ms */
+_Static_assert(PK_RING_LEN == CP_RING_LEN && FOUR_OWN % 2u == 0u, "both cores read one ring, two records at a time");
+static ap_mrc4_t g_mrc_slow;
+static uint32_t  g_cp_pending;          /* a job that was never answered: 0 if there is none */
+
+/* The weights are worked out in place: in the fast RAM after the longest frame, if there is any, for an access to our other
+ * data takes some 30 cycles */
+_Static_assert(OIPC_HOOK_FRAME_BYTES + sizeof(ap_mrc4_t) <= PK_FAST_LEN, "the weights fit behind the frame");
+static ap_mrc4_t *four_state(void)
+{
+    return g_pk_fast ? (ap_mrc4_t *)(void *)(g_pk_fast + OIPC_HOOK_FRAME_BYTES) : &g_mrc_slow;
+}
+
+/* MPU R14: the second core's part of a frame, cached for the reads of the USB driver */
+COLD static void pk_four_window(int on)
+{
+    cpu_irq_off();
+    REG32(MPU_RBAR) = G3_OUT_WIN_BASE | 0x10u | 14u;
+    REG32(MPU_RASR) = on ? G3_OUT_WIN_RASR : 0u;
+    REG32(MPU_RNR)  = 12u;
+    cpu_dsb(); cpu_isb(); cpu_irq_on();
+}
+
+/* The four paths have the same delay only with the same path mode. The mode is the whole part of a delay the radio's start-up
+ * calibration measures, the rest a 4-tap filter; all four come out at 4 +- 0.025 samples, so the mode follows the sign of a tiny
+ * offset and differs between antennas and starts. An antenna in mode 3 is moved to mode 2 with its filter one tap later: the
+ * same delay. Into the result copy too, which the firmware copies into the table again; a radio start brings the calibration
+ * back. (Measured on goggles by the original's authors, 2026-12-09.) */
+COLD static void pk_cal_align(void)
+{
+    for (uint32_t i = 0; i < ANTENNAS; i++) {
+        const uint32_t t = TG_CAL_MODE_G2 + i * 0x1cu, r = TG_CAL_RESULT_G2 + i * 0x24u;
+        const uint32_t e = REG32(t);
+        if ((e & 0xffffu) || ((e >> 16) & 0xffu) != 3u) continue;    /* not calibrated, or mode 2 already */
+        const uint32_t w1 = REG32(t + 4u), w2 = REG32(t + 8u);
+        const int32_t c0 = (int16_t)(w1 & 0xffffu), c1 = (int16_t)(w1 >> 16), c2 = (int16_t)(w2 & 0xffffu), c3 = (int16_t)(w2 >> 16);
+        const int32_t t3 = c2 + c3;
+        if (t3 > 511 || t3 < -512) continue;
+        /* + 0x90 receive mode, + 0x94.. taps, + 0xb0 valid */
+        if ((REG32(r + 0x90u) & 0xffu) == 3u && REG32(r + 0xb0u)) {
+            REG32(r + 0x90u) = (REG32(r + 0x90u) & ~0xffu) | 2u;
+            REG32(r + 0x94u) = 0u;
+            REG32(r + 0x98u) = (uint32_t)c0;
+            REG32(r + 0x9cu) = (uint32_t)c1;
+            REG32(r + 0xa0u) = (uint32_t)t3;
+        }
+        REG32(t + 4u) = (uint32_t)c0 << 16;
+        REG32(t + 8u) = ((uint32_t)c1 & 0xffffu) | (uint32_t)t3 << 16;
+        REG32(t) = (e & ~0xff0000u) | 2u << 16;
+        g_win_old = WIN_PREPARED;
+    }
+}
+
+static cp_ctrl_t *cp_page(void) { return (cp_ctrl_t *)(uintptr_t)G3_CP_CTRL; }
+
+/* A job for the second core. 0: it is not there, or still owes an answer */
+COLD static uint32_t cp_job(uint32_t op, uint32_t rd, uint32_t first, uint32_t n)
+{
+    cp_ctrl_t *const c = cp_page();
+    const ap_mrc4_t *const m = four_state();
+    if (c->cp_ready != CP_READY_MAGIC || (g_cp_pending && c->done_seq != g_cp_pending)) return 0u;
+    uint32_t seq = c->req_seq + 1u;
+    if (seq == 0u) seq = 1u;
+    c->op = op;
+    c->rd = rd;
+    c->first = first;
+    c->n = n;
+    c->shift = m->shift;
+    c->segs = m->segs;
+    for (uint32_t i = 0; op == CP_OP_MRC4 && i < m->segs; i++) {
+        c->seg[i].end = m->seg[i].end;
+        for (uint32_t k = 0; k < 6u; k++) c->seg[i].w[k] = m->seg[i].w[k];
+    }
+    c->active = 1u;
+    c->magic = CP_CTRL_MAGIC;
+    cpu_dsb();
+    c->req_seq = seq;
+    g_cp_pending = seq;
+    return seq;
+}
+
+COLD static int cp_wait(void)
+{
+    const uint32_t t0 = XTASK_GET_TICK();
+    while (cp_page()->done_seq != g_cp_pending) {
+        const uint32_t dt = XTASK_GET_TICK() - t0;
+        if (dt > FOUR_CP_TICKS) return 0;
+        if (dt >= 10u) VTASK_DELAY(1);
+    }
+    g_cp_pending = 0u;
+    cpu_dsb();
+    return 1;
+}
+
+/* The second core may sleep */
+COLD static void cp_let_go(void) { cp_page()->active = 0u; }
+
+/* Weights and level for the n samples at *rd, the second core set to its part of them, and this core's part into dst. Returns the
+ * level as pk_pack does, the highest of the four antennas, or -1 if the second core does not take the job. */
+static int32_t pk_four(uint32_t *rd, uint32_t n, uint8_t *dst)
+{
+    const uint32_t *const ring = (const uint32_t *)(uintptr_t)PK_RING_BASE;
+    const uint32_t own = n < FOUR_OWN ? n : FOUR_OWN;
+    ap_mrc4_t *const m = four_state();
+    pk_dcache_all(SCB_DCCISW);          /* the ring's lines in the cache are older than what the DMA wrote */
+    ap_mrc4_frame(m, ring, PK_RING_LEN, *rd, n);
+    if (n > own && !cp_job(CP_OP_MRC4, *rd, own, n - own)) return -1;
+    ap_mrc4_iq88_ring(m->seg, m->shift, ring, PK_RING_LEN, *rd, 0u, own, dst);
+    *rd = (*rd + n * PK_STEP) % PK_RING_LEN;
+    return (int32_t)(m->peak << OIPC_HOOK_SHIFT);
+}
+
+/* The second core's part of a frame, when it is done */
+static int pk_four_send(void *dev, uint32_t bytes, uint32_t *cp_cycles)
+{
+    if (g_cp_pending) {
+        if (!cp_wait()) return -1;
+        *cp_cycles = cp_page()->last_cycles;
+        pk_dcache_all(SCB_DCCISW);      /* nothing of the frame before, read ahead */
+    }
+    return usb_send_all(dev, (const uint8_t *)(uintptr_t)G3_CP_OUT, bytes);
+}
+
 /* Samples after the receive filter, into a ring of PK_RING_LEN */
 COLD static void pk_ring_arm(uint32_t base, uint32_t ant_mask)
 {
@@ -663,7 +794,13 @@ COLD static void run_iq_stream_packed(void *dev, const struct stream_req *rq)
     uint8_t *const buf = g_pk_fast ? g_pk_fast : cached ? (uint8_t *)(uintptr_t)PK_OUT_CACHED : g_stream_buf;
     const uint32_t buf_cached = cached && !g_pk_fast;
     const uint32_t rf_cfg = flags & (IQP_F_WIDE_RF | IQP_F_NCO_500K);
+    const uint32_t own_bytes = rq->four && frame_bytes > FOUR_OWN_BYTES ? FOUR_OWN_BYTES : frame_bytes;
 
+    /* before anything on the radio is touched: does the second core's program answer? */
+    if (rq->four && !(cp_job(CP_OP_NOP, 0u, 0u, 0u) && cp_wait())) {
+        send_rsp(dev, CMD_IQ_STREAM_PACKED, 0u, NULL, 0u);
+        return;
+    }
     const uint32_t resumed = ((flags & IQP_F_CONTINUE) && pk_ring_is_ours(base) && g_pk_ant == rq->ant &&
                               g_pk_rf_cfg == rf_cfg) ? 1u : 0u;
     pk_cycle_counter_start();
@@ -676,8 +813,13 @@ COLD static void run_iq_stream_packed(void *dev, const struct stream_req *rq)
     if (!resumed) {
         g_pk_gw.c4k = (g_pk_gw.cpt * 64u) / (PK_SUBFRAME / 64u);
         const uint32_t rf_changed = (g_pk_rf_cfg != rf_cfg) ? 1u : 0u;
+        if (rq->four) {
+            pk_cal_align();
+            ap_mrc4_reset(four_state());
+        }
         if (!pk_start(base, rq->ant, flags, rf_changed)) {
             l1c_restore_rx_stock();
+            if (rq->four) cp_let_go();
             send_rsp(dev, CMD_IQ_STREAM_PACKED, 0u, NULL, 0u);
             return;
         }
@@ -694,18 +836,20 @@ COLD static void run_iq_stream_packed(void *dev, const struct stream_req *rq)
     struct iqp_stats st;
     pk_stats_init(&st);
     const uint32_t t0 = XTASK_GET_TICK();
-    const struct odji_rsp hdr = { ODJI_MAGIC, CMD_IQ_STREAM_PACKED, IQP_STATUS(n, IQP_FMT_IQ88_30M, resumed),
+    const struct odji_rsp hdr = { ODJI_MAGIC, CMD_IQ_STREAM_PACKED, IQP_STATUS(n, IQP_FMT_IQ88_30M, resumed) | (rq->four ? OIPC_HOOK_STATUS_FOUR : 0u),
                                   stream_req_bytes(rq) };
     if (usb_send_all(dev, (const uint8_t *)&hdr, sizeof(hdr)) < 0) {
         pk_ring_stop(base);
+        if (rq->four) cp_let_go();
         return;
     }
 
     if (cached) pk_cache_on();
+    if (rq->four) pk_four_window(1);
     st.ccr = REG32(SCB_CCR);
 
     uint32_t rd = g_pk_rd, lost = 0u, gap = 0u, stalls = 0u, spins = 0u, busy = 0u;
-    uint64_t cycles = 0u, usb_cycles = 0u;
+    uint64_t cycles = 0u, usb_cycles = 0u, cp_cycles = 0u;
     int ok = 1;
     while (st.frames < frames) {
         const uint32_t wr = REG32(base + 0x5cu);
@@ -782,7 +926,9 @@ COLD static void run_iq_stream_packed(void *dev, const struct stream_req *rq)
 
         struct iqp_frame_hdr *const fh = (struct iqp_frame_hdr *)(void *)buf;
         const uint32_t c0 = REG32(DWT_CYCCNT);
-        const uint32_t peak = pk_pack(&rd, take, cached, buf + sizeof(*fh));
+        const int32_t four = rq->four ? pk_four(&rd, take, buf + sizeof(*fh)) : 0;
+        if (four < 0) { ok = 0; break; }
+        const uint32_t peak = rq->four ? (uint32_t)four : pk_pack(&rd, take, cached, buf + sizeof(*fh));
         cycles += (uint32_t)(REG32(DWT_CYCCNT) - c0);
         fh->magic = IQP_MAGIC;
         fh->seq   = g_pk_seq++;
@@ -795,29 +941,41 @@ COLD static void run_iq_stream_packed(void *dev, const struct stream_req *rq)
         st.paused += gap;
         lost = 0u;
         gap = 0u;
-        if (buf_cached) pk_dcache_clean((uint32_t)(uintptr_t)buf, frame_bytes);
+        if (buf_cached) pk_dcache_clean((uint32_t)(uintptr_t)buf, own_bytes);
         const uint32_t c1 = REG32(DWT_CYCCNT);
-        const int sent = usb_send_all(dev, buf, frame_bytes);
+        int sent = usb_send_all(dev, buf, own_bytes);
+        if (sent >= 0 && own_bytes < frame_bytes) {
+            uint32_t cp = 0u;
+            sent = pk_four_send(dev, frame_bytes - own_bytes, &cp);
+            cp_cycles += cp;
+        }
         usb_cycles += (uint32_t)(REG32(DWT_CYCCNT) - c1);
         if (sent < 0) { ok = 0; break; }
         st.frames++;
         st.samples += take;
     }
 
+    if (rq->four && g_cp_pending) (void)cp_wait();              /* USB failed: the second core reads the ring to its part's end */
     if (cached) pk_cache_off();
+    if (rq->four) pk_four_window(0);
     if (gap != 0u) {            /* a pause found after the last frame: the next chunk passes it on */
         g_pk_gw.pend_ms  = gap / PK_SPMS;
         g_pk_gw.pend_pos = rd;
         st.pauses--;
     }
     g_pk_rd = rd;
-    if (!ok || !(flags & IQP_F_KEEP)) pk_ring_stop(base);
+    if (!ok || !(flags & IQP_F_KEEP)) {
+        pk_ring_stop(base);
+        if (rq->four) cp_let_go();
+    }
 
     st.ticks = XTASK_GET_TICK() - t0;
     st.pack_cycles_lo = (uint32_t)cycles;
     st.pack_cycles_hi = (uint32_t)(cycles >> 32);
     st.usb_cycles_lo = (uint32_t)usb_cycles;
     st.usb_cycles_hi = (uint32_t)(usb_cycles >> 32);
+    st.cp_cycles_lo = (uint32_t)cp_cycles;
+    st.cp_cycles_hi = (uint32_t)(cp_cycles >> 32);
     st.cycles_per_tick = g_pk_gw.cpt;
     if (ok) {
         pk_read_meters();

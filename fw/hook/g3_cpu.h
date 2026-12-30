@@ -37,6 +37,8 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 
 #define cpu_dsb()     __asm__ volatile("dsb sy" ::: "memory")
 #define cpu_isb()     __asm__ volatile("isb sy" ::: "memory")
+#define cpu_wfi()     __asm__ volatile("wfi" ::: "memory")
+#define cpu_nop()     __asm__ volatile("nop" ::: "memory")
 #define cpu_irq_off() __asm__ volatile("cpsid i" ::: "memory")
 #define cpu_irq_on()  __asm__ volatile("cpsie i" ::: "memory")
 

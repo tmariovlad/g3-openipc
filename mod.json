@@ -108,6 +108,11 @@
         "src": "fw/hook/hook.c",
         "ld": "fw/hook/hook.ld",
         "max": 24576
+      },
+      "openipc_radio_cp.bin": {
+        "src": "fw/hook/cp_hook.c",
+        "ld": "fw/hook/cp_hook.ld",
+        "max": 6912
       }
     }
   },

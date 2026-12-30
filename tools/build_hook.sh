@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build the radio hook's image as tinkerglass does (host/cli/src/build.ts: the same flags and steps) and check it.
+# Build the radio hook's images, the hook and its second core's program, as tinkerglass does (host/cli/src/build.ts: the same
+# flags and steps) and check them.
 # usage: tools/build_hook.sh OUT_DIR      Exit 77: no compiler for it here.
 # Takes clang, ld.lld and llvm-objcopy from ANDROID_NDK_HOME, or else from PATH (with or without a version suffix).
 # SPDX-License-Identifier: AGPL-3.0-or-later
@@ -30,8 +31,13 @@ if ! cc=$(find_tool clang) || ! ld=$(find_tool ld.lld) || ! objcopy=$(find_tool 
   exit 77
 fi
 
-"$cc" --target=armv7em-none-eabi -mcpu=cortex-m7 -mthumb -mfloat-abi=soft -O2 -ffreestanding -fno-builtin \
-  -std=gnu11 -Wall -Wextra -Werror -c -o "$out/hook.o" fw/hook/hook.c
-"$ld" -T fw/hook/hook.ld -o "$out/hook.elf" "$out/hook.o"
-"$objcopy" -O binary "$out/hook.elf" "$out/openipc_radio_hook.bin"
-python3 test/oipc_hook_image_test.py "$out/hook.elf" "$out/openipc_radio_hook.bin"
+while read -r src image; do
+  "$cc" --target=armv7em-none-eabi -mcpu=cortex-m7 -mthumb -mfloat-abi=soft -O2 -ffreestanding -fno-builtin \
+    -std=gnu11 -Wall -Wextra -Werror -c -o "$out/$src.o" "fw/hook/$src.c"
+  "$ld" -T "fw/hook/$src.ld" -o "$out/$src.elf" "$out/$src.o"
+  "$objcopy" -O binary "$out/$src.elf" "$out/$image"
+  python3 test/oipc_hook_image_test.py "$out/$src.elf" "$out/$image"
+done <<'IMAGES'
+hook openipc_radio_hook.bin
+cp_hook openipc_radio_cp.bin
+IMAGES

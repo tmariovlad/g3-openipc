@@ -4,6 +4,9 @@
  * from the moment it is armed, the words of L1C the hook looks at, a USB device that takes time, and a memory of which
  * registers were touched, on request in which order. It is as good as our understanding of the radio, no better.
  *
+ * The radio's second core, if a test turns it on, does what it has to do whenever the first one waits. It has the same RAM and
+ * core registers of its own: they are at 0xe01xxxxx here, instead of 0xe00xxxxx.
+ *
  * The RAM the hook addresses is real memory at the same addresses; everything else is a register.
  */
 #ifndef OIPC_G3_CPU_H
@@ -38,6 +41,10 @@ static struct {
     uint32_t held_ms;                   /* milliseconds of capture with the search held */
     int      nf_dead;                   /* the radio never gets to the channel asked for */
     int      no_cycles;                 /* the cycle counter stands still */
+    /* four antennas: a signal of one or two transmitters in turn, on for so many samples of each period (0: always on) */
+    uint32_t period, on;
+    void   (*cp)(void);                 /* one look of the second core's program at its page; NULL: it does not run */
+    int      in_cp;                     /* it runs now */
     /* USB */
     const uint8_t *req; const uint32_t *req_len; uint32_t req_n, req_i;
     uint8_t *out; size_t out_len, out_room;
@@ -147,6 +154,29 @@ static uint32_t sim_sample(uint64_t k)
     return (uint16_t)i | (uint32_t)(uint16_t)q << 16;
 }
 
+/* The same with all four antennas: the transmitted signal, 7 bits, and what an antenna makes of it, in 64ths. Two transmitters
+ * that one set of weights cannot serve: the second one's channel is at right angles to the first one's. */
+static int sim_burst(uint64_t k) { return !sim.period || (k + sim.period - sim.quiet % sim.period) % sim.period < sim.on; }
+static void sim_sent(uint64_t k, int32_t *i, int32_t *q)
+{
+    const uint32_t x = (uint32_t)k * 2654435761u;
+    *i = (int32_t)(x >> 25) - 64; *q = (int32_t)(x >> 18 & 127u) - 64;
+}
+static void sim_four(uint64_t k, uint32_t w[2])
+{
+    static const int8_t h[2][4][2] = { { { 40, 20 }, { -30, 45 }, { 60, 0 }, { 10, -50 } }, { { 45, 30 }, { 40, -20 }, { -8, 38 }, { -20, 50 } } };
+    uint8_t *const b = (uint8_t *)w;
+    int32_t i, q;
+    sim_sent(k, &i, &q);
+    const int on = k >= sim.quiet && sim_burst(k);
+    const int8_t (*const c)[2] = h[sim.period ? (k - sim.quiet) / sim.period & 1u : 0u];
+    for (uint32_t a = 0; a < 4u; a++) {
+        const uint32_t n = ((uint32_t)k * 4u + a) * 2246822519u;                 /* noise: -1, 0, 1 */
+        b[2u * a]      = (uint8_t)((on ? (c[a][0] * i - c[a][1] * q) >> 6 : 0) + (int32_t)((n >> 28) % 3u) - 1);
+        b[2u * a + 1u] = (uint8_t)((on ? (c[a][0] * q + c[a][1] * i) >> 6 : 0) + (int32_t)((n >> 20 & 15u) % 3u) - 1);
+    }
+}
+
 static uint32_t *sim_ram(uint32_t a) { return (uint32_t *)(uintptr_t)a; }
 
 static uint32_t *sim_reg(uint32_t a)
@@ -178,7 +208,9 @@ static void sim_dma(void)
     for (; sim.written < to; sim.written += 8u) {
         const uint64_t n = sim.written / 8u, past = sim.pause_from * (SIM_SUBFRAME / 8u);
         uint32_t *const w = sim_ram(SIM_RING + (uint32_t)(sim.written % SIM_RING_LEN));
-        w[0] = sim_sample(n + (skipped && n >= past ? skipped * (SIM_SUBFRAME / 8u) : 0u));
+        const uint64_t k = n + (skipped && n >= past ? skipped * (SIM_SUBFRAME / 8u) : 0u);
+        if ((*sim_ram(TG_RADIO_L1C_RXDFE_DUMP_CTL) >> 16) == 0x0fu) { sim_four(k, w); continue; }
+        w[0] = sim_sample(k);
         w[1] = 0u;
     }
     *sim_reg(sim.base + 0x5cu) = SIM_RING + (uint32_t)(sim.written % SIM_RING_LEN);
@@ -217,6 +249,7 @@ static void sim_look(void)
 
 static volatile uint32_t *sim_reg32(uint32_t a)
 {
+    if (sim.in_cp && a >= 0xe0000000u && a != 0xe0001004u) a |= 0x00100000u;
     sim_touch(a, 0u);
     sim.t += 5u;
     if (sim_is_ram(a)) {
@@ -234,13 +267,19 @@ static volatile uint16_t *sim_reg16(uint32_t a) { sim_touch(a, 1u); return (vola
 #define REG32(addr) (*sim_reg32((uint32_t)(addr)))
 #define REG16(addr) (*sim_reg16((uint32_t)(addr)))
 
+static void     sim_cp(void)
+{
+    if (!sim.cp || sim.in_cp) return;
+    sim.in_cp = 1; sim.cp(); sim.in_cp = 0;
+}
+
 static void     sim_delay(uint32_t ticks)
 {
     SIM_EVENT("delay %u", (unsigned)ticks);
     sim.awake = 0u;
-    for (uint32_t i = 0; i < ticks; i++) { sim.t = (sim.t / SIM_CPT + 1u) * SIM_CPT; sim_look(); sim_dma(); }
+    for (uint32_t i = 0; i < ticks; i++) { sim.t = (sim.t / SIM_CPT + 1u) * SIM_CPT; sim_look(); sim_dma(); sim_cp(); }
 }
-static uint32_t sim_tick(void) { sim.t += 200u; return (uint32_t)(sim.t / SIM_CPT); }
+static uint32_t sim_tick(void) { sim.t += 200u; sim_cp(); return (uint32_t)(sim.t / SIM_CPT); }
 
 static uint32_t sim_dev[8];
 static int      sim_read(void *buf, uint32_t room)
@@ -309,6 +348,8 @@ static void sim_run_task(void)
 #define cpu_dsb()     SIM_EVENT("dsb")
 #define cpu_isb()     SIM_EVENT("isb")
 #define cpu_irq_off() SIM_EVENT("interrupts off")
+#define cpu_wfi()     SIM_EVENT("wfi")
+#define cpu_nop()     ((void)0)
 #define cpu_irq_on()  SIM_EVENT("interrupts on")
 
 static void sim_map(uint32_t at, uint32_t len)

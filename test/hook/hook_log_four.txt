@@ -1,0 +1,424 @@
+# What fw/hook/hook.c does to the radio with all four antennas, and what the second core's program does (its own registers
+# are at 0xe01xxxxx here). Made and renewed as hook_log.txt.
+
+== the start, four antennas, carried on once ==
+e000ed98 = 0000000c
+e000ed9c = 7300001c
+e000eda0 = 1308002b
+dsb
+isb
+e000ed98 = 0000000f
+e000ed9c = 7100001f
+e000eda0 = 13080027
+e000ed98 = 0000000c
+dsb
+isb
+omc_init, our data cleared
+create odji_sdr, stack 37888, priority 26
+dsb
+e010ef74 = 00000000 to c00007e0, 256 values, sum 15e1c000
+dsb
+isb
+e010ed98 = 0000000a
+e010eda0 = 00000000
+dsb
+isb
+e010ed98 = 0000000c
+e010ed9c = 6118001c
+e010eda0 = 03030025
+e010ed98 = 0000000d
+e010ed9c = 611ff01d
+e010eda0 = 13080017
+dsb
+isb
+e010edfc = 01000000
+e0101fb0 = c5acce55
+e0101000 = 00000001
+dsb
+delay 300
+request 0
+dsb
+second core: job 0, ring 0, samples 0 to 0, active 1
+3 times:
+    dsb
+e000edfc = 01000000
+e0001fb0 = c5acce55
+e0001000 = 00000001
+7120ec30 = 00030000
+7120ec34 = 00000000
+7120ec38 = 00000000
+73194bc0 = 00000000
+7120ec34 = 00000000
+7120ec38 = 00000000
+7120ec30 = 00020000
+7120ec4c = 00030000
+7120ec50 = 00000000
+7120ec54 = 00000000
+73194be4 = 00000000
+7120ec50 = 00000000
+7120ec54 = 00000000
+7120ec4c = 00020000
+7120ec68 = 00030000
+7120ec6c = 00000000
+7120ec70 = 00000000
+73194c08 = 00000000
+7120ec6c = 00000000
+7120ec70 = 00000000
+7120ec68 = 00020000
+7120ec84 = 00030000
+7120ec88 = 00000000
+7120ec8c = 00000000
+73194c2c = 00000000
+7120ec88 = 00000000
+7120ec8c = 00000000
+7120ec84 = 00020000
+7302a690 = e027e146
+71203634 = 00000000
+50020038 = 00000001
+dsb
+isb
+710129e0 = f8b12000
+71015d44 = 0008f020
+710129bc = 2000109e
+710129c4 = 0001c2f0
+7120109c = 00280000
+712010a0 = 00000028
+710129c0 = 00014000
+710129e0 = f8b12001
+71015d44 = 0008f040
+dsb
+isb
+7101685c = 4628221f
+7101686a = 00006760
+7101686c = 67a06c70
+48058120 = 00000025
+71016862 = 0000f64a
+71016864 = 000010fa
+71016866 = 0000f2c0
+71016868 = 00000084
+dsb
+isb
+71286ab0 = 000408ec
+71248f7c = 000408ec
+7302a690 = e027e146
+71286ab0 = 000408ec
+71286ac4 = 000408ec
+71286ac8 = 000408ec
+71286ab0 = 000508ec
+71286abc = 00000005
+71286ac4 = 000508ec
+71286ac8 = 000508ec
+dsb
+71286ab0 = 000508ec
+7302f8a8 = fe1ff7fb to bf004608, 2 values, sum 53e5128b
+dsb
+71248f40 = 00000000
+60 times:
+    delay 1
+    520410b8 = counting
+7302a690 = e027e146
+7302f8a8 = bf004608
+71248f7c = 000508ec
+71286ab0 = 000508ec
+7302a690 = e11ae11b
+dsb
+71203634 = 00000000
+50020038 = 00000001
+dsb
+delay 2
+50020038 = 00000000
+50020020 = 000055aa
+50020024 = 00103100
+50020028 = 000b4000
+5002002c = 732f8000
+5002005c = 00000000 to 00000000, 2 values, sum 00000000
+50020030 = 00000001
+isb
+dsb
+50020030 = 00000000
+71203638 = 00000000
+7120363c = 0000ffff
+71203640 = 00000000
+71203644 = 00000000
+71203648 = 00000000
+71203654 = 00000000
+dsb
+71203634 = 000f0101
+5002005c = in the ring
+USB 16 bytes
+interrupts off
+e000ed9c = 7320001d
+e000eda0 = 130b8729
+e000ed98 = 0000000c
+dsb
+isb
+interrupts on
+e000ed14 = 00000000
+e000ed84 = 00000000
+dsb
+e000ed80 = 0007e019
+e000ef60 = 00000000 to c00007e0, 256 values, sum 5642b000
+dsb
+isb
+e000ed14 = 00010000
+dsb
+isb
+interrupts off
+e000ed9c = 6118001e
+e000eda0 = 13029f25
+e000ed98 = 0000000c
+dsb
+isb
+interrupts on
+e000ed14 = 00010000
+5002005c = in the ring
+delay 1
+5002005c = in the ring
+e000ed84 = 00000000
+dsb
+e000ed80 = 0007e019
+e000ef74 = 00000000 to c00007e0, 256 values, sum 5642b000
+dsb
+isb
+dsb
+USB 15872 bytes
+second core: job 1, ring 0, samples 7928 to 15864, active 1
+dsb
+e010ed98 = 0000000a
+e010ed9c = 7320001a
+e010eda0 = 13028329
+dsb
+isb
+e010ed98 = 0000000a
+e010eda0 = 00000000
+dsb
+isb
+dsb
+e010ef74 = 00000000 to c00007e0, 256 values, sum 15e1c000
+dsb
+isb
+2 times:
+    dsb
+e000ed84 = 00000000
+dsb
+e000ed80 = 0007e019
+e000ef74 = 00000000 to c00007e0, 256 values, sum 5642b000
+dsb
+isb
+USB 15872 bytes
+5002005c = in the ring
+e000ed84 = 00000000
+dsb
+e000ed80 = 0007e019
+e000ef74 = 00000000 to c00007e0, 256 values, sum 5642b000
+dsb
+isb
+dsb
+USB 15872 bytes
+second core: job 1, ring 126912, samples 7928 to 15864, active 1
+dsb
+e010ed98 = 0000000a
+e010ed9c = 7320001a
+e010eda0 = 13028329
+dsb
+isb
+e010ed98 = 0000000a
+e010eda0 = 00000000
+dsb
+isb
+dsb
+e010ef74 = 00000000 to c00007e0, 256 values, sum 15e1c000
+dsb
+isb
+2 times:
+    dsb
+e000ed84 = 00000000
+dsb
+e000ed80 = 0007e019
+e000ef74 = 00000000 to c00007e0, 256 values, sum 5642b000
+dsb
+isb
+USB 15872 bytes
+e000ed14 = 00010000
+e000ed84 = 00000000
+dsb
+e000ed80 = 0007e019
+e000ef74 = 00000000 to c00007e0, 256 values, sum 5642b000
+dsb
+isb
+e000ed14 = 00000000
+dsb
+isb
+interrupts off
+e000ed9c = 7320001d
+e000eda0 = 00000000
+e000ed98 = 0000000c
+dsb
+isb
+interrupts on
+interrupts off
+e000ed9c = 6118001e
+e000eda0 = 00000000
+e000ed98 = 0000000c
+dsb
+isb
+interrupts on
+520410b8 = counting
+52041038 = 000003e8
+520420b8 = counting
+52042038 = 000003e9
+520430b8 = counting
+52043038 = 000003ea
+520440b8 = counting
+52044038 = 000003eb
+USB 96 bytes
+request 1
+dsb
+second core: job 0, ring 0, samples 0 to 0, active 1
+3 times:
+    dsb
+5002005c = in the ring
+50020028 = 000b4000
+5002002c = 732f8000
+71203634 = 000f0101
+e000edfc = 01000000
+e0001fb0 = c5acce55
+e0001000 = 00000001
+7302a690 = e11ae11b
+USB 16 bytes
+interrupts off
+e000ed9c = 7320001d
+e000eda0 = 130b8729
+e000ed98 = 0000000c
+dsb
+isb
+interrupts on
+e000ed14 = 00000000
+e000ed84 = 00000000
+dsb
+e000ed80 = 0007e019
+e000ef60 = 00000000 to c00007e0, 256 values, sum 5642b000
+dsb
+isb
+e000ed14 = 00010000
+dsb
+isb
+interrupts off
+e000ed9c = 6118001e
+e000eda0 = 13029f25
+e000ed98 = 0000000c
+dsb
+isb
+interrupts on
+e000ed14 = 00010000
+5002005c = in the ring
+e000ed84 = 00000000
+dsb
+e000ed80 = 0007e019
+e000ef74 = 00000000 to c00007e0, 256 values, sum 5642b000
+dsb
+isb
+dsb
+USB 15872 bytes
+second core: job 1, ring 253824, samples 7928 to 15864, active 1
+dsb
+e010ed98 = 0000000a
+e010ed9c = 7320001a
+e010eda0 = 13028329
+dsb
+isb
+e010ed98 = 0000000a
+e010eda0 = 00000000
+dsb
+isb
+dsb
+e010ef74 = 00000000 to c00007e0, 256 values, sum 15e1c000
+dsb
+isb
+2 times:
+    dsb
+e000ed84 = 00000000
+dsb
+e000ed80 = 0007e019
+e000ef74 = 00000000 to c00007e0, 256 values, sum 5642b000
+dsb
+isb
+USB 15872 bytes
+2 times:
+    5002005c = in the ring
+e000ed84 = 00000000
+dsb
+e000ed80 = 0007e019
+e000ef74 = 00000000 to c00007e0, 256 values, sum 5642b000
+dsb
+isb
+dsb
+USB 15872 bytes
+second core: job 1, ring 380736, samples 7928 to 15864, active 1
+dsb
+e010ed98 = 0000000a
+e010ed9c = 7320001a
+e010eda0 = 13028329
+dsb
+isb
+e010ed98 = 0000000a
+e010eda0 = 00000000
+dsb
+isb
+dsb
+e010ef74 = 00000000 to c00007e0, 256 values, sum 15e1c000
+dsb
+isb
+2 times:
+    dsb
+e000ed84 = 00000000
+dsb
+e000ed80 = 0007e019
+e000ef74 = 00000000 to c00007e0, 256 values, sum 5642b000
+dsb
+isb
+USB 15872 bytes
+e000ed14 = 00010000
+e000ed84 = 00000000
+dsb
+e000ed80 = 0007e019
+e000ef74 = 00000000 to c00007e0, 256 values, sum 5642b000
+dsb
+isb
+e000ed14 = 00000000
+dsb
+isb
+interrupts off
+e000ed9c = 7320001d
+e000eda0 = 00000000
+e000ed98 = 0000000c
+dsb
+isb
+interrupts on
+interrupts off
+e000ed9c = 6118001e
+e000eda0 = 00000000
+e000ed98 = 0000000c
+dsb
+isb
+interrupts on
+7302a690 = e11ae11b to e027e146, 2 values, sum cb7e2d45
+dsb
+71203634 = 00000000
+50020038 = 00000001
+dsb
+isb
+520410b8 = counting
+52041038 = 000003e8
+520420b8 = counting
+52042038 = 000003e9
+520430b8 = counting
+52043038 = 000003ea
+520440b8 = counting
+52044038 = 000003eb
+USB 96 bytes
+
+== four antennas without the second core's program ==
+delay 300
+request 0
+USB 16 bytes

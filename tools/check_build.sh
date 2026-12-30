@@ -100,6 +100,7 @@ for unit in bins.values():
 # Programs for the radio's own cores. The builder gives them no include directories and no flags.
 images = mod["build"].get("images", {})
 assert "openipc_radio_hook.bin" in images, "missing build.images.openipc_radio_hook.bin: the loader looks for that name"
+assert "openipc_radio_cp.bin" in images, "missing build.images.openipc_radio_cp.bin: the second core's part of the four-antenna stream"
 for name, img in images.items():
     for key in ("src", "ld"):
         assert os.path.isfile(os.path.join(mod_dir, img[key])), f"build.images.{name}: no such file: {img[key]}"

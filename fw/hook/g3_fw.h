@@ -46,6 +46,11 @@
 #define TG_SEARCH_RX_COUNT_STOCK     0xfe1ff7fbu   /* bl limit */
 #define TG_SEARCH_RX_COUNT_ALL       0xbf004608u   /* mov r0, r1; nop */
 
+/* ---- The delay calibration L1C keeps for each of the four receivers: the table in use, 0x1c apart, and the result it is
+ * copied from, 0x24 apart ---- */
+#define TG_CAL_MODE_G2               0x7120ec30u
+#define TG_CAL_RESULT_G2             0x73194b30u
+
 /* ---- The four receivers: a millisecond counter that runs while one is on, and its power meter; 0x1000 apart ---- */
 #define TG_RXDFE_TICKS_BASE          0x520410b8u
 #define TG_RXDFE_POWER_BASE          0x52041038u
@@ -131,6 +136,28 @@
 #define G3_L1C_RASR           0x13080027u   /* 1 MiB, the same */
 #define G3_RING_WIN_BASE      0x73200000u
 #define TG_RING_MPU_RASR      0x130b8729u   /* 2 MiB, write-back, without its parts 0, 1, 2 and 7: 0x732c0000..0x733bffff */
+#define G3_OUT_WIN_BASE       0x61180000u
+#define G3_OUT_WIN_RASR       0x13029f25u   /* 512 KiB, write-through, only its parts 5 and 6: 0x611d0000..0x611effff */
+
+/* ---- The second Cortex-M7 (cp.img), for the combining of four antennas ----
+ * Origin: fw/hook/cp_offload.h, cp_hook.c and cp_hook.ld of the project above; it names tinkerglass-mod-analog as its own. */
+/* Free instruction RAM after its firmware, as it sees it and as the boot loader does */
+#define G3_CP_HOOK_AT         0x0006e500u
+#define G3_CP_HOOK_LOAD       0x7006e500u
+#define G3_CP_HOOK_ROOM       0x1b00u
+/* Its idle loop, one word: wfi; b.n .-2. The loader makes it a jump to the hook, b.w 0x6e500 */
+#define G3_CP_IDLE_AT         0x70004118u
+#define G3_CP_IDLE_STOCK      0xe7fdbf30u
+#define G3_CP_IDLE_OURS       0xb9f2f06au
+/* Boot loader RAM both cores see: the frame, the second core's data, the page they talk through */
+#define G3_CP_OUT             0x611d0000u
+#define G3_CP_DATA            0x611fe000u
+#define G3_CP_CTRL            0x611ff000u
+/* The second core's windows (memory protection unit) */
+#define G3_CP_RING_RASR       0x13028329u   /* on G3_RING_WIN_BASE: 2 MiB, write-through, 0x73280000..0x733bffff */
+#define G3_CP_LK_BASE         0x61180000u
+#define G3_CP_LK_RASR         0x03030025u   /* 512 KiB, write-back */
+#define G3_CP_CTRL_RASR       0x13080017u   /* 4 KiB, not cached */
 
 /* ---- The USB driver's pool of transfer buffers, and unused boot loader RAM for bigger ones ---- */
 #define USB_POOL        0x61021bb8u

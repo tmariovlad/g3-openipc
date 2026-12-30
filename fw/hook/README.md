@@ -1,7 +1,7 @@
 # The radio hook
 
 A program for the goggles' radio chip that sends the receiver's samples over USB: 20 MHz of spectrum around the tuned
-channel, one antenna, 30.72 million samples a second. `oipc_onboard` loads it for 20 MHz reception. The 10 MHz path does
+channel, 30.72 million samples a second, from one antenna or from all four combined. `oipc_onboard` loads it for 20 MHz reception. The 10 MHz path does
 not use it: that one still takes the Analog FPV mod's program.
 
 **It has never run on goggles.** Everything below was tested on a computer, against a simulated radio
@@ -20,12 +20,11 @@ origin; there is no DJI code here.
 What was cut, in two steps that can be looked up in the history of this directory:
 
 1. Preprocessor branches that are off on the Goggles 3. The image stayed the same byte for byte (24464 bytes).
-2. Everything but the one stream: the other sample formats, the choice of an antenna, the combining of all four (MRC4),
-   the second core, the signal processor's commands. 5606 bytes are left of 24576 that fit.
+2. Everything but the stream of one antenna: the other sample formats, the choice of an antenna, the combining of all four
+   (MRC4), the second core, the signal processor's commands. 5606 bytes were left.
 
-The combining would be the next step for range. It is whole in the state after step 1; an image with it and this stream
-together was 17904 bytes, so there is room. It also needs a program for the second core, which was never copied here, and
-its weights and level change every 0.8 to 1.6 ms, which can be in the middle of a Wi-Fi packet.
+The combining came back in another form ([Four antennas](#four-antennas)): 12626 of the 24576 bytes that fit, and a second
+image of 2228 of 6912 for the radio's second core.
 
 ## Files
 
@@ -34,6 +33,8 @@ its weights and level change every 0.8 to 1.6 ms, which can be in the middle of 
 | `hook.c` | the task: commands, tuning, the capture ring, the stream |
 | `iq_pack.h` | layout of requests and frames, the packer |
 | `stream_req.h` | which stream requests are served |
+| `ap_mrc4.h` | four antennas into one: weights, level, the combining itself |
+| `cp_hook.c`, `cp_hook.ld`, `cp_offload.h` | the second core's program, its place, and the page the two cores talk through |
 | `write_rule.h` | which addresses are never written |
 | `g3_fw.h` | addresses and words of DJI's radio firmware |
 | `g3_cpu.h` | registers, barriers, the firmware's functions; the tests replace this file |
@@ -53,7 +54,7 @@ A request is six 32-bit words, `0x494a444f`, command, `a0` to `a3`, and data for
 | 8 batch write | pairs (64 at most), then address and value each | how many were written |
 | 9 tune | channel word (0x0810 to 0x0887, 0x08ec to 0x0adf) | 0, `0xe0000002` not a channel, `0xe0000003` the radio did not follow |
 | 14 restore | | 0; the filters, the oscillator and the search are DJI's again |
-| 15 stream | frames, antenna bit, samples per frame, flags | samples per frame, format << 16, 1 << 24 if carried on; 0 if refused |
+| 15 stream | frames, antenna bit or `0xf`, samples per frame, flags | samples per frame, format << 16, 1 << 24 if carried on, 1 << 26 if four antennas; 0 if refused |
 
 Any other command: `0xdead0001`. There is no command for gain: the client writes L1C's gain tables with 8.
 
@@ -61,8 +62,8 @@ Any other command: `0xdead0001`. There is no command for gain: the client writes
 
 Flags are `0x00200501` and any of: `0x8` cache (needed for the speed), `0x20` hold DJI's search, `0x20000000` turn the
 receiver's oscillator by 500 kHz (the radio tunes to X.5 MHz only), `0x10000000` wide filters, `0x4` keep the ring armed
-at the end, `0x2` carry on the kept one. Anything else, more than one antenna, or a stream longer than 32 bits can say is
-refused before the radio is touched. It is also refused if the oscillator cannot be turned as asked. If the wide filters
+at the end, `0x2` carry on the kept one, `0x80` all four antennas, with the mask `0xf` and `0x8`. Anything else, or a stream
+longer than 32 bits can say, is refused before the radio is touched. It is also refused if the oscillator cannot be turned as asked. If the wide filters
 cannot be set the stream comes with DJI's, about 9.5 MHz to each side, which a 20 MHz Wi-Fi channel fits into.
 
 A frame is a 16-byte header (`struct iqp_frame_hdr`) and up to 15864 samples of int8 I, int8 Q: 31744 bytes, 0.52 ms,
@@ -80,6 +81,62 @@ The price is that whatever is smaller than a step is gone, so the gain has to li
 By the constants of the Analog FPV mod's `view/gain.h`, for 10 MHz, the noise of each of I and Q is 0.8 of the converter's
 steps, plus 0.33 at a gain of 0 dB, which grows with the gain. The rounding adds 4.6. So the rounding is the larger part up
 to a gain of about 23 dB; at -5 dB it lies 15 dB above the noise, which a weak signal loses.
+
+### Four antennas
+
+The ring then has int8 I and Q of all four in a sample's 8 bytes. The hook sends one sample for them, a weighted sum, in the
+same frames at the same rate: USB carries no more than with one antenna, and the client's receiver is the same.
+
+**Two cores.** Combining takes about 17 cycles a sample by llvm-mca's model of the core, before the memory's share, of
+the 20 there are. So a frame is made in two halves at once, the second one by the radio's second Cortex-M7. Its program,
+`openipc_radio_cp.bin`, takes the place of that core's idle loop; DJI's tasks there run on. Without it the
+request is refused and one antenna still works. If it falls silent in the middle, the stream ends as it does without USB.
+
+**Weights for each burst.** OpenOFDM's combining takes weights and level every 0.8 to 1.6 ms from lines spread evenly over
+that time. On video that is always there this is right. Wi-Fi is not always there, and its receiver measures the channel
+once a packet: a block with little of the packet in it gave weights that pointed anywhere, and they changed inside the packet.
+Here 96 cache lines of a frame are looked at. Where their power jumps by a factor of 3, to or from what was as quiet as the
+noise, a new part begins, five at most, and each part gets weights from its own strongest lines. They change at the last
+quiet line before the burst. A burst less than some 3 dB above an antenna's noise mostly shows no such jump: it shares the frame's
+weights with what else is in the frame. That costs nothing while there is one transmitter. A packet that goes on over the end
+of a frame keeps its weights, for three frames at most.
+
+**Level.** 16-bit sums to 8 bits with one shift for a whole frame. It goes up at once when a burst needs it, in the frame that
+has the burst, and otherwise follows the noise, by one step in 64 frames at most, so that the noise is 3 to 8 steps: more, and
+our decoder's squelch takes it for packets; less, and weak packets drown in the rounding. A sample's size therefore says
+nothing of the receiver's level. `peak` does: the highest of the four antennas, on the scale of one antenna's stream.
+
+The simulation: real HT20 packets on four antennas, through this header and our decoder, packets with a correct check
+sum. "Ideal" are the best weights for each packet, in floating point; "before" is OpenOFDM's header, the better one of its two ways, with
+pauses of 60 to 200 us between packets. The longer the pauses, the more it loses.
+
+SNR of one antenna, in dB, from which 90 % of the packets are right; 184 packets for each dB. The first number of a pair is for one
+transmitter with one channel, the second for a channel that is new for every packet, the worst case.
+
+| channel | MCS | one antenna | before | now | ideal |
+|---|---|---|---|---|---|
+| flat | 1 | 4.9 / 5.1 | 3.7 / 6.1 | -1.1 / 1.9 | -1.2 / -1.2 |
+| flat | 2 | 6.9 / 7.0 | 3.3 / 8.5 | 1.1 / 2.9 | 0.9 / 0.9 |
+| flat | 3 | 10.0 / 9.9 | 3.9 / >12 | 3.9 / 4.3 | 3.9 / 3.9 |
+| line of sight | 1 | 5.8 / 6.4 | 3.4 / 4.5 | -0.4 / 2.0 | -0.6 / -0.4 |
+| line of sight | 2 | 8.7 / 8.8 | 3.7 / 8.3 | 1.8 / 2.9 | 1.8 / 1.9 |
+| line of sight | 3 | 11.8 / 11.5 | 5.2 / >14 | 5.3 / 4.9 | 5.2 / 4.6 |
+| echoes, 50 ns | 1 | 10.3 / 10.9 | 5.2 / 8.1 | 6.0 / 4.5 | 4.5 / 3.8 |
+| echoes, 50 ns | 2 | 17.5 / >28 | 26.5 / >28 | >28 / >28 | >28 / 24.7 |
+| echoes, 50 ns | 3 | 14.8 / 15.7 | 10.2 / >19 | 10.2 / 9.3 | 10.2 / 8.9 |
+
+MCS 2 with echoes: the decoder scales its soft bits wrongly there, so more signal does not help, and one antenna can do as well
+as four.
+
+Two transmitters in turn, the case where one set of weights for a frame fails, are in `test/hook/mrc4_test.c`.
+
+**The four receivers' delays.** Their paths can differ by a whole sample after DJI's calibration. As in the original, a
+request for four antennas moves those in the longer mode to the other one with the filter a tap later, the same delay, also in the
+result DJI's firmware copies it from. It stays so until the radio restarts.
+
+**What is missing.** Nothing loads the second image yet, and the client does not ask for the stream. The loader has to put the
+image at `G3_CP_HOOK_LOAD`, read it back, clear the page at `G3_CP_CTRL`, and last, if the word at `G3_CP_IDLE_AT` is
+`G3_CP_IDLE_STOCK`, write `G3_CP_IDLE_OURS` there ([g3_fw.h](g3_fw.h)).
 
 ## What it does not write
 
@@ -111,10 +168,12 @@ bash tools/build_hook.sh OUT_DIR  # the image alone; ANDROID_NDK_HOME, or clang 
 ```
 
 The lane also compares everything the hook does to the simulated radio, in its order, with
-[test/hook/hook_log.txt](../../test/hook/hook_log.txt). When the log was first stored, that of the original hook on the same
+[test/hook/hook_log.txt](../../test/hook/hook_log.txt), and for four antennas, with what the second core does, with
+[test/hook/hook_log_four.txt](../../test/hook/hook_log_four.txt). When the log was first stored, that of the original hook on the same
 radio differed from it only by what was cut, the frame's size, the fixed shift and the fixed address of the engine.
 
-`mod.json` declares the image in `build.images`; tinkerglass installs it as `assets/openipc_radio_hook.bin` of this mod.
+`mod.json` declares the images in `build.images`; tinkerglass installs them as `assets/openipc_radio_hook.bin` and
+`assets/openipc_radio_cp.bin` of this mod.
 
 ## Not verified
 
@@ -129,3 +188,6 @@ radio differed from it only by what was cut, the frame's size, the fixed shift a
 - The packer's saturating instruction on the radio's core. The tests here run the C version; the Thumb code gave the same on an
   emulated Cortex-A15.
 - That the whole firmware gets along without the parts that were cut.
+- Four antennas: that both cores keep up. By instruction counts and llvm-mca a frame takes the first core 75 to 85 % of its time,
+  most when bursts follow each other closely. The trailer has both cores' cycles. Also that the ring's records are as OpenOFDM
+  describes them, that the second core's free memory is free, and that the delays agree after the change to the calibration.

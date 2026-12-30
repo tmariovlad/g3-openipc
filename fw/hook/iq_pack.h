@@ -38,7 +38,7 @@ struct iqp_frame_hdr {
                            receiver paused (the stock radio stops it for whole milliseconds) */
 };
 
-/* CMD_IQ_STREAM_PACKED  a0 = frames (0 = 256), a1 = antenna mask, one bit (0 = 0x04),
+/* CMD_IQ_STREAM_PACKED  a0 = frames (0 = 256), a1 = antenna mask, one bit (0 = 0x04) or, with IQP_F_FOUR, 0x0f,
  *                       a2 = samples per frame (0 = the most; header + payload is rounded down
  *                            to a multiple of 1024 bytes so every frame is whole USB packets),
  *                       a3 = IQP_F_* flags
@@ -54,6 +54,7 @@ struct iqp_frame_hdr {
 #define IQP_F_CACHED    0x0008u   /* D-cache on for the ring and the frame buffer (stock runs with it off) */
 #define IQP_F_HOLD      0x0020u   /* hold the stock O4 search while the ring is armed: no receiver pauses.
                                      Any tune or restore command releases it. */
+#define IQP_F_FOUR      0x0080u   /* with the antenna mask 0x0f: all four, combined (ap_mrc4.h) */
 #define IQP_F_BW(code)  (((uint32_t)(code) & 15u) << 8)    /* the bandwidth code: 5, 20 MHz */
 #define IQP_F_OFDM30    0x00200000u   /* the ring's 30.72 MS/s as they are */
 #define IQP_F_WIDE_RF   0x10000000u   /* RX-only wide filters (RFIC low-pass 33 MHz, channel FIR bypassed) */
@@ -79,7 +80,9 @@ struct iqp_stats {
     uint32_t paused;            /* samples not received because the receiver paused */
     uint32_t pauses;            /* how many pauses */
     uint32_t ant_pwr[4];        /* last read RXDFE_POWER(0..3) & 0xffffff */
-    uint32_t unused[6];         /* 0: of streams this hook does not send. Here to keep the trailer's size */
+    uint32_t cp_cycles_lo;      /* cycles of the second core (four antennas only) */
+    uint32_t cp_cycles_hi;
+    uint32_t unused[4];         /* 0: of streams this hook does not send. Here to keep the trailer's size */
 };
 
 /* The packer reads one 32-bit word per sample (I in the low half, Q in the high half)

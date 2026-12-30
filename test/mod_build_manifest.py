@@ -64,7 +64,8 @@ def main() -> int:
         sys.stderr.write(proc.stderr)
         return proc.returncode
     assert "manifest ok" in proc.stdout
-    assert "openipc_radio_hook.bin" in proc.stdout, "check_build.sh does not look at build.images"
+    for image in ("openipc_radio_hook.bin", "openipc_radio_cp.bin"):
+        assert image in proc.stdout, f"check_build.sh does not look at build.images: {image}"
 
     work = subprocess.check_output(["mktemp", "-d"], text=True).strip()
     try:
