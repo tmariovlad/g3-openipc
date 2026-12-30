@@ -585,10 +585,13 @@ static void update_peak_stats(ofdm_rx_t *rx, uint32_t peak)
     }
 }
 
-/* The noise floor falls fast, so that the next preamble crosses the threshold, and drifts up slowly. */
+/* The noise floor falls fast, so that the next preamble crosses the threshold, and drifts up slowly. Samples that were lost
+ * may be zeros here: they say nothing about the noise, which would count as a signal after them. The floor falls slowly on
+ * them, because at a low gain silence is zeros as well. */
 static void follow_floor(ofdm_rx_t *rx, uint32_t power)
 {
-    if (power < rx->noise_q8) rx->noise_q8 = (rx->noise_q8 * 3u + power) >> 2;
+    if (power == 0) rx->noise_q8 -= (rx->noise_q8 + 1023u) >> 10;
+    else if (power < rx->noise_q8) rx->noise_q8 = (rx->noise_q8 * 3u + power) >> 2;
     else rx->noise_q8 = (rx->noise_q8 * 63u + power + 32u) >> 6;
 }
 
