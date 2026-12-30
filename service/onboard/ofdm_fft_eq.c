@@ -1213,18 +1213,19 @@ static inline void llr64_vec8(int16x8_t w, int16x8_t bnd, int8x8_t out[3])
 #endif
 
 /* The soft bits of one symbol, tone by tone, to the order of the code. LDPC frames are not interleaved. */
-static inline void store_llrs(int8_t *out, const int8_t *sym_raw, const data_mode_t *md)
+static inline void store_llrs(int8_t *restrict out, const int8_t *restrict sym_raw, const data_mode_t *md)
 {
+    const size_t n = md->n_cbps; /* bytes written may be anything in C, also md: do not read it again for each */
     if (!md->ldpc && md->bpsc == 6u) {
         const uint16_t *deint = ofdm_tbl_deint_312();
-        for (size_t k = 0; k < md->n_cbps; k++) out[k] = sym_raw[deint[k]];
+        for (size_t k = 0; k < n; k++) out[k] = sym_raw[deint[k]];
     } else if (!md->ldpc) {
         const uint8_t *deint = md->deint;
-        for (size_t k = 0; k < md->n_cbps; k++) out[k] = sym_raw[deint[k]];
+        for (size_t k = 0; k < n; k++) out[k] = sym_raw[deint[k]];
     } else if (md->bpsc == 1u) {
-        for (size_t k = 0; k < md->n_cbps; k++) out[k] = sym_raw[2u * k]; /* the imaginary parts carry nothing */
+        for (size_t k = 0; k < n; k++) out[k] = sym_raw[2u * k]; /* the imaginary parts carry nothing */
     } else {
-        memcpy(out, sym_raw, md->n_cbps);
+        memcpy(out, sym_raw, n);
     }
 }
 
