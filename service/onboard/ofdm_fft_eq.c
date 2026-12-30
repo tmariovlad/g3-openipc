@@ -689,7 +689,7 @@ static int read_lsig(const header_sym_t *z, uint8_t *out_rate, uint16_t *out_len
     for (int i = 0; i <= 17; i++) par ^= bits[i];
     if (par != 0 || bits[4] != 0) return -1;
     const uint16_t len = (uint16_t)bits_lsb_first(bits + 5, 12u);
-    if (len < 14u || len > OFDM_MAX_PSDU_BYTES) return -1;
+    if (len < 12u || len > OFDM_MAX_PSDU_BYTES) return -1; /* 12: an HT frame of one data symbol */
     *out_rate = (uint8_t)bits_lsb_first(bits, 4u);
     *out_len = len;
     return 0;
@@ -2320,7 +2320,7 @@ int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)
         }
     }
 
-    if (!md.is_ht && lsig_rate != OFDM_LSIG_RATE_QPSK_34) {
+    if (!md.is_ht && (lsig_rate != OFDM_LSIG_RATE_QPSK_34 || lsig_len < 14u)) {
         rx->stats.sync_fail++;
         rx->stats.ns_fft_eq += ofdm_now_ns() - t_start;
         return -1;
@@ -3240,7 +3240,7 @@ int ofdm_sync_and_demod_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
         }
     }
 
-    if (!md.is_ht && lsig_rate != OFDM_LSIG_RATE_QPSK_34) {
+    if (!md.is_ht && (lsig_rate != OFDM_LSIG_RATE_QPSK_34 || lsig_len < 14u)) {
         rx->stats.sync_fail++;
         rx->stats.ns_fft_eq += ofdm_now_ns() - t_start;
         return -1;

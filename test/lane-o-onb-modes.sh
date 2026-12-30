@@ -164,6 +164,8 @@ start all_arrive joined_4ant 4 4 --mcs 2 --joined 80 --bytes 1400
 # About where the squelch ends a burst, the next one begins with the end of a frame, which must not pass for a preamble.
 start all_arrive joined_100 5 1 --mcs 2 --joined 100
 start all_arrive joined_120 5 1 --mcs 2 --joined 120 --seed 22
+# One data symbol: no packet of wfb-ng is so short, but what is not read ends the search in its burst.
+start all_arrive one_symbol 4 1 --mcs 7 --bytes 29 --joined 80 --snr 34
 start all_arrive after_block_ack 4 1 --mcs 2 --block-ack 80
 start all_arrive after_block_ack_4ant 4 4 --mcs 4 --block-ack 80
 

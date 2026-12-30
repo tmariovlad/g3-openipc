@@ -46,7 +46,8 @@ commit `6511e516c225375950d3e0d9d5ceb6f2df4fd497`
   burst's place in the reorder window (Falcon kept only the last). A slot is as
   large as the longest burst can fill, in frames of one symbol and in bytes at
   the fastest rate; what does not fit is counted (`frame_drop`) and named once
-  on stderr.
+  on stderr. The header of a frame says where the next one begins: when it cannot be
+  read, the rest of its burst is lost.
 - **More kinds of frames.** Falcon decodes MCS 1 to 4 with BCC and the long guard
   interval, up to 2048 bytes. Added: MCS 0 and 5 to 7, LDPC (`ofdm_ldpc.c`), STBC, the
   short guard interval, 4096 bytes. `ht_stbc`, `ht_ldpc` and `ht_sgi` count the frames
