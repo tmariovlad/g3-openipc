@@ -497,6 +497,21 @@ static inline int8_t to_llr4_f(float v, float inv_scale)
     return (int8_t)lrintf(x);
 }
 
+/* What turns a symbol of the header back by the phase of its pilots. One angle for all tones: the header comes 80 to 240
+ * samples after the training symbol of the channel estimate, too soon for the clocks to have moved the window, and a slope
+ * read off four pilots of one symbol, one of them in a fade, turns the outer tones by up to a radian. */
+static void header_rotation(const int64_t zr[4], const int64_t zi[4], const int8_t exp_pol[4], float *c, float *s)
+{
+    float sr = 0.0f, si = 0.0f;
+    for (int i = 0; i < 4; i++) {
+        sr += (float)zr[i] * (float)exp_pol[i];
+        si += (float)zi[i] * (float)exp_pol[i];
+    }
+    const float ang = -ofdm_atan2f(si, sr);
+    *c = cosf(ang);
+    *s = sinf(ang);
+}
+
 /* Decode L-SIG (48 coded BPSK bits @ offset -> rate & length). Returns 0 if valid. */
 static int decode_lsig(ofdm_rx_t *rx, size_t sym_off, int8_t pol,
                        uint8_t *out_rate, uint16_t *out_len)
@@ -513,15 +528,12 @@ static int decode_lsig(ofdm_rx_t *rx, size_t sym_off, int8_t pol,
         pr[i] = yr * hr + yi * hi;
         pi[i] = yi * hr - yr * hi;
     }
-    float th0 = 0.0f, th1 = 0.0f, kb = 0.0f;
-    track_pilots_f(pr, pi, ep, &th0, &th1, &kb);
+    float ca, sa;
+    header_rotation(pr, pi, ep, &ca, &sa);
 
     float zr[48], zabs = 0.0f;
     for (int i = 0; i < 48; i++) {
         int b = g_ofdm_data_idx_48[i];
-        int k = b <= 31 ? b : b - 64;
-        float ang = -(th0 + th1 * ((float)k - kb));
-        float ca = cosf(ang), sa = sinf(ang);
         float yr = (float)rx->fft_re[b], yi = (float)rx->fft_im[b];
         float hr = (float)rx->h_re[b], hi = (float)rx->h_im[b];
         float er = yr * hr + yi * hi;
@@ -697,15 +709,12 @@ static int check_and_decode_htsig(ofdm_rx_t *rx, size_t sym1_off, size_t sym2_of
             pr[i] = yr * hr + yi * hi;
             pi[i] = yi * hr - yr * hi;
         }
-        float th0 = 0.0f, th1 = 0.0f, kb = 0.0f;
-        track_pilots_f(pr, pi, ep, &th0, &th1, &kb);
+        float ca, sa;
+        header_rotation(pr, pi, ep, &ca, &sa);
 
         float zr[48], zi[48], zabs = 0.0f;
         for (int i = 0; i < 48; i++) {
             int b = g_ofdm_data_idx_48[i];
-            int k = b <= 31 ? b : b - 64;
-            float ang = -(th0 + th1 * ((float)k - kb));
-            float ca = cosf(ang), sa = sinf(ang);
             float yr = (float)rx->fft_re[b], yi = (float)rx->fft_im[b];
             float hr = (float)rx->h_re[b], hi = (float)rx->h_im[b];
             float er = yr * hr + yi * hi;
@@ -2704,15 +2713,12 @@ static int decode_lsig_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
         pr[i] = z_re[b];
         pi[i] = z_im[b];
     }
-    float th0 = 0.0f, th1 = 0.0f, kb = 0.0f;
-    track_pilots_f(pr, pi, ep, &th0, &th1, &kb);
+    float ca, sa;
+    header_rotation(pr, pi, ep, &ca, &sa);
 
     float zr[48], zabs = 0.0f;
     for (int i = 0; i < 48; i++) {
         int b = g_ofdm_data_idx_48[i];
-        int k = b <= 31 ? b : b - 64;
-        float ang = -(th0 + th1 * ((float)k - kb));
-        float ca = cosf(ang), sa = sinf(ang);
         float er = (float)z_re[b], ei = (float)z_im[b];
         zr[i] = er * ca - ei * sa;
         zabs += fabsf(zr[i]);
@@ -2758,15 +2764,12 @@ static int check_and_decode_htsig_mrc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs,
             pr[i] = z_re[b];
             pi[i] = z_im[b];
         }
-        float th0 = 0.0f, th1 = 0.0f, kb = 0.0f;
-        track_pilots_f(pr, pi, ep, &th0, &th1, &kb);
+        float ca, sa;
+        header_rotation(pr, pi, ep, &ca, &sa);
 
         float zr[48], zi[48], zabs = 0.0f;
         for (int i = 0; i < 48; i++) {
             int b = g_ofdm_data_idx_48[i];
-            int k = b <= 31 ? b : b - 64;
-            float ang = -(th0 + th1 * ((float)k - kb));
-            float ca = cosf(ang), sa = sinf(ang);
             float er = (float)z_re[b], ei = (float)z_im[b];
             zr[i] = er * ca - ei * sa;
             zi[i] = er * sa + ei * ca;

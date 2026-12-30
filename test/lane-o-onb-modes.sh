@@ -153,6 +153,8 @@ start all_arrive weak_mcs0_4ant 8 4 --mcs 0 --snr 5 --level 14
 start all_arrive weak_mcs1_4ant 8 4 --mcs 1 --snr 5 --level 14
 # Noise louder than any signal elsewhere: after a while it has to count as noise all the same.
 start all_arrive loud_noise 4 1 --mcs 1 --snr 8 --level 60 --lead 500000
+# The two chains cancel each other on some carriers of the header, a pilot among them.
+start all_arrive header_notches 48 1 --mcs 0 --stbc --bytes 100 --snr 7
 
 # Two symbols of 16-QAM: the preamble must not decide what the amplifier does.
 start all_arrive short_mcs4 24 1 --mcs 4 --bytes 30
