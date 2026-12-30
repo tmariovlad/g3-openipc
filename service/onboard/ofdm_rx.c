@@ -62,6 +62,8 @@ void ofdm_stats_merge(ofdm_stage_stats_t *dst, const ofdm_stage_stats_t *src)
     dst->ht_stbc         += src->ht_stbc;
     dst->ht_ldpc         += src->ht_ldpc;
     dst->ht_sgi          += src->ht_sgi;
+    dst->ht_wide         += src->ht_wide;
+    dst->ht_streams      += src->ht_streams;
     dst->pkts_ht10       += src->pkts_ht10;
     dst->pkts_11a10      += src->pkts_11a10;
     dst->pkts_decoded    += src->pkts_decoded;
@@ -101,6 +103,8 @@ ofdm_rx_t *ofdm_rx_create(const ofdm_cfg_t *cfg)
         rx->cfg.mac_filter = 0;
     }
     rx->ant_sel2 = -1;
+    rx->last_mcs = OFDM_MCS_NONE;
+    rx->last_htsig_mcs = OFDM_MCS_NONE;
     return rx;
 }
 
@@ -126,6 +130,8 @@ void ofdm_rx_reset(ofdm_rx_t *rx)
     memset(rx, 0, sizeof(*rx));
     rx->cfg = saved;
     rx->ant_sel2 = -1;
+    rx->last_mcs = OFDM_MCS_NONE;
+    rx->last_htsig_mcs = OFDM_MCS_NONE;
 }
 
 void ofdm_rx_set_ant(ofdm_rx_t *rx, int ant_sel)
@@ -201,7 +207,8 @@ static inline int8_t clamp_i8(int32_t v)
 static float compute_burst_kurtosis(const int8_t *i_raw, const int8_t *q_raw, size_t n_raw,
                                     float *out_mi, float *out_mq, float *out_rms)
 {
-    if (n_raw < 800u) {
+    /* The preamble has a lower kurtosis than data. In a frame of a few symbols it would pass for a compressed amplifier. */
+    if (n_raw < 4096u) {
         if (out_mi) *out_mi = 0.0f;
         if (out_mq) *out_mq = 0.0f;
         if (out_rms) *out_rms = 1.0f;
@@ -473,7 +480,7 @@ static int decode_burst_core(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q
     rx->last_sync_valid = 0;
     rx->last_snr_db_x10 = 0;
     rx->last_sync_n = 0;
-    rx->last_htsig_mcs = 0;
+    rx->last_htsig_mcs = OFDM_MCS_NONE;
     rx->used_pa_postdist = 0;
     const ofdm_stage_stats_t saved_stats = rx->stats;
     int32_t pre_shift_hz = (rx->have_tracked_cfo &&
@@ -484,7 +491,7 @@ static int decode_burst_core(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q
     float k_mi = 0.0f, k_mq = 0.0f, k_rms = 1.0f;
     float kappa = 2.0f;
     int have_kurtosis = 0;
-    if (rx->last_mcs == 0u || rx->last_mcs >= 3u) {
+    if (rx->last_mcs == OFDM_MCS_NONE || ofdm_mcs_is_qam(rx->last_mcs)) {
         kappa = compute_burst_kurtosis(i_raw, q_raw, n_raw, &k_mi, &k_mq, &k_rms);
         have_kurtosis = 1;
         rx->last_kurtosis = kappa;
@@ -493,7 +500,7 @@ static int decode_burst_core(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q
         rx->last_kurtosis = 2.0f;
         rx->last_pa_compressed = 0u;
     }
-    int use_pa_post = (rx->last_mcs >= 3u && rx->last_pa_compressed);
+    int use_pa_post = (ofdm_mcs_is_qam(rx->last_mcs) && rx->last_pa_compressed);
 
     ofdm_pkt_meta_t meta;
     int sync_rc = -1;
@@ -517,7 +524,7 @@ static int decode_burst_core(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q
 
         uint64_t prev_lsig_ok = rx->stats.lsig_ok;
         sync_rc = ofdm_sync_and_demod(rx, n_10m, &meta);
-        if (rx->last_htsig_mcs >= 1u && rx->last_htsig_mcs <= 4u) {
+        if (rx->last_htsig_mcs != OFDM_MCS_NONE) {
             rx->last_mcs = rx->last_htsig_mcs;
         }
 
@@ -532,13 +539,13 @@ static int decode_burst_core(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q
                 rx->cfo_miss_streak = 0;
                 rx->stats = saved_stats;
                 pre_shift_hz = total_cfo;
-                if (!have_kurtosis && rx->last_mcs >= 3u) {
+                if (!have_kurtosis && ofdm_mcs_is_qam(rx->last_mcs)) {
                     kappa = compute_burst_kurtosis(i_raw, q_raw, n_raw, &k_mi, &k_mq, &k_rms);
                     have_kurtosis = 1;
                     rx->last_kurtosis = kappa;
                     rx->last_pa_compressed = (kappa > 0.5f && kappa < 1.55f) ? 1u : 0u;
                 }
-                if (rx->last_mcs >= 3u && rx->last_pa_compressed) use_pa_post = 1;
+                if (ofdm_mcs_is_qam(rx->last_mcs) && rx->last_pa_compressed) use_pa_post = 1;
                 did_retry = 1;
                 continue;
             }
@@ -551,13 +558,13 @@ static int decode_burst_core(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q
             rx->cfo_miss_streak = 0;
             meta.cfo_hz = total_cfo;
             /* One-time bootstrap retry when Burst #0 (or an MCS transition) reveals PA-compressed 16-QAM. */
-            if (!have_kurtosis && rx->last_mcs >= 3u) {
+            if (!have_kurtosis && ofdm_mcs_is_qam(rx->last_mcs)) {
                 kappa = compute_burst_kurtosis(i_raw, q_raw, n_raw, &k_mi, &k_mq, &k_rms);
                 have_kurtosis = 1;
                 rx->last_kurtosis = kappa;
                 rx->last_pa_compressed = (kappa > 0.5f && kappa < 1.55f) ? 1u : 0u;
             }
-            if (!use_pa_post && rx->last_mcs >= 3u && rx->last_pa_compressed &&
+            if (!use_pa_post && ofdm_mcs_is_qam(rx->last_mcs) && rx->last_pa_compressed &&
                 (sync_rc != 0 || !ofdm_check_fcs32(rx->psdu, meta.psdu_len))) {
                 rx->stats = saved_stats;
                 use_pa_post = 1;
@@ -587,6 +594,7 @@ static void publish_mpdu(ofdm_rx_t *rx, const uint8_t *psdu, size_t len,
 {
     meta->ant_used = ant_used;
     meta->mac_matched = 0;
+    if (rx->cfg.sample_rate) meta->cfo_hz = (int32_t)((int64_t)meta->cfo_hz * rx->cfg.sample_rate / OFDM_SAMPLE_RATE_IN);
     if (fcs_ok) {
         rx->stats.fcs_ok++;
         rx->stats.pkts_mac_ok++;
@@ -665,8 +673,8 @@ static int decode_burst_mrc(ofdm_rx_t *rx,
     return 0;
 }
 
-int ofdm_rx_decode_burst(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q_raw,
-                         size_t n_raw, uint8_t ant_used)
+static int decode_frame(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q_raw,
+                        size_t n_raw, uint8_t ant_used)
 {
     if (!rx || !i_raw || !q_raw || n_raw < 640u) return -1;
     if (n_raw > OFDM_MAX_BURST_RAW) n_raw = OFDM_MAX_BURST_RAW;
@@ -677,14 +685,24 @@ int ofdm_rx_decode_burst(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q_raw
     return 0;
 }
 
-int ofdm_rx_decode_burst_div(ofdm_rx_t *rx,
-                             const int8_t *i1, const int8_t *q1,
-                             const int8_t *i2, const int8_t *q2,
-                             size_t n_raw, uint8_t ant1, uint8_t ant2)
+/* A frame counts once, however many antennas were tried: the counters go back to those of the attempt that stands. Second
+ * decodings with a better channel, done or left out under load, are work and are counted in every attempt. */
+static void roll_back(ofdm_rx_t *rx, const ofdm_stage_stats_t *to)
+{
+    const uint64_t done = rx->stats.hdd_retries, left_out = rx->stats.hdd_skipped;
+    rx->stats = *to;
+    rx->stats.hdd_retries = done;
+    rx->stats.hdd_skipped = left_out;
+}
+
+static int decode_frame_div(ofdm_rx_t *rx,
+                            const int8_t *i1, const int8_t *q1,
+                            const int8_t *i2, const int8_t *q2,
+                            size_t n_raw, uint8_t ant1, uint8_t ant2)
 {
     if (!rx || !i1 || !q1 || n_raw < 640u) return -1;
     if (n_raw > OFDM_MAX_BURST_RAW) n_raw = OFDM_MAX_BURST_RAW;
-    if (!i2 || !q2 || ant2 == ant1) return ofdm_rx_decode_burst(rx, i1, q1, n_raw, ant1);
+    if (!i2 || !q2 || ant2 == ant1) return decode_frame(rx, i1, q1, n_raw, ant1);
 
     const ofdm_stage_stats_t pre = rx->stats;
     ofdm_pkt_meta_t m1;
@@ -693,7 +711,7 @@ int ofdm_rx_decode_burst_div(ofdm_rx_t *rx,
      * streams (where TX distortion is ~99% correlated across antennas), let primary run
      * its H_dd + DD-CPE pass immediately; otherwise defer H_dd so weak links go straight
      * to coherent 2-ant MRC. */
-    const int defer1 = (rx->last_mcs >= 3u && rx->last_pa_compressed) ? 0 : 1;
+    const int defer1 = (ofdm_mcs_is_qam(rx->last_mcs) && rx->last_pa_compressed) ? 0 : 1;
     int rc1 = decode_burst_core(rx, i1, q1, n_raw, &m1, &fcs1, defer1);
 
     if (rc1 == 0 && fcs1) {
@@ -725,8 +743,8 @@ int ofdm_rx_decode_burst_div(ofdm_rx_t *rx,
      * cheaper secondary-only retry, keeping clean-capture CPU overhead near zero. */
     const int primary_lsig_ok = (post1.lsig_ok > pre.lsig_ok);
     const int mrc_eligible = (rx->last_sync_valid && rx->last_snr_db_x10 > 0 &&
-                              rx->last_snr_db_x10 < 190);
-    rx->stats = pre;
+                              rx->last_snr_db_x10 < ofdm_clean_snr_x10(rx->last_htsig_mcs));
+    roll_back(rx, &pre);
     ofdm_pkt_meta_t mm;
     int fcs_m = 0;
     int rcm = -2;
@@ -741,7 +759,7 @@ int ofdm_rx_decode_burst_div(ofdm_rx_t *rx,
     const uint64_t dm_vit = postm.ns_viterbi - pre.ns_viterbi;
 
     if (rcm == 0 && fcs_m) {
-        rx->stats = postm;
+        roll_back(rx, &postm);
         rx->stats.ns_resample += d1_res;
         rx->stats.ns_fft_eq += d1_fft;
         rx->stats.ns_viterbi += d1_vit;
@@ -751,7 +769,7 @@ int ofdm_rx_decode_burst_div(ofdm_rx_t *rx,
             rx->stats.mrc_retries++;
             rx->stats.mrc_recovered++;
         }
-        if (postm.hdd_retries > pre.hdd_retries) rx->stats.mrc_hdd_recovered++;
+        if (postm.hdd_retries > post1.hdd_retries) rx->stats.mrc_hdd_recovered++;
         if (rx->cfg.ant_shared) {
             atomic_store_explicit(&rx->cfg.ant_shared->swap_pair, 1, memory_order_relaxed);
         } else {
@@ -781,7 +799,7 @@ int ofdm_rx_decode_burst_div(ofdm_rx_t *rx,
     ofdm_stage_stats_t post2 = pre;
     uint64_t d2_res = 0, d2_fft = 0, d2_vit = 0;
     if (!skip_sec_fallback) {
-        rx->stats = pre;
+        roll_back(rx, &pre);
         rc2 = decode_burst_core(rx, i2, q2, n_raw, &m2, &fcs2, 0);
         post2 = rx->stats;
         d2_res = post2.ns_resample - pre.ns_resample;
@@ -790,7 +808,7 @@ int ofdm_rx_decode_burst_div(ofdm_rx_t *rx,
     }
 
     if (rc2 == 0 && fcs2) {
-        rx->stats = post2;
+        roll_back(rx, &post2);
         rx->stats.mrc_fast_retries += dm_mrc_fast;
         rx->stats.ns_resample += d1_res + dm_res;
         rx->stats.ns_fft_eq += d1_fft + dm_fft;
@@ -815,7 +833,7 @@ int ofdm_rx_decode_burst_div(ofdm_rx_t *rx,
         ofdm_pkt_meta_t base_meta = (rc1 == 0) ? m1 : (rc2 == 0) ? m2 : mm;
         uint8_t base_ant = (rc1 == 0) ? ant1 : (rc2 == 0) ? ant2 : ant1;
         if (rc1 == 0) {
-            rx->stats = post1;
+            roll_back(rx, &post1);
             rx->stats.mrc_fast_retries += dm_mrc_fast;
             rx->stats.ant_retries++;
             if (mrc_attempted) rx->stats.mrc_retries++;
@@ -823,7 +841,7 @@ int ofdm_rx_decode_burst_div(ofdm_rx_t *rx,
             rx->stats.ns_fft_eq += d2_fft + dm_fft;
             rx->stats.ns_viterbi += d2_vit + dm_vit;
         } else if (rc2 == 0) {
-            rx->stats = post2;
+            roll_back(rx, &post2);
             rx->stats.mrc_fast_retries += dm_mrc_fast;
             rx->stats.ant_retries++;
             if (mrc_attempted) rx->stats.mrc_retries++;
@@ -831,7 +849,7 @@ int ofdm_rx_decode_burst_div(ofdm_rx_t *rx,
             rx->stats.ns_fft_eq += d1_fft + dm_fft;
             rx->stats.ns_viterbi += d1_vit + dm_vit;
         } else {
-            rx->stats = postm;
+            roll_back(rx, &postm);
             rx->stats.mrc_fast_retries += dm_mrc_fast;
             rx->stats.ant_retries++;
             if (mrc_attempted) rx->stats.mrc_retries++;
@@ -844,7 +862,7 @@ int ofdm_rx_decode_burst_div(ofdm_rx_t *rx,
         }
         return 0;
     }
-    rx->stats = post2;
+    roll_back(rx, &post2);
     rx->stats.mrc_fast_retries += dm_mrc_fast;
     rx->stats.ant_retries++;
     if (mrc_attempted) rx->stats.mrc_retries++;
@@ -989,19 +1007,19 @@ static int decode_burst_mrc4(ofdm_rx_t *rx, const int8_t *raw_iq8x4, size_t n_ra
     return 0;
 }
 
-int ofdm_rx_decode_burst_div4(ofdm_rx_t *rx,
-                              const int8_t *i1, const int8_t *q1,
-                              const int8_t *raw_iq8x4, size_t n_raw,
-                              uint8_t ant1, uint8_t ant2)
+static int decode_frame_div4(ofdm_rx_t *rx,
+                             const int8_t *i1, const int8_t *q1,
+                             const int8_t *raw_iq8x4, size_t n_raw,
+                             uint8_t ant1, uint8_t ant2)
 {
     if (!rx || !i1 || !q1 || n_raw < 640u) return -1;
     if (n_raw > OFDM_MAX_BURST_RAW) n_raw = OFDM_MAX_BURST_RAW;
-    if (!raw_iq8x4) return ofdm_rx_decode_burst(rx, i1, q1, n_raw, ant1);
+    if (!raw_iq8x4) return decode_frame(rx, i1, q1, n_raw, ant1);
 
     const ofdm_stage_stats_t pre = rx->stats;
     ofdm_pkt_meta_t m1;
     int fcs1 = 0;
-    const int defer1 = (rx->last_mcs >= 3u && rx->last_pa_compressed) ? 0 : 1;
+    const int defer1 = (ofdm_mcs_is_qam(rx->last_mcs) && rx->last_pa_compressed) ? 0 : 1;
     int rc1 = decode_burst_core(rx, i1, q1, n_raw, &m1, &fcs1, defer1);
 
     if (rc1 == 0 && fcs1) {
@@ -1028,8 +1046,8 @@ int ofdm_rx_decode_burst_div4(ofdm_rx_t *rx,
 
     const int primary_lsig_ok = (post1.lsig_ok > pre.lsig_ok);
     const int mrc_eligible = (rx->last_sync_valid && rx->last_snr_db_x10 > 0 &&
-                              rx->last_snr_db_x10 < 190);
-    rx->stats = pre;
+                              rx->last_snr_db_x10 < ofdm_clean_snr_x10(rx->last_htsig_mcs));
+    roll_back(rx, &pre);
     ofdm_pkt_meta_t mm;
     int fcs_m = 0;
     int rcm = -2;
@@ -1047,7 +1065,7 @@ int ofdm_rx_decode_burst_div4(ofdm_rx_t *rx,
 
 
     if (rcm == 0 && fcs_m) {
-        rx->stats = postm;
+        roll_back(rx, &postm);
         rx->stats.ns_resample += d1_res;
         rx->stats.ns_fft_eq += d1_fft;
         rx->stats.ns_viterbi += d1_vit;
@@ -1057,7 +1075,7 @@ int ofdm_rx_decode_burst_div4(ofdm_rx_t *rx,
             rx->stats.mrc_retries++;
             rx->stats.mrc_recovered++;
         }
-        if (postm.hdd_retries > pre.hdd_retries) rx->stats.mrc_hdd_recovered++;
+        if (postm.hdd_retries > post1.hdd_retries) rx->stats.mrc_hdd_recovered++;
         if (rx->cfg.ant_shared) {
             atomic_store_explicit(&rx->cfg.ant_shared->swap_pair, 1, memory_order_relaxed);
         } else {
@@ -1089,7 +1107,7 @@ int ofdm_rx_decode_burst_div4(ofdm_rx_t *rx,
         if (!have_ant2) {
             (void)extract_ant_from_iq8x4(raw_iq8x4, n_raw, ant2, rx->burst_i2, rx->burst_q2);
         }
-        rx->stats = pre;
+        roll_back(rx, &pre);
         rc2 = decode_burst_core(rx, rx->burst_i2, rx->burst_q2, n_raw, &m2, &fcs2, 0);
         post2 = rx->stats;
         d2_res = post2.ns_resample - pre.ns_resample;
@@ -1098,7 +1116,7 @@ int ofdm_rx_decode_burst_div4(ofdm_rx_t *rx,
     }
 
     if (rc2 == 0 && fcs2) {
-        rx->stats = post2;
+        roll_back(rx, &post2);
         rx->stats.mrc_fast_retries += dm_mrc_fast;
         rx->stats.ns_resample += d1_res + dm_res;
         rx->stats.ns_fft_eq += d1_fft + dm_fft;
@@ -1123,7 +1141,7 @@ int ofdm_rx_decode_burst_div4(ofdm_rx_t *rx,
         ofdm_pkt_meta_t base_meta = (rc1 == 0) ? m1 : (rc2 == 0) ? m2 : mm;
         uint8_t base_ant = (rc1 == 0) ? ant1 : (rc2 == 0) ? ant2 : ant1;
         if (rc1 == 0) {
-            rx->stats = post1;
+            roll_back(rx, &post1);
             rx->stats.mrc_fast_retries += dm_mrc_fast;
             rx->stats.ant_retries++;
             if (mrc_attempted) rx->stats.mrc_retries++;
@@ -1131,7 +1149,7 @@ int ofdm_rx_decode_burst_div4(ofdm_rx_t *rx,
             rx->stats.ns_fft_eq += d2_fft + dm_fft;
             rx->stats.ns_viterbi += d2_vit + dm_vit;
         } else if (rc2 == 0) {
-            rx->stats = post2;
+            roll_back(rx, &post2);
             rx->stats.mrc_fast_retries += dm_mrc_fast;
             rx->stats.ant_retries++;
             if (mrc_attempted) rx->stats.mrc_retries++;
@@ -1139,7 +1157,7 @@ int ofdm_rx_decode_burst_div4(ofdm_rx_t *rx,
             rx->stats.ns_fft_eq += d1_fft + dm_fft;
             rx->stats.ns_viterbi += d1_vit + dm_vit;
         } else {
-            rx->stats = postm;
+            roll_back(rx, &postm);
             rx->stats.mrc_fast_retries += dm_mrc_fast;
             rx->stats.ant_retries++;
             if (mrc_attempted) rx->stats.mrc_retries++;
@@ -1152,7 +1170,7 @@ int ofdm_rx_decode_burst_div4(ofdm_rx_t *rx,
         }
         return 0;
     }
-    rx->stats = skip_sec_fallback ? postm : post2;
+    roll_back(rx, skip_sec_fallback ? &postm : &post2);
     rx->stats.mrc_fast_retries += dm_mrc_fast;
     rx->stats.ant_retries++;
     if (mrc_attempted) rx->stats.mrc_retries++;
@@ -1166,6 +1184,114 @@ int ofdm_rx_decode_burst_div4(ofdm_rx_t *rx,
         rx->stats.ns_viterbi += d1_vit + dm_vit;
     }
     return -1;
+}
+
+typedef struct {
+    const int8_t *i1, *q1, *i2, *q2, *raw_iq8x4;
+    size_t  n_raw;
+    uint8_t ant1, ant2;
+} burst_t;
+
+#define MAX_FRAMES_PER_BURST 8
+#define MAX_FAILED_RETRIES   2      /* of the diversity, for all frames of a burst together */
+#define HEADER_RAW           1280u  /* room for the search, the preamble and HT-SIG */
+#define SHORTEST_FRAME_RAW   1228u  /* an HT preamble and one data symbol: 40 us at 20 MHz */
+#define FRAME_MARGIN_RAW     96u
+
+static size_t to_raw(size_t n_10m)
+{
+    return n_10m * 192u / 125u;
+}
+
+static void skip_samples(burst_t *b, size_t n)
+{
+    b->i1 += n;
+    b->q1 += n;
+    if (b->i2 && b->q2) {
+        b->i2 += n;
+        b->q2 += n;
+    }
+    if (b->raw_iq8x4) b->raw_iq8x4 += n * 8u;
+    b->n_raw -= n;
+}
+
+static int decode_one_frame(ofdm_rx_t *rx, const burst_t *b)
+{
+    if (b->raw_iq8x4) return decode_frame_div4(rx, b->i1, b->q1, b->raw_iq8x4, b->n_raw, b->ant1, b->ant2);
+    return decode_frame_div(rx, b->i1, b->q1, b->i2, b->q2, b->n_raw, b->ant1, b->ant2);
+}
+
+/* Reads only the headers at the start of b and shortens b to that frame. Returns 0 when there is no frame. */
+static int find_frame(ofdm_rx_t *rx, burst_t *b)
+{
+    const ofdm_stage_stats_t before = rx->stats;
+    const size_t head = b->n_raw < HEADER_RAW ? b->n_raw : HEADER_RAW;
+    const int32_t shift_hz = rx->have_tracked_cfo && abs(rx->tracked_cfo_hz) > 100000 ? rx->tracked_cfo_hz : 0;
+    ofdm_pkt_meta_t meta;
+    const uint64_t t0 = ofdm_now_ns();
+    prepare_burst_raw(rx, b->i1, b->q1, head, shift_hz);
+    const size_t n_10m = ofdm_resample_1536_to_1000(rx->pre_shift_i, rx->pre_shift_q, head, rx->sig_re, rx->sig_im, OFDM_MAX_BURST_10M);
+    rx->frame_end_10m = 0;
+    rx->header_only = 1;
+    (void)ofdm_sync_and_demod(rx, n_10m, &meta);
+    rx->header_only = 0;
+    rx->stats = before; /* the frame is counted when it is decoded */
+    rx->stats.ns_fft_eq += ofdm_now_ns() - t0;
+    if (!rx->frame_end_10m) return 0;
+    rx->sync_hint = rx->last_t_ltf1;
+    const size_t end = to_raw(rx->frame_end_10m) + FRAME_MARGIN_RAW;
+    if (end < b->n_raw) b->n_raw = end;
+    return 1;
+}
+
+/* A frame that follows another one closely comes in the same burst. What the first frame costs is what a burst of one frame
+ * costs. Anyone can send the rest, so its cost is bounded: every step works on the samples of its own frame, and frames,
+ * retries and the load are limited over the whole burst. */
+static int decode_all_frames(ofdm_rx_t *rx, burst_t b)
+{
+    if (!rx || !b.i1 || !b.q1 || b.n_raw < 640u) return -1;
+    if (b.n_raw > OFDM_MAX_BURST_RAW) b.n_raw = OFDM_MAX_BURST_RAW;
+    const int no_hdd = rx->hdd_budget_disabled, no_retry = rx->retry_budget_disabled;
+    const uint64_t failed_before = rx->stats.ant_retries - rx->stats.ant_recovered;
+
+    rx->frame_end_10m = 0;
+    int rc = decode_one_frame(rx, &b);
+    for (int k = 1; k < MAX_FRAMES_PER_BURST; k++) {
+        const size_t end = to_raw(rx->frame_end_10m);
+        if (!end || end + SHORTEST_FRAME_RAW > b.n_raw) break;
+        skip_samples(&b, end);
+        burst_t one = b;
+        if (!find_frame(rx, &one)) break;
+        if (rx->cfg.load_tier) ofdm_rx_set_retry_tier(rx, rx->cfg.load_tier(rx->cfg.user));
+        if (rx->stats.ant_retries - rx->stats.ant_recovered >= failed_before + MAX_FAILED_RETRIES) rx->retry_budget_disabled = 1;
+        if (decode_one_frame(rx, &one) == 0) rc = 0;
+        rx->sync_hint = 0;
+    }
+    rx->hdd_budget_disabled = no_hdd;
+    rx->retry_budget_disabled = no_retry;
+    return rc;
+}
+
+int ofdm_rx_decode_burst(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q_raw,
+                         size_t n_raw, uint8_t ant_used)
+{
+    return decode_all_frames(rx, (burst_t){.i1 = i_raw, .q1 = q_raw, .n_raw = n_raw, .ant1 = ant_used, .ant2 = ant_used});
+}
+
+int ofdm_rx_decode_burst_div(ofdm_rx_t *rx,
+                             const int8_t *i1, const int8_t *q1,
+                             const int8_t *i2, const int8_t *q2,
+                             size_t n_raw, uint8_t ant1, uint8_t ant2)
+{
+    return decode_all_frames(rx, (burst_t){.i1 = i1, .q1 = q1, .i2 = i2, .q2 = q2, .n_raw = n_raw, .ant1 = ant1, .ant2 = ant2});
+}
+
+int ofdm_rx_decode_burst_div4(ofdm_rx_t *rx,
+                              const int8_t *i1, const int8_t *q1,
+                              const int8_t *raw_iq8x4, size_t n_raw,
+                              uint8_t ant1, uint8_t ant2)
+{
+    return decode_all_frames(rx, (burst_t){.i1 = i1, .q1 = q1, .raw_iq8x4 = raw_iq8x4, .n_raw = n_raw, .ant1 = ant1, .ant2 = ant2});
 }
 
 static void single_thread_burst_cb(const int8_t *i_raw, const int8_t *q_raw,

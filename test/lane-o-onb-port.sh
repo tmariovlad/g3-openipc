@@ -14,6 +14,7 @@ OFDM_SRCS=(
   "$ONB/ofdm_resample.c"
   "$ONB/ofdm_fft_eq.c"
   "$ONB/ofdm_viterbi.c"
+  "$ONB/ofdm_ldpc.c"
   "$ONB/ofdm_rx.c"
 )
 
@@ -94,7 +95,8 @@ check_11a_meta() {
 COMMON=( --cfo-ppm 8 --multipath 0.10 --duty 0.68 )
 PAIR=( --phy ht10 --mcs 2 --snr 26 --cfo-ppm 8 --multipath 0.08 --duty 0.70 --max-packets 2 --seed 77 )
 synth unit_ht10.iq --phy ht10 --mcs 2 --snr 22 "${COMMON[@]}" --max-packets 40 --seed 42
-synth unit_mrc.iq --phy ht10 --mcs 2 --snr 9 "${COMMON[@]}" --max-packets 60 --seed 48 \
+# Weak enough that some packets need the last retry even with two antennas combined
+synth unit_mrc.iq --phy ht10 --mcs 2 --snr 6.5 "${COMMON[@]}" --max-packets 60 --seed 48 \
   --ant-gains 1,1,1,1 --ant-snr-off 0,0,0,0 --ant-phases-deg 0,90,180,270
 synth pair.iq "${PAIR[@]}" --frame-map "$work/build/pair.map.json"
 synth pair_bad.iq "${PAIR[@]}" --bad-fcs-indexes 1
@@ -108,12 +110,12 @@ synth mcs3_corrupt.iq --phy ht10 --mcs 3 --snr 28 "${COMMON[@]}" --max-packets 8
   --bad-fcs-indexes "$(seq -s, 2 5 79)"
 synth cfo.iq --phy ht10 --mcs 2 --snr 24 --cfo-ppm -94.865 --multipath 0.05 --duty 0.68 --max-packets 30 --seed 44
 synth noisy.iq --phy ht10 --mcs 2 --snr 10 --cfo-ppm 8 --multipath 0.05 --duty 0.68 --max-packets 60 --seed 55
-for flag in ldpc stbc sgi; do
+for flag in wide streams; do
   synth "flag_$flag.iq" --phy ht10 --mcs 2 --snr 26 --cfo-ppm 8 --multipath 0.08 --duty 0.70 \
     --max-packets 12 --seed 61 --ht-flags "$flag"
 done
 synth flag_few.iq --phy ht10 --mcs 2 --snr 26 --cfo-ppm 8 --multipath 0.08 --duty 0.70 \
-  --max-packets 4 --seed 61 --ht-flags ldpc
+  --max-packets 4 --seed 61 --ht-flags wide
 
 build() {
   local out="$1"; shift
@@ -151,20 +153,21 @@ PY
 
 # These two watch the time they take, so they run before the decoders load the machine.
 need unit_ht10.iq unit_mrc.iq pair_bad.iq mcs1.iq mcs2.iq mcs3.iq mcs4.iq ht10.iq 11a10.iq mcs3_corrupt.iq \
-  cfo.iq noisy.iq flag_ldpc.iq flag_stbc.iq flag_sgi.iq flag_few.iq
+  cfo.iq noisy.iq flag_wide.iq flag_streams.iq flag_few.iq
 "$work/onboard_iq_cap_tests"
 OIPC_ONBOARD_SYNTH_HT10="$work/build/unit_ht10.iq" OIPC_ONBOARD_SYNTH_MRC="$work/build/unit_mrc.iq" \
   OIPC_ONBOARD_SYNTH_FCS_GOOD="$work/build/pair.iq" OIPC_ONBOARD_SYNTH_FCS_BAD="$work/build/pair_bad.iq" \
   "$work/onboard_ofdm_tests"
 OIPC_ONBOARD_TRANSPORT_IQ="$work/build/mcs2.iq" "$work/onboard_transport_sparrow2_tests"
-said_of() {
+said_of() { # file, how the message goes on
   local said
   said="$(OIPC_ONBOARD_TRANSPORT_NONE=1 OIPC_ONBOARD_TRANSPORT_IQ="$work/build/$1" \
     "$work/onboard_transport_sparrow2_tests" 2>&1)" || { echo "$said" >&2; return 1; }
-  grep -c "the air unit transmits with LDPC, which" <<<"$said" || true
+  grep -c "the air unit transmits $2" <<<"$said" || true
 }
-n="$(said_of flag_ldpc.iq)"; require_eq "$n" 1 "LDPC named once in the log"
-n="$(said_of flag_few.iq)"; require_eq "$n" 0 "a few frames are no reason to name a setting"
+n="$(said_of flag_wide.iq "in a 40 MHz channel")"; require_eq "$n" 1 "40 MHz named once in the log"
+n="$(said_of flag_streams.iq "two streams")"; require_eq "$n" 1 "two streams named once in the log"
+n="$(said_of flag_few.iq "")"; require_eq "$n" 0 "a few frames are no reason to name a setting"
 
 decode() { "$work/onboard_ofdm_bench_san" "$work/build/$1" --phy auto --ant "$2" --threads 1; }
 
@@ -210,7 +213,7 @@ case_flag() {
   local flag="$1" out other n
   out="$(decode "flag_$flag.iq" best)"
   echo "$out"
-  for other in ldpc stbc sgi; do
+  for other in wide streams ldpc stbc sgi; do
     n="$(kv_get_num "$out" "ht_$other")"
     if [ "$other" = "$flag" ]; then
       require_eq "$n" 12 "$flag frames counted"
@@ -269,7 +272,7 @@ for ant in best auto; do
 done
 start case_cfo
 start case_noisy
-for flag in ldpc stbc sgi; do start case_flag "$flag"; done
+for flag in wide streams; do start case_flag "$flag"; done
 start case_pair_bad
 start case_pair_trunc
 start case_mcs3_corrupt

@@ -32,11 +32,10 @@ OUT_DIR/
 
 `skipped_packets` lists datagrams that were not modulated (unknown type, truncated
 length field, declared lengths that run past EOF, assembled PSDU longer than
-`OFDM_MAX_PSDU_BYTES` (2048), or HT burst sample length over onboard capture
-limits `OFDM_MAX_BURST_10M` / `OFDM_MAX_BURST_RAW`). Oversize PSDUs (e.g.
-`k4_n8_s3993` data packets) are skipped with `psdu_exceeds_onboard_limit`. Large
-but in-limit PSDUs whose modulated burst still exceeds the onboard buffers (e.g.
-`k8_n12_s1448` at MCS 1) are skipped with `burst_exceeds_onboard_buffer`.
+`OFDM_MAX_PSDU_BYTES`, or HT burst sample length over onboard capture
+limits `OFDM_MAX_BURST_10M` / `OFDM_MAX_BURST_RAW`; the generator reads the three
+from `service/onboard/ofdm_types.h`). The reasons are `psdu_exceeds_onboard_limit` and
+`burst_exceeds_onboard_buffer`. The largest packet of wfb-ng is inside both limits.
 Within both limits, session and data packets produce FIQ1 files.
 
 ## `capture.fiq1` (FIQ1)

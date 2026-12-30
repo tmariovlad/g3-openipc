@@ -31,7 +31,8 @@ including the C binaries CI expects to compile.
 
 The C binaries build with NDK 26.1 and pack into one zip of 172 KB with tinkerglass `eb2565f9` and with `f47b7cd8`
 (2026-12-29, on a PC): 26,912 bytes for `oipc_session`, 169,512 for `oipc_onboard`, 37,600 for `oipc_rx`, 62,840 for
-`oipc_view`. The packer checks `NEEDED` and `TEXTREL`. tinkerglass itself uses `getentropy`, which NDK 26.1 does not
+`oipc_view`. The packer checks `NEEDED` and `TEXTREL`. With LDPC and MCS 5 to 7 the decoder is larger: `oipc_onboard` compiled
+with NDK 26.1 alone, not packed, has about 248,000 bytes. tinkerglass itself uses `getentropy`, which NDK 26.1 does not
 declare with these flags, so an unmodified checkout needs NDK 27 or newer.
 Sources for the future USB program live under `usb/` only (never link GPL-3.0 `service/oipc_wire.c`
 into devourer).
@@ -72,7 +73,7 @@ to `/data/local/tmp`, and run it there with `--phy auto --ant best --threads 1`:
 
 ```sh
 clang --target=aarch64-linux-android30 -std=gnu11 -O3 -march=armv8.2-a+dotprod+fp16 -fPIE -pie \
-  -Iservice/onboard service/onboard/ofdm_{tables,squelch,resample,fft_eq,viterbi,rx,bench_main}.c -lm -o ofdm_bench
+  -Iservice/onboard service/onboard/ofdm_{tables,squelch,resample,fft_eq,viterbi,ldpc,rx,bench_main}.c -lm -o ofdm_bench
 ```
 
 It compiles with NDK 26.1; how fast it is on goggles is not known.

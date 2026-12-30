@@ -62,18 +62,53 @@ const int8_t g_ofdm_ht_psi[4][4] = {
     {-1,  1,  1,  1},
 };
 
+/* The same for each of two space-time streams in the first symbol; every symbol starts one pilot further on */
+const int8_t g_ofdm_stbc_psi[2][4] = {
+    { 1,  1, -1, -1},
+    { 1, -1, -1,  1},
+};
+
 /* Dynamically initialized lookup tables */
 static int8_t  s_lltf_re[64], s_lltf_im[64];
 static int16_t s_lltf_re_s16[64] __attribute__((aligned(16)));
 static int16_t s_lltf_im_s16[64] __attribute__((aligned(16)));
-static uint8_t s_d48[48], s_d96[96], s_d104[104], s_d208[208];
+static uint8_t s_d48[48], s_d52[52], s_d96[96], s_d104[104], s_d208[208];
+static uint16_t s_d312[312];
 static int16_t s_sin[OFDM_TRIG_LUT_N], s_cos[OFDM_TRIG_LUT_N];
 static int16_t s_tw_re[64], s_tw_im[64];
+static float s_echo[OFDM_ECHO_BASIS][56] __attribute__((aligned(16)));
 
 static pthread_once_t g_tables_once = PTHREAD_ONCE_INIT;
 
+static void build_echo_basis(void)
+{
+    double q[OFDM_ECHO_BASIS][56];
+    for (size_t r = 0; r < OFDM_ECHO_BASIS; r++) {
+        const double w = 2.0 * M_PI * (double)((r + 1u) / 2u) / 64.0;
+        for (int i = 0; i < 56; i++) {
+            const int k = i < 28 ? i - 28 : i - 27;
+            q[r][i] = r & 1u ? sin(w * k) : cos(w * k);
+        }
+        /* Gram-Schmidt, twice: with some tones missing the later rows are nearly sums of the earlier ones. */
+        for (size_t p = 0; p < 2u * r; p++) {
+            double dot = 0.0;
+            for (int i = 0; i < 56; i++) dot += q[r][i] * q[p % r][i];
+            for (int i = 0; i < 56; i++) q[r][i] -= dot * q[p % r][i];
+        }
+        double len = 0.0;
+        for (int i = 0; i < 56; i++) len += q[r][i] * q[r][i];
+        len = sqrt(len);
+        for (int i = 0; i < 56; i++) {
+            q[r][i] /= len;
+            s_echo[r][i] = (float)q[r][i];
+        }
+    }
+}
+
 static void build_tables(void)
 {
+    build_echo_basis();
+
     /* Q15 sin/cos LUT */
     for (size_t i = 0; i < OFDM_TRIG_LUT_N; i++) {
         double a = 2.0 * M_PI * (double)i / (double)OFDM_TRIG_LUT_N;
@@ -121,6 +156,10 @@ static void build_tables(void)
         int i = 6 * (k % 16) + (k / 16);
         s_d96[k] = (uint8_t)i;
     }
+    for (int k = 0; k < 52; k++) {
+        int i = 4 * (k % 13) + (k / 13);
+        s_d52[k] = (uint8_t)(2 * i);
+    }
     for (int k = 0; k < 104; k++) {
         int i = 8 * (k % 13) + (k / 13);
         s_d104[k] = (uint8_t)i;
@@ -133,6 +172,11 @@ static void build_tables(void)
         int j = 2 * (i / 2) + (i + 208 - (13 * i) / 208) % 2;
         s_d208[k] = (uint8_t)j;
     }
+    /* 64-QAM: 24 rows, s = 3 */
+    for (int k = 0; k < 312; k++) {
+        int i = 24 * (k % 13) + (k / 13);
+        s_d312[k] = (uint16_t)(3 * (i / 3) + (i + 312 - (13 * i) / 312) % 3);
+    }
 }
 
 void ofdm_tables_init(void)
@@ -141,14 +185,17 @@ void ofdm_tables_init(void)
 }
 
 /* Clean accessors matching internal headers */
+const float  (*ofdm_tbl_echo_basis(void))[56] { return (const float (*)[56])s_echo; }
 const int8_t  *ofdm_tbl_lltf_td_re(void)     { return s_lltf_re; }
 const int8_t  *ofdm_tbl_lltf_td_im(void)     { return s_lltf_im; }
 const int16_t *ofdm_tbl_lltf_td_re_s16(void) { return s_lltf_re_s16; }
 const int16_t *ofdm_tbl_lltf_td_im_s16(void) { return s_lltf_im_s16; }
 const uint8_t *ofdm_tbl_deint_48(void)   { return s_d48; }
 const uint8_t *ofdm_tbl_deint_96(void)   { return s_d96; }
+const uint8_t *ofdm_tbl_deint_52(void)   { return s_d52; }
 const uint8_t *ofdm_tbl_deint_104(void)  { return s_d104; }
 const uint8_t *ofdm_tbl_deint_208(void)  { return s_d208; }
+const uint16_t *ofdm_tbl_deint_312(void) { return s_d312; }
 const int16_t *ofdm_tbl_sin_q15(void)    { return s_sin; }
 const int16_t *ofdm_tbl_cos_q15(void)    { return s_cos; }
 const int16_t *ofdm_tbl_tw64_re(void)    { return s_tw_re; }

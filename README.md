@@ -32,11 +32,12 @@ B: RTL8812EU on USB-C -> oipc_usb (C++, devourer) ------------+
   air unit. For 20 MHz two radio programs of this mod are loaded, one for each
   of the radio's two processor cores; together they combine all four antennas.
   If that fails, or with the setting `antennas` at 1, one antenna receives.
-- The air unit must transmit MCS 1 to 4, long guard interval, without STBC and
-  LDPC. OpenIPC's defaults differ:
+- Decodes all an air unit can send on these widths: MCS 0 to 7, BCC or LDPC, with
+  or without STBC, long or short guard interval, packets of any length:
   [docs/onboard-radio.md](docs/onboard-radio.md). How to set one up:
   [docs/air-unit-20mhz.md](docs/air-unit-20mhz.md), or for 10 MHz
-  [docs/air-unit-10mhz.md](docs/air-unit-10mhz.md). **Unverified** with a real one.
+  [docs/air-unit-10mhz.md](docs/air-unit-10mhz.md). Recordings of a real unit at
+  20 MHz were decoded on a computer; **unverified** on goggles.
 - What moving it onto the radio's DSP would take: [docs/onboard-dsp.md](docs/onboard-dsp.md).
 
 ### B: USB adapter (optional, not built yet)

@@ -67,6 +67,7 @@
  *   Tier 2 (>= 32):  primary-only to guarantee ring_drop == 0 with 16 slots headroom */
 #define SP2_GUARD_TIER1_DEPTH 16u
 #define SP2_GUARD_TIER2_DEPTH 32u
+#define SP2_REFUSALS 2
 #define SP2_LAT_RING          256u
 #define SP2_DEFAULT_GAIN_DB   (-5)
 /* Rounding to 8 bits is 4.6 of the radio's steps, the receiver's own noise 0.33 at 0 dB (OpenOFDM, view/gain.h, at half
@@ -152,7 +153,8 @@ typedef struct {
 
 /* What the longest burst can hold, at 30.72 MS/s: a frame takes 40 us (1228 samples) with one data symbol, and a symbol of
  * 4 us (3072/25 samples) has 260 data bits at the fastest rate of one spatial stream. Half-clocked frames are the same,
- * sample for sample. */
+ * sample for sample. Symbols with the short guard interval are a tenth shorter, but the decoder takes at most 8 frames from
+ * a burst (MAX_FRAMES_PER_BURST in ofdm_rx.c), and those fit. */
 #define SP2_BURST_FRAMES      (OFDM_MAX_BURST_RAW / 1228u + 1u)
 #define SP2_BURST_BYTES       (OFDM_MAX_BURST_RAW * 1625u / 6144u)
 _Static_assert(SP2_BURST_BYTES >= SP2_OUT_MAX_BYTES, "a burst holds the longest frame");
@@ -252,7 +254,7 @@ typedef struct {
     uint64_t last_wall_ns;
     int active_ant;
     int thermal_c;
-    uint64_t ht_stbc, ht_ldpc, ht_sgi;
+    uint64_t ht_refused[SP2_REFUSALS];
     int refused_said;
 
     /* Burst-active + unconditional raw-ADC AGC accumulator (feeder/squelch thread only). */
@@ -599,19 +601,51 @@ static void sp2_on_mpdu(const uint8_t *psdu, size_t len,
     f->count++;
 }
 
+/* What the air unit sends that cannot be received, counted apart */
+static void sp2_refused_counts(const ofdm_stage_stats_t *st, uint64_t out[SP2_REFUSALS])
+{
+    out[0] = st->ht_wide;
+    out[1] = st->ht_streams;
+}
+
 /* Once per program: which setting of the air unit has to change. Noise passes the 8-bit check of the header now and
  * then with any flags, so it takes several such frames, and more of them than good ones. */
-static void sp2_report_refused(sp2_ctx_t *s, const ofdm_stage_stats_t *add)
+static void sp2_report_refused(sp2_ctx_t *s, const uint64_t add[SP2_REFUSALS])
 {
-    const uint64_t stbc = __atomic_add_fetch(&s->ht_stbc, add->ht_stbc, __ATOMIC_RELAXED);
-    const uint64_t ldpc = __atomic_add_fetch(&s->ht_ldpc, add->ht_ldpc, __ATOMIC_RELAXED);
-    const uint64_t sgi = __atomic_add_fetch(&s->ht_sgi, add->ht_sgi, __ATOMIC_RELAXED);
+    static const char *const why[SP2_REFUSALS] = {
+        "in a 40 MHz channel, more than the goggles' radio can take in: set the channel width chosen in this mod there",
+        "two streams at once (MCS 8 or higher), which this receiver cannot tell apart: set MCS 7 or lower there",
+    };
     uint64_t least = __atomic_load_n(&s->fcs_ok, __ATOMIC_RELAXED);
     if (least < 8u) least = 8u;
-    if (stbc < least && ldpc < least && sgi < least) return;
-    if (__atomic_exchange_n(&s->refused_said, 1, __ATOMIC_RELAXED)) return;
-    fprintf(stderr, "oipc_onboard: the air unit transmits with%s%s%s, which this receiver cannot decode: turn it off there\n",
-            stbc >= least ? " STBC" : "", ldpc >= least ? " LDPC" : "", sgi >= least ? " a short guard interval" : "");
+    for (int i = 0; i < SP2_REFUSALS; i++) {
+        if (__atomic_add_fetch(&s->ht_refused[i], add[i], __ATOMIC_RELAXED) < least) continue;
+        if (__atomic_exchange_n(&s->refused_said, 1, __ATOMIC_RELAXED)) return;
+        fprintf(stderr, "oipc_onboard: the air unit transmits %s\n", why[i]);
+    }
+}
+
+/* Tiered CPU-load guard: shed H_dd & redundant 3rd fallback at depth 16, keep coherent
+ * MRC active until depth 32 to eliminate mrc_skip spirals with ring_drop == 0. */
+static int sp2_load_tier(size_t q_depth)
+{
+#ifdef __ANDROID__
+    return (q_depth >= SP2_GUARD_TIER2_DEPTH) ? 2 : (q_depth >= SP2_GUARD_TIER1_DEPTH) ? 1 : 0;
+#else
+    /* Offline host replay has no real-time deadline: keep all retries for full quality. */
+    (void)q_depth;
+    return 0;
+#endif
+}
+
+/* Asked by the decoder between the frames of one burst: the queue may have grown since the burst was taken from it. */
+static int sp2_load_tier_now(void *user)
+{
+    sp2_ctx_t *s = ((sp2_worker_cb_t *)user)->s;
+    pthread_mutex_lock(&s->b_mu);
+    const size_t q_depth = s->b_count;
+    pthread_mutex_unlock(&s->b_mu);
+    return sp2_load_tier(q_depth);
 }
 
 static void *sp2_worker_thread(void *arg)
@@ -630,6 +664,8 @@ static void *sp2_worker_thread(void *arg)
     cfg.ant_sel = (s->forced_ant >= 0) ? s->forced_ant : OFDM_ANT_BEST;
     cfg.mac_filter = 0;
     cfg.on_mpdu = sp2_on_mpdu;
+    cfg.load_tier = sp2_load_tier_now;
+    cfg.sample_rate = s->bw_mhz * (OFDM_SAMPLE_RATE_IN / 10u);
     cfg.user = &cb;
     cfg.ant_shared = s->ant_shared;
     ofdm_rx_t *rx = ofdm_rx_create(&cfg);
@@ -639,7 +675,7 @@ static void *sp2_worker_thread(void *arg)
     }
 
     uint64_t prev_fcs_ok = 0, prev_fcs_bad = 0, prev_htsig_ok = 0;
-    ofdm_stage_stats_t refused = {0};
+    uint64_t refused[SP2_REFUSALS] = {0};
     uint64_t prev_hdd = 0, prev_hdd_skip = 0, prev_attempts = 0, prev_mrc_retry = 0, prev_mrc_ok = 0, prev_mrc_skip = 0;
     uint64_t prev_ant_r = 0, prev_ant_ok = 0;
     for (;;) {
@@ -664,17 +700,7 @@ static void *sp2_worker_thread(void *arg)
         size_t q_depth = s->b_count;
         pthread_mutex_unlock(&s->b_mu);
 
-#ifdef __ANDROID__
-        /* Tiered CPU-load guard: shed H_dd & redundant 3rd fallback at depth 16, keep coherent
-         * MRC active until depth 32 to eliminate mrc_skip spirals with ring_drop == 0. */
-        int tier = (q_depth >= SP2_GUARD_TIER2_DEPTH) ? 2 :
-                   (q_depth >= SP2_GUARD_TIER1_DEPTH) ? 1 : 0;
-        ofdm_rx_set_retry_tier(rx, tier);
-#else
-        /* Offline host replay has no real-time deadline: keep all retries for full quality. */
-        (void)q_depth;
-        ofdm_rx_set_retry_tier(rx, 0);
-#endif
+        ofdm_rx_set_retry_tier(rx, sp2_load_tier(q_depth));
 
         cb.frames.count = cb.frames.used = 0;
         /* Capture/enqueue time, NOT worker completion time: concurrent workers finish out
@@ -707,13 +733,13 @@ static void *sp2_worker_thread(void *arg)
             prev_fcs_ok = cur->fcs_ok;
             __atomic_store_n(&s->last_rx_ok_us, sp2_now_us(), __ATOMIC_RELEASE);
         }
-        if (cur->ht_stbc + cur->ht_ldpc + cur->ht_sgi > refused.ht_stbc + refused.ht_ldpc + refused.ht_sgi) {
-            const ofdm_stage_stats_t add = {.ht_stbc = cur->ht_stbc - refused.ht_stbc,
-                                            .ht_ldpc = cur->ht_ldpc - refused.ht_ldpc,
-                                            .ht_sgi = cur->ht_sgi - refused.ht_sgi};
-            refused = *cur;
-            sp2_report_refused(s, &add);
+        uint64_t now[SP2_REFUSALS], add[SP2_REFUSALS], any = 0;
+        sp2_refused_counts(cur, now);
+        for (int i = 0; i < SP2_REFUSALS; i++) {
+            any |= add[i] = now[i] - refused[i];
+            refused[i] = now[i];
         }
+        if (any) sp2_report_refused(s, add);
         if (cur->fcs_bad > prev_fcs_bad) {
             __atomic_fetch_add(&s->fcs_bad, cur->fcs_bad - prev_fcs_bad, __ATOMIC_RELAXED);
             prev_fcs_bad = cur->fcs_bad;

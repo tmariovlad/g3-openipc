@@ -28,7 +28,22 @@ struct ofdm_ant_shared {
 #define OFDM_POLY_TAPS          8u
 #define OFDM_POLY_STRIDE        8u      /* 8 int8 taps per phase for packed 2x8 vdotq_s32 */
 
-#define OFDM_MAX_DATA_SYMS      272u    /* ceil(28000 / 104) = 270 */
+#define OFDM_MAX_DATA_SYMS      1264u   /* 4096 bytes at MCS 0 and the padding of two symbols */
+
+#define OFDM_MCS_NONE           0xFFu
+
+/* 16-QAM and up: more than one level on an axis */
+static inline int ofdm_mcs_is_qam(uint8_t mcs)
+{
+    return mcs != OFDM_MCS_NONE && mcs >= 3u;
+}
+
+/* Tenths of a dB: above this SNR a bad frame is not put down to noise, so the retries that fight noise are left out.
+ * 64-QAM needs 18 to 25 dB where the others are long safe. */
+static inline int32_t ofdm_clean_snr_x10(uint8_t mcs)
+{
+    return mcs != OFDM_MCS_NONE && mcs >= 5u ? 300 : 190;
+}
 
 /* Fixed pre-allocated workspace inside ofdm_rx (zero per-packet malloc/free). */
 struct ofdm_rx {
@@ -76,9 +91,12 @@ struct ofdm_rx {
     int32_t  last_cfo_hz;
     int32_t  last_pre_shift_hz;
     int32_t  last_snr_db_x10;   /* post-equalization SNR estimate (tenths of dB) */
-    uint8_t  last_mcs;          /* last decoded HT-SIG MCS (1..4) */
-    uint8_t  last_htsig_mcs;    /* HT-SIG MCS decoded in current burst (0 if none) */
+    uint8_t  last_mcs;          /* last decoded HT-SIG MCS, OFDM_MCS_NONE before the first */
+    uint8_t  last_htsig_mcs;    /* HT-SIG MCS decoded in current burst (OFDM_MCS_NONE if none) */
     uint8_t  last_pa_compressed;/* 1 if interior burst kurtosis < 1.55 (PA saturation) */
+    size_t   frame_end_10m;     /* where the frame ends by its headers, in resampled samples; 0 if not known */
+    size_t   sync_hint;         /* first L-LTF symbol of the frame if already found, or 0 */
+    int      header_only;       /* stop after the headers */
     uint8_t  used_pa_postdist;  /* 1 if current burst ran through PA post-distorter */
     float    last_kurtosis;     /* measured 4th-moment kurtosis E[|z|^4]/E[|z|^2]^2 */
     int      hdd_budget_disabled;   /* Tier 1+: shed H_dd & redundant 3rd fallback */
@@ -93,6 +111,7 @@ struct ofdm_rx {
 
     /* Adaptive noise floor (mean per-sample I^2+Q^2 in int8 units, Q8 fixed-point) */
     uint32_t noise_q8;
+    uint32_t floor_min, floor_blocks; /* least power of a block, and the blocks seen, since the floor was last raised to it */
     int      noise_init;
     uint32_t sq_pwr_hist[4];
     int      sq_hist_pos;
@@ -133,7 +152,9 @@ struct ofdm_rx {
     int16_t sym_im[OFDM_MAX_DATA_SYMS][56];
     float   pil_th0[OFDM_MAX_DATA_SYMS];
     float   pil_th1[OFDM_MAX_DATA_SYMS];
+    float   pil_k[OFDM_MAX_DATA_SYMS];   /* the tone pil_th0 belongs to */
     float   pil_th0_sm[OFDM_MAX_DATA_SYMS];
+    int8_t  win_shift[OFDM_MAX_DATA_SYMS]; /* samples the FFT window of a symbol was moved to follow the sender's clock */
 
     /* Stage C -> D soft LLRs (signed 4-bit in [-7..+7]) */
     int8_t  llrs[OFDM_MAX_CODED_BITS];
@@ -146,23 +167,38 @@ struct ofdm_rx {
     uint8_t  psdu_bak[OFDM_MAX_PSDU_BYTES + 16];
 };
 
+/* Rates of the two codes; the numbers are those of ofdm_ldpc.h */
+typedef enum {
+    OFDM_RATE_12 = 0,
+    OFDM_RATE_23 = 1,
+    OFDM_RATE_34 = 2,
+    OFDM_RATE_56 = 3,
+} ofdm_code_rate_t;
+
 /* Shared read-only tables (ofdm_tables.c) */
 extern const int8_t  g_ofdm_lltf_freq[64];
 extern const int8_t  g_ofdm_htltf_freq[64];
 extern const int8_t  g_ofdm_pilot_pol[127];
 extern const int8_t  g_ofdm_ht_psi[4][4];
+extern const int8_t  g_ofdm_stbc_psi[2][4];
 extern const int8_t  g_ofdm_pilot_idx[4];
 extern const int8_t  g_ofdm_data_idx_48[48];
 extern const int8_t  g_ofdm_data_idx_52[52];
 void ofdm_tables_init(void);
+/* Channels of short echoes: row 0 is constant over the 56 HT tones (-28 first, no DC), rows 2d-1 and 2d add what a delay of
+ * d samples either way adds. Orthonormal. */
+#define OFDM_ECHO_BASIS 27u
+const float  (*ofdm_tbl_echo_basis(void))[56];
 const int8_t  *ofdm_tbl_lltf_td_re(void);
 const int8_t  *ofdm_tbl_lltf_td_im(void);
 const int16_t *ofdm_tbl_lltf_td_re_s16(void);
 const int16_t *ofdm_tbl_lltf_td_im_s16(void);
 const uint8_t *ofdm_tbl_deint_48(void);
 const uint8_t *ofdm_tbl_deint_96(void);
+const uint8_t *ofdm_tbl_deint_52(void);  /* positions of the real parts among 52 pairs */
 const uint8_t *ofdm_tbl_deint_104(void);
 const uint8_t *ofdm_tbl_deint_208(void);
+const uint16_t *ofdm_tbl_deint_312(void);
 const int16_t *ofdm_tbl_sin_q15(void);
 const int16_t *ofdm_tbl_cos_q15(void);
 const int16_t *ofdm_tbl_tw64_re(void);
@@ -216,5 +252,8 @@ int  ofdm_viterbi_decode_r34_ex(const int8_t *llrs, size_t n_coded_bits,
 float ofdm_atan2f(float y, float x);
 int  ofdm_descramble_and_pack(const uint8_t *info_bits, size_t psdu_len,
                               uint8_t *psdu_out, uint8_t *seed_out);
+
+/* The same for SERVICE and PSDU as bytes, first bit lowest */
+int  ofdm_descramble_packed(const uint8_t *in, size_t psdu_len, uint8_t *psdu_out, uint8_t *seed_out);
 
 #endif /* FALCON_OFDM_INTERNAL_H */

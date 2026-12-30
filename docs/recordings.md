@@ -8,7 +8,8 @@ You record a second of what the air unit sends, and the computer tells you
 You can record with a HackRF One, or later with the goggles themselves. Recording only listens.
 
 Tried with a HackRF One and one real air unit (RTL8812EU, 20 MHz, MCS 0 to 7, with and without LDPC, STBC and the short
-guard interval): the tool named each setting rightly. **Not tried yet with a recording of the goggles.**
+guard interval): the tool named each setting rightly, and the decoder read the packets on a computer. **Not tried yet: a
+recording made with the goggles.**
 
 You need this repository, [Python 3](https://www.python.org/downloads/) and numpy (`pip install numpy`). Run the
 commands in the folder of the repository. On Windows, if `python3` is not found, write `python`.
@@ -101,10 +102,8 @@ Spectrum: about 17.9 MHz wide
 What is in the air, by time (one line for each kind of packet):
     20 x 20 MHz, HT, MCS 2 (QPSK 3/4), LDPC, STBC, long guard interval, 1450 bytes; 25 dB above the noise
 
-RESULT: the goggles cannot receive the first line above, because
-  - LDPC is on:                            wifibroadcast cli -s .broadcast.ldpc 0
-  - STBC is on:                            wifibroadcast cli -s .broadcast.stbc 0
-Change it on the air unit, restart it, and record again.
+RESULT: The goggles can receive this kind of packet, with the channel width 20 in the mod.
+Whether the data in them are good, only the decoder shows: convert the recording and decode it.
 ```
 
 | Line | What to look for |
@@ -114,9 +113,10 @@ Change it on the air unit, restart it, and record again.
 | Centre | Up to 250 kHz is normal. If it is more, use `--offset-khz` in the next step |
 | Spectrum | About 18 MHz for a 20 MHz channel, 9 MHz for a 10 MHz one |
 | What is in the air | Packets of the air unit are `HT`. Lines with `legacy 802.11a` are mostly from routers and phones nearby |
-| RESULT | What the goggles can do with it, and the command for each setting that is in the way |
+| RESULT | What the goggles can do with it, and the command for each setting that is in the way. Only a 40 MHz channel, MCS 8 and above and a packet too long for its MCS are |
 
-The signal has to be at least about 6 dB above the noise to be read; 20 dB is comfortable.
+The signal has to be at least about 6 dB above the noise to be read, and more for a higher MCS: about 14 dB for MCS 4 and
+21 dB for MCS 7 without echoes ([table](../service/onboard/README.md#what-each-mode-needs)).
 
 ## 4. Convert it
 
@@ -138,7 +138,7 @@ This step needs Linux, or [WSL](https://learn.microsoft.com/windows/wsl/install)
 
 ```sh
 cc -std=gnu11 -O2 -Iservice/onboard \
-  service/onboard/ofdm_{tables,squelch,resample,fft_eq,viterbi,rx,bench_main}.c -lm -lpthread -o /tmp/ofdm_bench
+  service/onboard/ofdm_{tables,squelch,resample,fft_eq,viterbi,ldpc,rx,bench_main}.c -lm -lpthread -o /tmp/ofdm_bench
 ```
 
 Then:
@@ -156,7 +156,8 @@ Look at the line that begins with `PHY:`.
 | `bursts` | everything that looked like the start of a packet |
 | `sync_fail` | bursts that were not Wi-Fi, or too weak |
 | `htsig_ok` | packets of the air unit's kind whose header the decoder read and accepts |
-| `ht_stbc`, `ht_ldpc`, `ht_sgi` (line `OIPC:`) | packets with STBC, LDPC or a short guard interval |
+| `mcs0_meta` to `mcs7_meta` (line `META:`) | good packets of each MCS |
+| `ht_stbc`, `ht_ldpc`, `ht_sgi` (line `OIPC:`) | how many of them have STBC, LDPC or a short guard interval; all of these are decoded |
 
 `payload_bad` means nothing here: it compares with the artificial packets of our tests.
 

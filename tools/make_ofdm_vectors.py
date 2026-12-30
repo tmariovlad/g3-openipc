@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import struct
 import sys
 import time
@@ -32,10 +33,17 @@ RATE_10M = 10_000_000
 RESAMPLE_UP = 192
 RESAMPLE_DOWN = 125
 RESAMPLE_TAPS = 24
-# Match service/onboard/ofdm_types.h onboard burst capture limits.
-OFDM_MAX_PSDU_BYTES = 2048
-OFDM_MAX_BURST_10M = 18_000
-OFDM_MAX_BURST_RAW = 26_624
+
+
+def decoder_limit(name: str) -> int:
+    """A buffer size of the decoder, from its own source"""
+    text = (Path(__file__).resolve().parent.parent / "service" / "onboard" / "ofdm_types.h").read_text(encoding="utf-8")
+    return int(re.search(rf"^#define\s+{name}\s+(\d+)", text, re.M).group(1))
+
+
+OFDM_MAX_PSDU_BYTES = decoder_limit("OFDM_MAX_PSDU_BYTES")
+OFDM_MAX_BURST_10M = decoder_limit("OFDM_MAX_BURST_10M")
+OFDM_MAX_BURST_RAW = decoder_limit("OFDM_MAX_BURST_RAW")
 # 10 -> 15.36 MS/s interpolation source is Nyquist-limited at 5.00 MHz.
 # Keep a transition band below 5 MHz for image rejection in this direction.
 RESAMPLE_CUTOFF_HZ = 4_750_000.0

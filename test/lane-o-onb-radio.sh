@@ -22,7 +22,7 @@ build() { # output directory, extra flags
   # Without fortify: it turns poll() into a call that --wrap does not see.
   cc -std=gnu11 -Wall -Wextra -Werror -O2 -U_FORTIFY_SOURCE -D__ANDROID__ "$@" \
     -Itest/onboard/fake_android -Iinclude -Iservice/onboard \
-    service/onboard/ofdm_{tables,squelch,resample,fft_eq,viterbi,rx}.c \
+    service/onboard/ofdm_{tables,squelch,resample,fft_eq,viterbi,ldpc,rx}.c \
     service/onboard/{iq_cap_safety,iq_cap_radio,radio_guard,transport_sparrow2_sdr}.c \
     service/oipc_onboard_fwd.c service/oipc_onboard.c service/oipc_wire.c \
     test/onboard/fake_radio.c "${WRAP[@]}" -lm -lpthread -o "$dir/mods/openipc/bin/oipc_onboard"

@@ -12,7 +12,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 cc -std=gnu11 -Wall -Wextra -Werror -O2 -I"$ONB" \
-  "$ONB"/ofdm_{tables,squelch,resample,fft_eq,viterbi,rx,bench_main}.c \
+  "$ONB"/ofdm_{tables,squelch,resample,fft_eq,viterbi,ldpc,rx,bench_main}.c \
   -lm -lpthread -o "$work/onboard_ofdm_bench"
 
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1

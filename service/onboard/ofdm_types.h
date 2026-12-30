@@ -3,10 +3,9 @@
  *
  * Targets 4x ARM Cortex-A55 @ 1.20 GHz (ARMv8.2-A: asimddp SDOT + asimdrdm SQRDMLAH)
  * with clean portable C11 fallbacks on x86_64 hosts. Supports:
- *   - Half-clocked 10 MHz 802.11n HT-MF MCS1 (52 data tones, QPSK 1/2, 72 us preamble, 6.50 Mbps)
- *   - Half-clocked 10 MHz 802.11n HT-MF MCS2 (52 data tones, QPSK 3/4, 72 us preamble, 9.75 Mbps)
- *   - Half-clocked 10 MHz 802.11n HT-MF MCS3 (52 data tones, 16-QAM 1/2, 72 us preamble, 13.0 Mbps)
- *   - Half-clocked 10 MHz 802.11n HT-MF MCS4 (52 data tones, 16-QAM 3/4, 72 us preamble, 19.5 Mbps)
+ *   - Half-clocked 10 MHz 802.11n HT-MF with one spatial stream, MCS 0 to 7 (52 data tones, 3.25 to 32.5 Mbps with the long
+ *     guard interval), BCC or LDPC, with or without STBC, long or short guard interval, PSDUs up to 4096 bytes
+ *   - The same at 20 MHz, sampled at twice the rate: the samples are the same
  *   - Legacy 10 MHz 802.11a QPSK 3/4 (48 data tones, QPSK 3/4, 40 us preamble, 9.00 Mbps)
  * Diversity mode (OFDM_ANT_AUTO / fixed pair on IQ8X4) decodes the primary antenna first and
  * on FCS failure retries with noise-weighted coherent per-subcarrier MRC across both antennas.
@@ -23,18 +22,18 @@
 extern "C" {
 #endif
 
-#define OFDM_SAMPLE_RATE_IN     15360000u
+#define OFDM_SAMPLE_RATE_IN     15360000u /* of a 10 MHz channel; all constants of the decoder belong to it */
 #define OFDM_SAMPLE_RATE_10M    10000000u
 
 #define OFDM_ANT_BEST           (-1)   /* highest-AC-energy antenna, locked per burst */
 #define OFDM_ANT_AUTO           (-2)   /* lock-scored top-2 pair, retry-only coherent 2-ant MRC */
 
-#define OFDM_MAX_BURST_RAW      26624u  /* ~1.73 ms @ 15.36 MS/s (> 1500 B HT/11a frame) */
-#define OFDM_MAX_BURST_10M      18000u  /* ~1.80 ms @ 10.00 MS/s */
+#define OFDM_MAX_BURST_RAW      163840u /* 10.7 ms @ 15.36 MS/s: 4096 bytes at MCS 0 need 10.2 ms and the noise before and after it */
+#define OFDM_MAX_BURST_10M      106752u /* the same time @ 10.00 MS/s */
 #define OFDM_PREROLL_RAW        160u    /* ~10.4 us pre-trigger margin */
-#define OFDM_MAX_PSDU_BYTES     2048u
-#define OFDM_MAX_CODED_BITS     34000u
-#define OFDM_MAX_INFO_BITS      18000u
+#define OFDM_MAX_PSDU_BYTES     4096u   /* wfb-ng packets end at 4045 bytes and the checksum */
+#define OFDM_MAX_CODED_BITS     66560u  /* 4096 bytes at rate 1/2 and the padding of two symbols */
+#define OFDM_MAX_INFO_BITS      33536u
 
 /* 802.11a L-SIG 4-bit RATE for QPSK 3/4 (9 Mbps at 10 MHz, 18 Mbps at 20 MHz); legacy 10 MHz demod accepts this only. */
 #define OFDM_LSIG_RATE_QPSK_34  0x0Eu
@@ -62,6 +61,8 @@ typedef struct {
     int32_t        snr_db_x10;    /* rough SNR estimate in tenths of dB */
 } ofdm_pkt_meta_t;
 
+/* Called once for each frame with a good checksum, in the order they were on the air, on the thread that called the decoder;
+ * a burst can hold several. psdu and meta are valid only during the call. */
 typedef void (*ofdm_mpdu_cb)(const uint8_t *psdu, size_t len,
                              const ofdm_pkt_meta_t *meta, void *user);
 typedef void (*ofdm_burst2_cb)(const int8_t *i1, const int8_t *q1,
@@ -82,6 +83,10 @@ typedef struct {
     ofdm_mpdu_cb    on_mpdu;
     void           *user;
     ofdm_ant_shared_t *ant_shared; /* optional OFDM_ANT_AUTO lock-score table */
+    int           (*load_tier)(void *user); /* optional: the tier for ofdm_rx_set_retry_tier, asked before each further
+                                             * frame of a burst */
+    uint32_t        sample_rate;  /* of the input, 0 = OFDM_SAMPLE_RATE_IN. A 20 MHz channel at 30720000 has the same samples
+                                   * and is decoded alike; this only makes the frequency in cfo_hz the real one */
 } ofdm_cfg_t;
 
 typedef struct {
@@ -93,7 +98,9 @@ typedef struct {
     uint64_t lsig_fail;
     uint64_t htsig_ok;
     uint64_t htsig_fail;
-    uint64_t ht_stbc, ht_ldpc, ht_sgi; /* frames refused because they are sent in a way this receiver cannot decode */
+    uint64_t ht_stbc, ht_ldpc, ht_sgi; /* frames sent that way */
+    uint64_t ht_wide;       /* refused: 40 MHz, of which the radio delivers at most 33 */
+    uint64_t ht_streams;    /* refused: more than one spatial stream, or extension streams */
     uint64_t pkts_ht10;
     uint64_t pkts_11a10;
     uint64_t pkts_decoded;
