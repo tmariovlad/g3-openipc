@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -24,6 +25,7 @@
 #define BOOT_ID       "/proc/sys/kernel/random/boot_id"
 #define POLL_MS       100
 #define RESTORE_TRIES 2
+#define GONE_MS       1000 /* a killed process ends within this time, or hangs in the kernel */
 
 static int64_t mono_ms(void)
 {
@@ -206,21 +208,21 @@ static void wait_for_end(int fd, const oipc_radio_ops *ops, pid_t receiver)
             break;
         }
     }
-    /* It may be in the middle of a load, and two must not work on the radio. */
+    /* It may be in the middle of a load, and two must not work on the radio: not before it is gone. */
     if (getppid() == receiver) (void)kill(receiver, SIGKILL);
+    for (const int64_t end = mono_ms() + GONE_MS; getppid() == receiver && mono_ms() < end;) usleep(1000);
 }
 
-static void guardian(int fd, const oipc_radio_ops *ops, pid_t receiver, const char *marker)
+static int restore(const oipc_radio_ops *ops, const char *marker)
 {
-    wait_for_end(fd, ops, receiver);
     for (int i = 0; i < RESTORE_TRIES; i++) {
         if (ops->put_back(ops->ctx, i) == 0 && ops->is_back(ops->ctx)) {
             (void)unlink(marker);
-            _exit(0);
+            return 0;
         }
         fprintf(stderr, "radio: DJI's firmware did not come back (%d of %d)\n", i + 1, RESTORE_TRIES);
     }
-    _exit(1);
+    return -1;
 }
 
 static int write_marker(const char *path)
@@ -277,7 +279,8 @@ int oipc_radio_begin(oipc_radio *r, const char *analog_dir, int analog_fd, const
         signal(SIGPIPE, SIG_IGN);
         sigprocmask(SIG_SETMASK, &old, NULL);
         close(p[1]);
-        guardian(p[0], ops, receiver, r->marker);
+        wait_for_end(p[0], ops, receiver);
+        _exit(restore(ops, r->marker) == 0 ? 0 : 1);
     }
     sigprocmask(SIG_SETMASK, &old, NULL);
     close(p[0]);
@@ -289,6 +292,7 @@ int oipc_radio_begin(oipc_radio *r, const char *analog_dir, int analog_fd, const
     }
     r->pipe_fd = p[1];
     r->guardian = pid;
+    r->ops = ops;
     return 0;
 }
 
@@ -298,8 +302,31 @@ int oipc_radio_alive(oipc_radio *r)
     return write(r->pipe_fd, "", 1) == 1 || errno == EAGAIN ? 0 : -1;
 }
 
+int oipc_radio_guarded(const oipc_radio *r)
+{
+    /* The guardian has the only reading end. */
+    struct pollfd p = { .fd = r->pipe_fd };
+    return r->pipe_fd >= 0 && poll(&p, 1, 0) >= 0 && !(p.revents & (POLLERR | POLLHUP | POLLNVAL)) ? 0 : -1;
+}
+
+/* A closed pipe alone does not say that it cannot reset the radio any more: only its exit status does. */
+static int guardian_dead(pid_t guardian)
+{
+    (void)kill(guardian, SIGKILL);
+    for (const int64_t end = mono_ms() + GONE_MS;;) {
+        const pid_t got = waitpid(guardian, NULL, WNOHANG);
+        if (got == guardian || (got < 0 && errno == ECHILD)) return 1;
+        if (mono_ms() >= end) return 0;
+        usleep(1000);
+    }
+}
+
 void oipc_radio_end(oipc_radio *r)
 {
+    if (r->pipe_fd >= 0 && oipc_radio_guarded(r) != 0) {
+        fprintf(stderr, "radio: the guardian is gone, putting DJI's firmware back without it\n");
+        if (guardian_dead(r->guardian)) (void)restore(r->ops, r->marker);
+    }
     /* The guardian has copies of the locks, so they stay taken until it ends. */
     close_fd(&r->pipe_fd);
     close_fd(&r->analog_fd);

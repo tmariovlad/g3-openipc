@@ -77,7 +77,8 @@ commit `6511e516c225375950d3e0d9d5ceb6f2df4fd497`
   the bench (matches `tools/onboard_ofdm_forensics.py --synth`).
 - Radio ownership and safety are ours now (`radio_guard.c`, tested by
   `test/lane-o-onb-guard.sh`; none of it has run on goggles):
-  - Only the guardian process puts DJI's firmware back, and it keeps the locks
+  - The guardian process puts DJI's firmware back (the receiver does it only when
+    the guardian itself was killed, and only once that is certainly dead), and keeps the locks
     until that firmware answers. A receiver started meanwhile waits. In Falcon's
     version the guardian gave up the lock first, so a channel change could load
     the radio in the middle of a restore.

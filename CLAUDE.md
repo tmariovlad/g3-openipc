@@ -60,8 +60,8 @@ oipc_onboard  (service/onboard/)    --+    wrxfwd_t     decrypt,    RTP         
   libraries at run time. Host tests replace them through `test/oipc_video_hal_fake.c`, so the vendor ABI is untested.
 - **`service/onboard/`** is an OFDM receiver for 10 and 20 MHz, copied from Tinkerglass-Mod-Falcon. Its capture code has safety
   guards (armed check, locks, temperature watchdog, a guardian process that restores the stock radio), decided in
-  `radio_guard.c` and tested by `lane-o-onb-guard.sh`. Do not remove or bypass them. The radio is restored only by the
-  guardian: never add a second place that resets it. It needs the Analog mod installed and on (radio hook
+  `radio_guard.c` and tested by `lane-o-onb-guard.sh`. Do not remove or bypass them. The radio is restored by the
+  guardian, or by `oipc_radio_end()` once the guardian is certainly dead: never add another place that resets it. It needs the Analog mod installed and on (radio hook
   at 10 MHz, armed state). At 20 MHz it loads our own `openipc_radio_hook.bin` and checks its answer to a ping, and for
   four antennas `openipc_radio_cp.bin` for the radio's second core (`iqcap_load_second()`: the word that starts it is written
   last). If that program or its stream fails, one antenna goes on, with one line in the log; a firmware word that

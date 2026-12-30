@@ -28,7 +28,18 @@
     } while (0)
 
 static char g_dir[200], g_run_root[256], g_run[256], g_analog[256], g_soc[256], g_log[256];
-static int g_put_back_ms, g_fail_put_back, g_fail_back;
+static int g_put_back_ms, g_fail_put_back, g_fail_back, g_slow_kill_ms;
+static pid_t g_receiver;
+
+/* A killed process that is inside a system call ends only after it. */
+int __real_kill(pid_t pid, int sig);
+int __wrap_kill(pid_t pid, int sig)
+{
+    if (g_slow_kill_ms == 0 || sig != SIGKILL) return __real_kill(pid, sig);
+    if (fork() != 0) return 0;
+    usleep((useconds_t)g_slow_kill_ms * 1000u);
+    _exit(__real_kill(pid, sig));
+}
 
 static void put(const char *dir, const char *name, const char *text)
 {
@@ -78,7 +89,7 @@ static int put_back(void *ctx, int attempt)
 {
     (void)ctx;
     (void)attempt;
-    event("restore begins");
+    event(g_receiver && getppid() == g_receiver ? "restore beside the receiver" : "restore begins");
     usleep((useconds_t)g_put_back_ms * 1000u);
     if (g_fail_put_back > 0) {
         g_fail_put_back--;
@@ -129,7 +140,8 @@ static void fresh(void)
     gone(g_analog, "radio");
     gone(g_analog, "flying");
     g_put_back_ms = 50;
-    g_fail_put_back = g_fail_back = 0;
+    g_fail_put_back = g_fail_back = g_slow_kill_ms = 0;
+    g_receiver = 0;
     g_ops.load_ms = g_ops.alive_ms = 0;
 }
 
@@ -404,6 +416,95 @@ static void test_guardian_killed(void)
     CHECK(there(g_analog, "radio"));
 }
 
+/* The guardian alone was killed: the receiver sees it, puts the radio back itself and keeps the locks until then. */
+static void test_end_without_guardian(void)
+{
+    int st;
+    for (int fails = 0; fails < 2; fails++) {
+        fresh();
+        g_put_back_ms = 400;
+        g_fail_put_back = fails;
+        int p[2];
+        CHECK(pipe(p) == 0);
+        const pid_t a = fork();
+        if (a == 0) {
+            oipc_radio r;
+            char err[200];
+            signal(SIGPIPE, SIG_IGN);
+            oipc_radio_init(&r);
+            CHECK(oipc_radio_claim(&r, g_run, g_run_root, 1000, NULL, err, sizeof err) == 0);
+            CHECK(oipc_radio_guarded(&r) != 0);
+            CHECK(oipc_radio_begin(&r, g_analog, analog_lock(), &g_ops, err, sizeof err) == 0);
+            CHECK(oipc_radio_guarded(&r) == 0);
+            event("load");
+            CHECK(kill(r.guardian, SIGKILL) == 0);
+            for (int i = 0; i < 200 && oipc_radio_guarded(&r) == 0; i++) usleep(5000);
+            CHECK(oipc_radio_guarded(&r) != 0);
+            CHECK(write(p[1], "r", 1) == 1);
+            oipc_radio_end(&r);
+            CHECK(waitpid(r.guardian, NULL, WNOHANG) < 0);  /* it was dead before the radio was touched */
+            _exit(0);
+        }
+        char c;
+        CHECK(read(p[0], &c, 1) == 1);
+        close(p[0]);
+        close(p[1]);
+        const pid_t b = receiver(END);
+        CHECK(waitpid(a, &st, 0) == a && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        CHECK(waitpid(b, &st, 0) == b && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        CHECK(wait_free(5000));
+        CHECK(strcmp(events(), fails ? "load\nrestore begins\nrestore failed\nrestore begins\nrestore ends\nload\n"
+                                       "restore begins\nrestore failed\nrestore begins\nrestore ends\n"
+                                     : "load\nrestore begins\nrestore ends\nload\nrestore begins\nrestore ends\n") == 0);
+        CHECK(!there(g_analog, "radio"));
+    }
+}
+
+/* Asking whether the guardian lives is no sign of life: a load that takes too long still ends. */
+static void test_guarded_is_no_sign_of_life(void)
+{
+    int st;
+    fresh();
+    g_ops.load_ms = 400;
+    const pid_t a = fork();
+    if (a == 0) {
+        oipc_radio r;
+        char err[200];
+        oipc_radio_init(&r);
+        CHECK(oipc_radio_claim(&r, g_run, g_run_root, 1000, NULL, err, sizeof err) == 0);
+        CHECK(oipc_radio_begin(&r, g_analog, analog_lock(), &g_ops, err, sizeof err) == 0);
+        for (int i = 0; i < 250; i++) {
+            CHECK(oipc_radio_guarded(&r) == 0);
+            usleep(20000);
+        }
+        _exit(0);
+    }
+    CHECK(waitpid(a, &st, 0) == a && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL);
+    CHECK(wait_free(5000));
+}
+
+/* The guardian kills a receiver that hangs, and touches the radio only once it is gone. */
+static void test_receiver_ends_late(void)
+{
+    int st;
+    fresh();
+    g_ops.load_ms = 200;
+    g_slow_kill_ms = 300;
+    const pid_t a = fork();
+    if (a == 0) {
+        oipc_radio r;
+        char err[200];
+        g_receiver = getpid();
+        oipc_radio_init(&r);
+        CHECK(oipc_radio_claim(&r, g_run, g_run_root, 1000, NULL, err, sizeof err) == 0);
+        CHECK(oipc_radio_begin(&r, g_analog, analog_lock(), &g_ops, err, sizeof err) == 0);
+        for (;;) pause();
+    }
+    CHECK(waitpid(a, &st, 0) == a && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL);
+    CHECK(wait_free(5000));
+    CHECK(strcmp(events(), "restore begins\nrestore ends\n") == 0);
+}
+
 static volatile sig_atomic_t g_stop;
 static void on_term(int sig) { (void)sig; g_stop = 1; }
 
@@ -452,6 +553,9 @@ int main(void)
     test_hang();
     test_guardian_told_to_stop();
     test_guardian_killed();
+    test_end_without_guardian();
+    test_guarded_is_no_sign_of_life();
+    test_receiver_ends_late();
     char cmd[300];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", g_dir);
     CHECK(system(cmd) == 0);

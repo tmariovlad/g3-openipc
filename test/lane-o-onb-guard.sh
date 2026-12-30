@@ -9,14 +9,14 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
-  -Iservice/onboard service/onboard/radio_guard.c test/onboard/test_radio_guard.c -o "$work/guard"
+  -Iservice/onboard service/onboard/radio_guard.c test/onboard/test_radio_guard.c -Wl,--wrap=kill -o "$work/guard"
 "$work/guard"
 
 # The real session changes the channel while a restore takes 3 s: the next receiver must not load before its end.
 cc -std=c11 -Wall -Wextra -Werror -D_GNU_SOURCE -Iinclude \
   service/oipc_session.c service/oipc_settings.c service/oipc_wire.c -o "$work/session"
 cc -std=gnu11 -Wall -Wextra -Werror -O1 -Iservice/onboard \
-  service/onboard/radio_guard.c test/onboard/test_radio_guard.c -o "$work/onboard"
+  service/onboard/radio_guard.c test/onboard/test_radio_guard.c -Wl,--wrap=kill -o "$work/onboard"
 printf '#!/bin/sh\nexec sleep 60\n' > "$work/idle"
 chmod +x "$work/idle"
 mkdir -p "$work/root/openipc" "$work/data" "$work/analog"

@@ -3,11 +3,13 @@
  *
  * One process at a time has the radio. It holds two locks: ours (radio.lock in the mod's run directory) and the Analog
  * mod's service.lock. Before the radio is touched a second process is started, the guardian. It has the same locks and
- * is the only one that puts DJI's firmware back, whatever ended the first process: a normal stop, a crash, SIGKILL or a
+ * is the one that puts DJI's firmware back, whatever ended the first process: a normal stop, a crash, SIGKILL or a
  * hang. The locks are free only after that, so the next receiver cannot load the radio in the middle of a restore.
+ * If the guardian itself was killed, the first process does it, with the locks still taken, once the guardian is
+ * certainly dead: never both at the same time.
  *
  * The file "radio" in the Analog mod's directory (this boot's id) says that the radio is not DJI's. It goes away only
- * when DJI's firmware answered again. If the guardian is killed too, Analog's part in DJI's UI sees the file without a
+ * when DJI's firmware answered again. If both processes are killed, Analog's part in DJI's UI sees the file without a
  * lock and does the restore.
  *
  * Nothing here touches hardware: what does is passed in, so all of it runs in the host tests.
@@ -77,6 +79,7 @@ typedef struct {
 typedef struct {
     int own_fd, analog_fd, pipe_fd;
     pid_t guardian;
+    const oipc_radio_ops *ops;
     char marker[512];
 } oipc_radio;
 
@@ -88,10 +91,12 @@ int oipc_radio_claim(oipc_radio *r, const char *run_dir, const char *run_root, i
 /* Before the radio is touched and before any thread is started. Takes over analog_fd (Analog's lock). */
 int oipc_radio_begin(oipc_radio *r, const char *analog_dir, int analog_fd, const oipc_radio_ops *ops, char *err,
                      size_t errlen);
-/* 0, or -1 when the guardian is gone: nobody would put the radio back, so stop. The caller ignores SIGPIPE. */
+/* 0, or -1 when the guardian is gone: then stop. The caller ignores SIGPIPE. */
 int oipc_radio_alive(oipc_radio *r);
-/* The radio goes back to DJI. Returns at once: the guardian does it and then frees the locks. Without a guardian (the
- * radio was not touched) only the locks are freed. */
+/* The same question without a sign of life: the time limit stays the one of the load. */
+int oipc_radio_guarded(const oipc_radio *r);
+/* The radio goes back to DJI. Returns at once: the guardian does it and then frees the locks. If the guardian is gone,
+ * this process does it before it returns. Without a guardian (the radio was not touched) only the locks are freed. */
 void oipc_radio_end(oipc_radio *r);
 
 #endif
