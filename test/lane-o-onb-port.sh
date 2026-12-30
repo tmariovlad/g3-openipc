@@ -126,7 +126,8 @@ build onboard_ofdm_bench_san "${OFDM_SRCS[@]}" "$ONB/ofdm_bench_main.c" & b2=$!
 build onboard_transport_sparrow2_tests "${OFDM_SRCS[@]}" "$ONB/iq_cap_safety.c" \
   "$ONB/transport_sparrow2_sdr.c" "$ROOT/test/onboard/test_transport_sparrow2.c" & b3=$!
 build onboard_ofdm_tests "${OFDM_SRCS[@]}" "$ROOT/test/onboard/test_ofdm.c" & b4=$!
-wait $b1; wait $b2; wait $b3; wait $b4
+build onboard_transport_tests "${OFDM_SRCS[@]}" "$ONB/iq_cap_safety.c" "$ROOT/test/oipc_onboard_transport_test.c" & b5=$!
+wait $b1; wait $b2; wait $b3; wait $b4; wait $b5
 
 need pair.iq
 python3 - "$work/build/pair.iq" "$work/build/pair.map.json" "$work/build/pair_trunc.iq" <<'PY'
@@ -155,6 +156,7 @@ PY
 need unit_ht10.iq unit_mrc.iq pair_bad.iq mcs1.iq mcs2.iq mcs3.iq mcs4.iq ht10.iq 11a10.iq mcs3_corrupt.iq \
   cfo.iq noisy.iq flag_wide.iq flag_streams.iq flag_few.iq
 "$work/onboard_iq_cap_tests"
+"$work/onboard_transport_tests"
 OIPC_ONBOARD_SYNTH_HT10="$work/build/unit_ht10.iq" OIPC_ONBOARD_SYNTH_MRC="$work/build/unit_mrc.iq" \
   OIPC_ONBOARD_SYNTH_FCS_GOOD="$work/build/pair.iq" OIPC_ONBOARD_SYNTH_FCS_BAD="$work/build/pair_bad.iq" \
   "$work/onboard_ofdm_tests"

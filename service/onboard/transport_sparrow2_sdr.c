@@ -359,6 +359,13 @@ static void sp2_emit_locked(sp2_ctx_t *s, sp2_reorder_slot_t *rs)
     rs->ready = 0;
 }
 
+/* The next burst is the one all wait for now, and gets the whole hold time: it may have begun only a moment ago. */
+static void sp2_next_head_locked(sp2_ctx_t *s)
+{
+    s->o_next_seq++;
+    s->reorder_wait_since_ns = 0;
+}
+
 static void sp2_reorder_flush_locked(sp2_ctx_t *s, uint64_t now_ns)
 {
     for (;;) {
@@ -366,7 +373,7 @@ static void sp2_reorder_flush_locked(sp2_ctx_t *s, uint64_t now_ns)
             sp2_reorder_slot_t *rs = &s->reorder[s->o_next_seq % SP2_REORDER_SLOTS];
             if (!rs->ready || rs->seq != s->o_next_seq) break;
             sp2_emit_locked(s, rs);
-            s->o_next_seq++;
+            sp2_next_head_locked(s);
         }
 
         int have_wait = 0;
@@ -437,7 +444,7 @@ static void sp2_seq_complete(sp2_ctx_t *s, uint64_t seq, uint64_t enq_ns, const 
             sp2_emit_locked(s, old);
         }
         old->ready = 0;
-        s->o_next_seq++;
+        sp2_next_head_locked(s);
         sp2_reorder_flush_locked(s, now_ns);
     }
     if (seq < s->o_next_seq) {
