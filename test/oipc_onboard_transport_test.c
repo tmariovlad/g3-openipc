@@ -123,11 +123,43 @@ static void test_full_window(void)
     sp2_free_ctx(s);
 }
 
+/* What the log says after n more frames of a kind that cannot be received: the number of lines */
+static int lines_after(sp2_ctx_t *s, int kind, uint64_t n)
+{
+    FILE *const err = stderr, *const log = tmpfile();
+    uint64_t add[SP2_REFUSALS] = {0};
+    int lines = 0;
+    if (!log) exit(2);
+    add[kind] = n;
+    stderr = log;
+    sp2_report_refused(s, add);
+    stderr = err;
+    rewind(log);
+    for (int c; (c = fgetc(log)) != EOF;) lines += c == '\n';
+    fclose(log);
+    return lines;
+}
+
+/* A neighbour's frames of one kind must not silence the word about the air unit's of another. */
+static void test_refused_kinds(void)
+{
+    sp2_ctx_t *s = begin();
+    check(lines_after(s, 0, 7) == 0 && lines_after(s, 0, 1) == 1, "eight refused frames are not named");
+    check(lines_after(s, 0, 100) == 0, "the same kind of frame is named again");
+    check(lines_after(s, 1, 8) == 1, "a second kind of refused frame is not named");
+    sp2_free_ctx(s);
+    s = begin();
+    s->fcs_ok = 100;
+    check(lines_after(s, 0, 99) == 0 && lines_after(s, 0, 1) == 1, "fewer refused frames than good ones are named");
+    sp2_free_ctx(s);
+}
+
 int main(void)
 {
     test_slow_bursts_in_turn();
     test_lost_burst();
     test_full_window();
+    test_refused_kinds();
     if (!g_failed) printf("OK: onboard transport\n");
     return g_failed;
 }

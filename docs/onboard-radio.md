@@ -294,8 +294,10 @@ The decoder takes **HT mixed format (HT-MF) with MCS 0–7** and **legacy 802.11
 
 - **40 MHz**: the goggles' radio delivers less than that. Counted in `ht_wide`.
 - **MCS 8 and above** (two spatial streams), and extension streams. Counted in `ht_streams`.
+- **Aggregates (A-MPDU)**: several packets in one frame. wfb-ng does not send them; a neighbour's would cost every retry
+  and look like a bad link. Counted in `ht_aggregate`.
 
-When there are several of these, `oipc_onboard` writes to its log which setting of the air unit is the reason.
+When there are several of these, `oipc_onboard` writes to its log what they are, once for each kind, and which setting is the reason if they are the air unit's. They may be a neighbour's.
 
 **HT mixed (HT-MF)** detection uses **L-SIG**, then **HT-SIG** (Q-BPSK on HT-SIG1 vs legacy BPSK):
 

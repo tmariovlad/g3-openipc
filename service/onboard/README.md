@@ -30,9 +30,10 @@ commit `6511e516c225375950d3e0d9d5ceb6f2df4fd497`
   path is not exercised by host tests.
 - **Delivery limits:** not every decoded frame reaches `read()` or the callback.
   HT frames of 40 MHz or with more than one spatial stream (MCS 8 and above) cannot
-  be received: the decoder counts them (`ht_wide`, `ht_streams`), and the transport
-  names the reason once on stderr when there are several and more of them than good
-  frames. Legacy 802.11a 10 MHz is demodulated only as 48-tone QPSK 3/4 (L-SIG
+  be received, and aggregates (A-MPDU) are refused, for wfb-ng does not send them: the
+  decoder counts them (`ht_wide`, `ht_streams`, `ht_aggregate`), and the transport
+  names each kind once on stderr when there are several and more of them than good
+  frames. They may come from any station on the channel. Legacy 802.11a 10 MHz is demodulated only as 48-tone QPSK 3/4 (L-SIG
   rate `0x0E`, 9 Mbps at 10 MHz; the same rate code is 18 Mbps at 20 MHz);
   other legacy L-SIG rates are rejected before data
   demodulation (BPSK, QPSK 1/2, 16-QAM, and 64-QAM will not deliver). On the

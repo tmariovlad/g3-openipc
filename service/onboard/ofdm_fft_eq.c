@@ -602,6 +602,11 @@ static int parse_htsig(ofdm_rx_t *rx, const uint8_t bits[48], data_mode_t *md)
     if (wide) rx->stats.ht_wide++;
     else if (mcs > 7u || stbc > 1u || extension_streams) rx->stats.ht_streams++;
     if (wide || mcs > 7u || stbc > 1u || extension_streams) return -1;
+    /* Never from wfb-ng. The checksum is not at the end of such a frame, so it would cost every retry and look like a bad link. */
+    if (bits[27] & 1u) {
+        rx->stats.ht_aggregate++;
+        return -1;
+    }
     rx->stats.ht_stbc += stbc != 0u;
     rx->stats.ht_ldpc += ldpc;
     rx->stats.ht_sgi += sgi;

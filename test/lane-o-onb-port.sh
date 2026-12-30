@@ -110,7 +110,7 @@ synth mcs3_corrupt.iq --phy ht10 --mcs 3 --snr 28 "${COMMON[@]}" --max-packets 8
   --bad-fcs-indexes "$(seq -s, 2 5 79)"
 synth cfo.iq --phy ht10 --mcs 2 --snr 24 --cfo-ppm -94.865 --multipath 0.05 --duty 0.68 --max-packets 30 --seed 44
 synth noisy.iq --phy ht10 --mcs 2 --snr 10 --cfo-ppm 8 --multipath 0.05 --duty 0.68 --max-packets 60 --seed 55
-for flag in wide streams; do
+for flag in wide streams aggregate; do
   synth "flag_$flag.iq" --phy ht10 --mcs 2 --snr 26 --cfo-ppm 8 --multipath 0.08 --duty 0.70 \
     --max-packets 12 --seed 61 --ht-flags "$flag"
 done
@@ -154,7 +154,7 @@ PY
 
 # These two watch the time they take, so they run before the decoders load the machine.
 need unit_ht10.iq unit_mrc.iq pair_bad.iq mcs1.iq mcs2.iq mcs3.iq mcs4.iq ht10.iq 11a10.iq mcs3_corrupt.iq \
-  cfo.iq noisy.iq flag_wide.iq flag_streams.iq flag_few.iq
+  cfo.iq noisy.iq flag_wide.iq flag_streams.iq flag_aggregate.iq flag_few.iq
 "$work/onboard_iq_cap_tests"
 "$work/onboard_transport_tests"
 OIPC_ONBOARD_SYNTH_HT10="$work/build/unit_ht10.iq" OIPC_ONBOARD_SYNTH_MRC="$work/build/unit_mrc.iq" \
@@ -165,10 +165,11 @@ said_of() { # file, how the message goes on
   local said
   said="$(OIPC_ONBOARD_TRANSPORT_NONE=1 OIPC_ONBOARD_TRANSPORT_IQ="$work/build/$1" \
     "$work/onboard_transport_sparrow2_tests" 2>&1)" || { echo "$said" >&2; return 1; }
-  grep -c "the air unit transmits $2" <<<"$said" || true
+  grep -c "a station on this channel transmits $2" <<<"$said" || true
 }
 n="$(said_of flag_wide.iq "in a 40 MHz channel")"; require_eq "$n" 1 "40 MHz named once in the log"
 n="$(said_of flag_streams.iq "two streams")"; require_eq "$n" 1 "two streams named once in the log"
+n="$(said_of flag_aggregate.iq "aggregates")"; require_eq "$n" 1 "aggregates named once in the log"
 n="$(said_of flag_few.iq "")"; require_eq "$n" 0 "a few frames are no reason to name a setting"
 
 decode() { "$work/onboard_ofdm_bench_san" "$work/build/$1" --phy auto --ant "$2" --threads 1; }
@@ -215,7 +216,7 @@ case_flag() {
   local flag="$1" out other n
   out="$(decode "flag_$flag.iq" best)"
   echo "$out"
-  for other in wide streams ldpc stbc sgi; do
+  for other in wide streams aggregate ldpc stbc sgi; do
     n="$(kv_get_num "$out" "ht_$other")"
     if [ "$other" = "$flag" ]; then
       require_eq "$n" 12 "$flag frames counted"
@@ -274,7 +275,7 @@ for ant in best auto; do
 done
 start case_cfo
 start case_noisy
-for flag in wide streams; do start case_flag "$flag"; done
+for flag in wide streams aggregate; do start case_flag "$flag"; done
 start case_pair_bad
 start case_pair_trunc
 start case_mcs3_corrupt
