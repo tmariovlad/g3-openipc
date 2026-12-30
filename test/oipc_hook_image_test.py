@@ -53,6 +53,13 @@ def second(img):
     at, room = (int(x, 0) for x in part("CP_ITCM"))
     assert at == define(fw, "G3_CP_HOOK_AT") and define(fw, "G3_CP_HOOK_LOAD") == 0x70000000 + at, "the second core's program lies elsewhere"
     assert img["max"] == room == define(fw, "G3_CP_HOOK_ROOM"), "the most bytes: mod.json, cp_hook.ld and g3_fw.h"
+    safety = "service/onboard/iq_cap_safety.h"
+    for ours, theirs in (("IQCAP_CP_HOOK_LOAD", "G3_CP_HOOK_LOAD"), ("IQCAP_CP_HOOK_MAX_BYTES", "G3_CP_HOOK_ROOM"),
+                         ("IQCAP_CP_CTRL", "G3_CP_CTRL"), ("IQCAP_CP_IDLE_PATCH_GLOB", "G3_CP_IDLE_AT"),
+                         ("IQCAP_CP_IDLE_OURS", "G3_CP_IDLE_OURS")):
+        assert define(safety, ours) == define(fw, theirs), f"the loader's {ours} is not {theirs}"
+    stock = re.search(r"IQCAP_CP_IDLE_ORIG_WORD\s+\(\((0x\w+?)u << 16\) \| (0x\w+?)u\)", read(safety))
+    assert int(stock[1], 0) << 16 | int(stock[2], 0) == define(fw, "G3_CP_IDLE_STOCK"), "the loader's idle word is not DJI's"
     data = define(fw, "G3_CP_DATA")
     assert part("CP_RAM") == (f"0x{data:08x}", "4K") and data + 4096 == define(fw, "G3_CP_CTRL"), "its data and the page after it"
     # the word that takes the place of the idle loop: b.w, forwards by less than 4 MiB
@@ -60,7 +67,7 @@ def second(img):
     first, last = word & 0xFFFF, word >> 16
     assert first >> 10 == 0x3C and last >> 11 == 0x17 and idle + 4 + ((first & 0x3FF) << 12 | (last & 0x7FF) << 1) == at, "the jump leads elsewhere"
     assert re.search(r"ENTRY\(cp_hook_idle\)", ld), "entry"
-    return img["src"], at, room, 512, COMBINING
+    return img["src"], at, room, define(safety, "IQCAP_CP_HOOK_MIN_BYTES"), COMBINING
 
 
 def closes_at(halfword, start):

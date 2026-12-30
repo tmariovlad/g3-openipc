@@ -52,6 +52,15 @@ extern "C" {
 #define IQCAP_CP_IDLE_PATCH_GLOB 0x70004118u
 #define IQCAP_CP_IDLE_ORIG_WORD  ((0xe7fdu << 16) | 0xbf30u)
 
+/* The program for the radio's second core, as fw/hook/g3_fw.h has it (derived there from DJI's firmware 01.00.1600):
+ * where it lies seen from the boot loader, the free room there, the page both cores share, and the jump to the program
+ * that takes the place of the idle loop's word. */
+#define IQCAP_CP_HOOK_LOAD       0x7006e500u
+#define IQCAP_CP_HOOK_MIN_BYTES  512u
+#define IQCAP_CP_HOOK_MAX_BYTES  0x1b00u
+#define IQCAP_CP_CTRL            0x611ff000u
+#define IQCAP_CP_IDLE_OURS       0xb9f2f06au
+
 typedef struct {
     uint32_t addr;
     uint32_t stock;
