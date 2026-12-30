@@ -115,13 +115,10 @@ commit `6511e516c225375950d3e0d9d5ceb6f2df4fd497`
 
 ## What each mode needs
 
-**Computer results only.** The figures are from before the smoothing of the channel and the phase
-of five symbols in 16-QAM and 64-QAM; they are due to be measured again. Until then read them as
-a guide: smoothing gains 1 to 2 dB with two sending
-antennas, the phase costs about 0.1 dB in plain noise.
+**Computer results only.**
 
-Signal: the signal-to-noise ratio in the channel at which at least 46 of 48 artificial packets
-arrive, with one receiving antenna. "Echoes": other echoes for every packet, two sending
+Signal: the signal-to-noise ratio in the channel from which on at least 46 of 48 artificial packets
+arrive, with one receiving antenna, in steps of 1 dB. "Echoes": other echoes for every packet, two sending
 antennas. Processor: millions of cycles for one packet of 1468 bytes, by a model of the
 Cortex-A55, and the video rate that 3000 million cycles a second (2.5 cores of 1.2 GHz) can
 decode with FEC 8/12. USB, decryption and the player are not in it, and neither is the limit of
@@ -129,17 +126,17 @@ the channel itself.
 
 | MCS | BCC, dB | LDPC, dB | LDPC + STBC, echoes, dB | BCC, cycles (Mb/s) | LDPC, cycles (Mb/s) | LDPC + STBC, cycles (Mb/s) |
 |---|---|---|---|---|---|---|
-| 0 | 4 | 4 | 8 | 4.4 (5.2) | 3.7 (6.1) | 4.0 (5.6) |
-| 1 | 6 | 5 | 9 | 3.0 (7.7) | 2.0 (11.2) | 2.3 (10.0) |
-| 2 | 8 | 6 | 12 | 2.3 (9.7) | 1.5 (15.5) | 1.6 (13.8) |
-| 3 | 12 | 10 | 16 | 2.6 (8.8) | 1.6 (14.2) | 1.8 (12.7) |
-| 4 | 14 | 12 | 19 | 2.1 (11.0) | 1.2 (18.9) | 1.3 (17.1) |
-| 5 | 18 | 17 | 22 | 2.5 (9.2) | 1.1 (21.0) | 1.2 (19.1) |
-| 6 | 19 | 17 | 24 | 1.9 (12.1) | 1.0 (23.1) | 1.0 (21.6) |
-| 7 | 21 | 19 | 26 | 2.3 (9.8) | 0.8 (27.5) | 0.9 (24.4) |
+| 0 | 4 | 4 | 8 | 4.2 (5.4) | 3.5 (6.4) | 3.9 (5.8) |
+| 1 | 5 | 5 | 8 | 2.8 (8.2) | 2.1 (10.9) | 2.3 (9.7) |
+| 2 | 7 | 5 | 10 | 2.2 (10.3) | 1.5 (15.2) | 1.7 (13.4) |
+| 3 | 10 | 9 | 14 | 2.4 (9.6) | 1.6 (13.8) | 1.9 (12.2) |
+| 4 | 13 | 11 | 16 | 1.9 (11.7) | 1.2 (18.4) | 1.4 (16.4) |
+| 5 | 18 | 16 | 19 | 2.3 (9.8) | 1.1 (20.4) | 1.3 (18.0) |
+| 6 | 19 | 17 | 21 | 1.7 (13.1) | 1.0 (22.3) | 1.1 (21.4) |
+| 7 | 21 | 18 | 24 | 2.2 (10.4) | 0.9 (26.5) | 1.0 (22.7) |
 
-- MCS 7 with LDPC, STBC and packets of 2468 bytes: 1.5 million cycles, 25.8 Mb/s.
-- MCS 2 with BCC: 2.5 million cycles with STBC, 2.3 with the short guard interval, 2.4 with four
+- MCS 7 with LDPC, STBC and packets of 2468 bytes: 1.6 million cycles, 24.8 Mb/s.
+- MCS 2 with BCC: 2.4 million cycles with STBC, 2.2 with the short guard interval, 2.3 with four
   receiving antennas.
 - LDPC costs less than BCC in every mode, as long as the signal is good enough for few
   iterations. A weak one costs more. There is no separate limit for that: when bursts wait in the

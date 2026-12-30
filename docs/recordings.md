@@ -115,7 +115,7 @@ Whether the data in them are good, only the decoder shows: convert the recording
 | What is in the air | Packets of the air unit are `HT`. Lines with `legacy 802.11a` are mostly from routers and phones nearby |
 | RESULT | What the goggles can do with it, and the command for each setting that is in the way. Only a 40 MHz channel, MCS 8 and above and a packet too long for its MCS are |
 
-The signal has to be at least about 6 dB above the noise to be read, and more for a higher MCS: about 14 dB for MCS 4 and
+The signal has to be at least about 6 dB above the noise to be read, and more for a higher MCS: about 13 dB for MCS 4 and
 21 dB for MCS 7 without echoes ([table](../service/onboard/README.md#what-each-mode-needs)).
 
 ## 4. Convert it
