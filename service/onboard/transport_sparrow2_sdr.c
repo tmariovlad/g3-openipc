@@ -694,8 +694,8 @@ static void *sp2_worker_thread(void *arg)
                !__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
             pthread_cond_wait(&s->b_cv, &s->b_mu);
         }
-        if (s->b_count == 0 && (__atomic_load_n(&s->squelch_done, __ATOMIC_ACQUIRE) ||
-                                __atomic_load_n(&s->stop, __ATOMIC_ACQUIRE))) {
+        /* A stop leaves the bursts that still wait: nobody reads them any more, and sparrow2_close waits for this thread. */
+        if (s->b_count == 0 || __atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
             pthread_mutex_unlock(&s->b_mu);
             break;
         }

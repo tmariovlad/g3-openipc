@@ -154,12 +154,29 @@ static void test_refused_kinds(void)
     sp2_free_ctx(s);
 }
 
+/* Told to stop with bursts still waiting, a worker leaves them: the radio's owner waits for it to end. */
+static void test_stop_leaves_the_queue(void)
+{
+    sp2_ctx_t *s = begin();
+    for (unsigned i = 0; i < 3; i++) {
+        s->burst_q[i].n_raw = 1000;
+        s->burst_q[i].ant_used2 = 0xFFu;
+        s->burst_q[i].seq = i;
+    }
+    s->b_count = 3;
+    s->stop = 1;
+    sp2_worker_thread(s);
+    check(s->b_count == 3, "bursts were decoded after the stop");
+    sp2_free_ctx(s);
+}
+
 int main(void)
 {
     test_slow_bursts_in_turn();
     test_lost_burst();
     test_full_window();
     test_refused_kinds();
+    test_stop_leaves_the_queue();
     if (!g_failed) printf("OK: onboard transport\n");
     return g_failed;
 }
