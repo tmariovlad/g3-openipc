@@ -25,10 +25,10 @@ static int fake_property_get(const char *name, char *value)
 #define __system_property_get fake_property_get
 #include "iq_cap_radio.c"
 
-#define ADDR 0x7006e504u
+#define ADDR 0x1234a504u
 #define WORD 0x1234abcdu
-#define ASKED "dw 0x7006e504 4\r\n"
-#define ANSWER "0x7006e504: 1234abcd\r\n"
+#define ASKED "dw 0x1234a504 4\r\n"
+#define ANSWER "0x1234a504: 1234abcd\r\n"
 #define READY "[1207] "
 
 typedef struct { int ms; const char *text; } piece_t;   /* sent ms after the one before */
@@ -128,19 +128,19 @@ int main(void)
     setvbuf(stderr, NULL, _IONBF, 0);
     check_read("in one piece", (const piece_t[]){ { 0, ASKED ANSWER READY }, { 0, NULL } }, 0);
     check_read("the prompt in pieces", (const piece_t[]){ { 0, ASKED ANSWER "[12" }, { 40, "07]" }, { 40, " " }, { 0, NULL } }, 0);
-    check_read("the word in pieces", (const piece_t[]){ { 0, ASKED "0x7006e504: 12" }, { 40, "34abcd\r\n" READY }, { 0, NULL } }, 0);
-    check_read("the address in pieces", (const piece_t[]){ { 0, ASKED "0x7006" }, { 40, "e504: 1234abcd\r\n" READY }, { 0, NULL } }, 0);
+    check_read("the word in pieces", (const piece_t[]){ { 0, ASKED "0x1234a504: 12" }, { 40, "34abcd\r\n" READY }, { 0, NULL } }, 0);
+    check_read("the address in pieces", (const piece_t[]){ { 0, ASKED "0x1234" }, { 40, "a504: 1234abcd\r\n" READY }, { 0, NULL } }, 0);
     check_read("a prompt in the echo", (const piece_t[]){ { 0, READY }, { 60, ASKED }, { 60, ANSWER READY }, { 0, NULL } }, 0);
-    check_read("a prompt in the echo's end", (const piece_t[]){ { 0, "dw 0x7006e504 4 [x] " }, { 60, "\r\n" ANSWER READY }, { 0, NULL } }, 0);
+    check_read("a prompt in the echo's end", (const piece_t[]){ { 0, "dw 0x1234a504 4 [x] " }, { 60, "\r\n" ANSWER READY }, { 0, NULL } }, 0);
     check_read("a late prompt", (const piece_t[]){ { 0, ASKED ANSWER }, { 300, READY }, { 0, NULL } }, 0);
     check_read("a late answer", (const piece_t[]){ { 0, ASKED }, { 300, ANSWER READY }, { 0, NULL } }, 0);
-    check_read("capital letters", (const piece_t[]){ { 0, ASKED "0x7006E504: 1234ABCD\r\n" READY }, { 0, NULL } }, 0);
-    check_read("the word before gave its answer late", (const piece_t[]){ { 0, "0x7006e500: 55555555\r\n" READY }, { 60, ASKED ANSWER READY }, { 0, NULL } }, 0);
+    check_read("capital letters", (const piece_t[]){ { 0, ASKED "0x1234A504: 1234ABCD\r\n" READY }, { 0, NULL } }, 0);
+    check_read("the word before gave its answer late", (const piece_t[]){ { 0, "0x1234a500: 55555555\r\n" READY }, { 60, ASKED ANSWER READY }, { 0, NULL } }, 0);
 
     check_read("no prompt", (const piece_t[]){ { 0, ASKED ANSWER }, { 0, NULL } }, -1);
     check_read("nothing at all", (const piece_t[]){ { 0, NULL } }, -1);
-    check_read("another word", (const piece_t[]){ { 0, ASKED "0x7006e508: 1234abcd\r\n" READY }, { 0, NULL } }, -1);
-    check_read("no word in the line", (const piece_t[]){ { 0, ASKED "0x7006e504: \r\n" READY }, { 0, NULL } }, -1);
+    check_read("another word", (const piece_t[]){ { 0, ASKED "0x1234a508: 1234abcd\r\n" READY }, { 0, NULL } }, -1);
+    check_read("no word in the line", (const piece_t[]){ { 0, ASKED "0x1234a504: \r\n" READY }, { 0, NULL } }, -1);
     check_read("an error", (const piece_t[]){ { 0, ASKED "unknown command\r\n" READY }, { 0, NULL } }, -1);
 
     /* As many reads as an image has words: no wait of 20 ms after each, which would be 4 s here. */
@@ -155,7 +155,7 @@ int main(void)
     done(pid, tty);
 
     /* A command that only does something is over at its prompt too. */
-    pid = console((const piece_t[]){ { 0, "mw 0x7006e504 0x1234abcd\r\n" }, { 60, READY }, { 0, NULL } }, 1, &tty);
+    pid = console((const piece_t[]){ { 0, "mw 0x1234a504 0x1234abcd\r\n" }, { 60, READY }, { 0, NULL } }, 1, &tty);
     t0 = now_us();
     CHECK(tty_set_word(tty, ADDR, WORD) == 0, "a write failed");
     CHECK(now_us() - t0 >= 60000u, "a write was over before its prompt");

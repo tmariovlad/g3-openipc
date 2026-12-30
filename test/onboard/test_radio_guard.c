@@ -422,6 +422,34 @@ static void test_guardian_killed(void)
     CHECK(there(g_analog, "radio"));
 }
 
+/* A guardian that lost its pipe but still runs could restore as well: it ends before the receiver touches the radio. */
+static void test_end_with_a_lost_pipe(void)
+{
+    int st;
+    fresh();
+    const pid_t a = fork();
+    if (a == 0) {
+        oipc_radio r;
+        char err[200];
+        int q[2];
+        signal(SIGPIPE, SIG_IGN);
+        oipc_radio_init(&r);
+        CHECK(oipc_radio_claim(&r, g_run, g_run_root, 1000, NULL, err, sizeof err) == 0);
+        CHECK(oipc_radio_begin(&r, g_analog, analog_lock(), &g_ops, err, sizeof err) == 0);
+        event("load");
+        CHECK(pipe(q) == 0 && close(q[0]) == 0);
+        r.pipe_fd = q[1];                       /* its own pipe stays open, so the guardian notices nothing */
+        CHECK(oipc_radio_guarded(&r) != 0 && kill(r.guardian, 0) == 0);
+        oipc_radio_end(&r);
+        CHECK(waitpid(r.guardian, NULL, WNOHANG) < 0);
+        CHECK(strcmp(events(), "load\nrestore begins\nrestore ends\n") == 0);
+        _exit(0);
+    }
+    CHECK(waitpid(a, &st, 0) == a && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    CHECK(wait_free(2000));
+    CHECK(strcmp(events(), "load\nrestore begins\nrestore ends\n") == 0);
+}
+
 /* The guardian alone was killed: the receiver sees it, puts the radio back itself and keeps the locks until then. */
 static void test_end_without_guardian(void)
 {
@@ -596,6 +624,7 @@ int main(void)
     test_guardian_told_to_stop();
     test_guardian_killed();
     test_end_without_guardian();
+    test_end_with_a_lost_pipe();
     test_guarded_is_no_sign_of_life();
     test_receiver_ends_late();
     test_untouched();
