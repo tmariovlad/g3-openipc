@@ -16,6 +16,7 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <time.h>
 #include <unistd.h>
 
 const iqcap_band_word_t g_iqcap_band_words[IQCAP_BAND_COUNT] = {
@@ -68,6 +69,19 @@ int iqcap_verify_fw_words(iqcap_read_word_cb read_cb, void *ctx, char *errbuf, s
         }
     }
     return 0;
+}
+
+void iqcap_hold_ms(int ms)
+{
+    struct timespec end;
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    end.tv_sec += ms / 1000;
+    end.tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (end.tv_nsec >= 1000000000L) {
+        end.tv_sec++;
+        end.tv_nsec -= 1000000000L;
+    }
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &end, NULL) == EINTR) { }
 }
 
 static int second_word_is(const iqcap_second_io_t *io, uint32_t addr, uint32_t want)

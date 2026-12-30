@@ -18,6 +18,8 @@
 #include <unistd.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef struct {
@@ -295,6 +297,27 @@ static void test_no_amplifier_writes(void)
     printf("[PASS] no write to the power amplifier switches\n");
 }
 
+static volatile sig_atomic_t g_ticks;
+static void on_tick(int sig) { (void)sig; g_ticks++; }
+
+/* SIGTERM reaches the guardian while it holds the radio in reset. */
+static void test_hold_outlasts_signals(void)
+{
+    struct sigaction tick = { .sa_handler = on_tick }, was;
+    const struct itimerval every = { { 0, 5000 }, { 0, 5000 } }, off = { { 0, 0 }, { 0, 0 } };
+    struct timespec a, b;
+    assert(sigaction(SIGALRM, &tick, &was) == 0);
+    assert(setitimer(ITIMER_REAL, &every, NULL) == 0);
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    iqcap_hold_ms(120);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    assert(setitimer(ITIMER_REAL, &off, NULL) == 0);
+    assert(sigaction(SIGALRM, &was, NULL) == 0);
+    alarm(600);
+    assert(g_ticks > 0);
+    assert((b.tv_sec - a.tv_sec) * 1000000000LL + (b.tv_nsec - a.tv_nsec) >= 120000000LL);
+}
+
 int main(void)
 {
     alarm(600);
@@ -304,6 +327,7 @@ int main(void)
     test_gapless_gain_msg_bytes();
     test_parking();
     test_no_amplifier_writes();
+    test_hold_outlasts_signals();
     printf("ALL falcon_iq_cap SAFETY TESTS PASSED\n");
     return 0;
 }

@@ -88,6 +88,9 @@ iqcap_park_action_t iqcap_park_next(uint32_t scan);
 /* Whether the radio listens on the parking channel, or on ours already. */
 int iqcap_park_tuned(uint32_t tuned, uint32_t ours);
 
+/* Sleeps for the whole time, whatever signals arrive: a pulse on a line of the radio must not be cut short. */
+void iqcap_hold_ms(int ms);
+
 typedef int (*iqcap_read_word_cb)(uint32_t addr, uint32_t *out_val, void *ctx);
 
 /* Verifies ALL 10 01.00.1600 AP+CP firmware words before touching Sparrow2 RAM.

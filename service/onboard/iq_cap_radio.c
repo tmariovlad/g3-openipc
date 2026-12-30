@@ -259,7 +259,7 @@ static uint8_t *slurp(const char *path, size_t max, size_t *len)
     return NULL;
 }
 
-#define RESET_US 120000             /* long enough for the supply to fall; 20 ms was not always (OpenOFDM) */
+#define RESET_MS 120                /* long enough for the supply to fall; 20 ms was not always (OpenOFDM) */
 
 static int radio_reset(int ms)
 {
@@ -268,7 +268,7 @@ static int radio_reset(int ms)
     int ok = write(fd, "0", 1) == 1;
     (void)power_on(PATH_RADIO_POWER_1);
     (void)power_on(PATH_RADIO_POWER_2);
-    usleep(RESET_US);
+    iqcap_hold_ms(RESET_MS);
     ok &= write(fd, "1", 1) == 1;
     close(fd);
     char path[64];
@@ -283,7 +283,8 @@ int iqcap_radio_put_back(void *ctx, int attempt)
     iqcap_gfsk_back();
     (void)agent_set(SDRS_AGENT, SDRS_AGENT_SVC, 0, attempt ? AGENT_TIMEOUT_MS : 500);
     /* DJI's service never beside a hooked radio: it would save the blank pairing we loaded over the real one. */
-    if (radio_reset(attempt ? 2000 : 300) < 0) return -1;
+    /* The first try is short, as there may be 3 s for all, but gives the radio time to leave USB: a second one costs more. */
+    if (radio_reset(attempt ? 2000 : 600) < 0) return -1;
     (void)agent_set(SDRS_AGENT, SDRS_AGENT_SVC, 1, 0);
     return 0;
 }
