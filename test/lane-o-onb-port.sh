@@ -127,7 +127,9 @@ build onboard_transport_sparrow2_tests "${OFDM_SRCS[@]}" "$ONB/iq_cap_safety.c" 
   "$ONB/transport_sparrow2_sdr.c" "$ROOT/test/onboard/test_transport_sparrow2.c" & b3=$!
 build onboard_ofdm_tests "${OFDM_SRCS[@]}" "$ROOT/test/onboard/test_ofdm.c" & b4=$!
 build onboard_transport_tests "${OFDM_SRCS[@]}" "$ONB/iq_cap_safety.c" "$ROOT/test/oipc_onboard_transport_test.c" & b5=$!
-wait $b1; wait $b2; wait $b3; wait $b4; wait $b5
+build onboard_ring_test "${OFDM_SRCS[@]}" "$ONB/iq_cap_safety.c" "$ROOT/test/oipc_onboard_ring_test.c" & b6=$!
+wait $b1; wait $b2; wait $b3; wait $b4; wait $b5; wait $b6
+"$work/onboard_ring_test"
 
 need pair.iq
 python3 - "$work/build/pair.iq" "$work/build/pair.map.json" "$work/build/pair_trunc.iq" <<'PY'

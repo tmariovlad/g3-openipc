@@ -465,7 +465,8 @@ static uint32_t pk_cycles_per_tick(void)
 /* ---- Four antennas ----
  * The ring's records then hold all four, int8 I and Q each, still 8 bytes a sample. Combining them takes more than one core has
  * time for, so a frame is made in two parts at once: its header and FOUR_OWN samples here, the rest by the second core
- * (cp_hook.c) at G3_CP_OUT. Each part is a multiple of 1024 bytes, whole USB packets, and is sent from where it was made. */
+ * (cp_hook.c) at G3_CP_OUT. Each part is a multiple of 512 bytes and is sent from where it was made. At SuperSpeed both end
+ * in a short packet, so a frame takes two of the reader's transfers. */
 #define FOUR_OWN_BYTES 15872u
 #define FOUR_OWN       ((FOUR_OWN_BYTES - (uint32_t)sizeof(struct iqp_frame_hdr)) / 2u)
 #define FOUR_CP_TICKS  40u              /* a part takes the second core a quarter of a ms */

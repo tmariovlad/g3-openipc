@@ -26,8 +26,9 @@ B: RTL8812EU on USB-C -> oipc_usb (C++, devourer) ------------+
 - Reuses the capture and OFDM decoder of
   [Tinkerglass-Mod-Falcon](https://github.com/djedenn/Tinkerglass-Mod-Falcon)
   (AGPL-3.0-or-later), copied into `service/onboard/`.
-- Needs the Analog FPV mod of tinkerglass installed and on: its radio program is
-  loaded for 10 MHz, and it knows whether an O4 aircraft is armed.
+- Needs the Analog FPV mod of tinkerglass installed: its radio program is loaded
+  for 10 MHz, and it knows whether an O4 aircraft is armed. Choose an O4 entry in
+  DJI's Select Aircraft, not ANALOG: with ANALOG that mod uses the radio itself.
 - Channel width 20 MHz (the default, as OpenIPC sends) or 10 MHz, as set on the
   air unit. For 20 MHz two radio programs of this mod are loaded, one for each
   of the radio's two processor cores; together they combine all four antennas.

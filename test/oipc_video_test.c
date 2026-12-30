@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #define _DEFAULT_SOURCE
+#include "fpvos_enlarge.h"
 #include "oipc_h264_sps.h"
+#include "oipc_stream.h"
 #include "oipc_video.h"
 #include "video_out.h"
 
@@ -11,6 +13,7 @@
 #include <unistd.h>
 
 void oipc_video_hal_fake_reset(void);
+void oipc_video_hal_fake_set_stalled(int stalled);
 unsigned oipc_video_hal_fake_submit_count(void);
 int oipc_video_hal_fake_submit_get(unsigned i, const uint8_t **data, size_t *len, uint32_t *codec);
 
@@ -261,8 +264,117 @@ static void test_refused_picture_is_a_loss(void)
     oipc_video_destroy(pipe);
 }
 
+/* 640x480 and 2560x1440 */
+static const uint8_t h264_480[] = {0x67, 0x42, 0xc0, 0x32, 0xda, 0x02, 0x80, 0xf6, 0x40};
+static const uint8_t h264_1440[] = {0x67, 0x42, 0xc0, 0x32, 0xda, 0x00, 0xa0, 0x02, 0xd6, 0x40};
+
+static void test_too_large(void)
+{
+    static const uint8_t pps[] = {0x68, 0xce, 0x38, 0x80};
+    static const uint8_t idr[] = {0x65, 0x88, 0xaa, 0xbb};
+    const uint8_t *nals[] = {h264_1440, pps, idr};
+    const size_t lens[] = {sizeof h264_1440, sizeof pps, sizeof idr};
+    uint8_t rtp[64];
+    struct oipc_video *pipe;
+    int w = 0;
+    int h = 0;
+
+    oipc_video_hal_fake_reset();
+    pipe = oipc_video_create(OIPC_RTP_H264, 0, 0, 0, 0);
+    expect(pipe != NULL, "create too large");
+    if (!pipe) {
+        return;
+    }
+    for (unsigned i = 0; i < 3; i++) {
+        (void)oipc_video_rtp_input(pipe, rtp, make_rtp(rtp, (uint16_t)(1u + i), 100u, i == 2, nals[i], lens[i]));
+    }
+    expect(oipc_video_state(pipe) == OIPC_VIDEO_TOO_LARGE, "a picture the decoder cannot take is named");
+    expect(oipc_video_size(pipe, &w, &h) == 1 && w == 2560 && h == 1440, "and its size");
+    expect(oipc_video_decoder(pipe) == NULL, "no decoder for it");
+    oipc_video_destroy(pipe);
+}
+
+static void test_stalled_decoder(void)
+{
+    struct oipc_video *pipe;
+    unsigned i = 0;
+
+    oipc_video_hal_fake_reset();
+    oipc_video_hal_fake_set_stalled(1);
+    pipe = oipc_video_create(OIPC_RTP_H265, 0, 0, 0, 0);
+    expect(pipe != NULL, "create stalled");
+    if (!pipe) {
+        return;
+    }
+    for (; i < 60u && oipc_video_state(pipe) == OIPC_VIDEO_RUNNING; i++) {
+        feed_h265_key(pipe, (uint16_t)(1u + 4u * i), h265_720, sizeof h265_720);
+    }
+    expect(oipc_video_state(pipe) == OIPC_VIDEO_STALLED, "a decoder that gives no buffer back is noticed");
+    oipc_video_hal_fake_set_stalled(0);
+    oipc_video_destroy(pipe);
+}
+
+static void test_small_picture_is_enlarged(void)
+{
+    uint8_t au[4 + sizeof h264_480] = {0, 0, 0, 1};
+    int w = 0;
+    int h = 0;
+
+    memcpy(au + 4, h264_480, sizeof h264_480);
+    expect(oipc_h264_size(au, sizeof au, &w, &h) == 1 && w == 640 && h == 480, "640x480 read");
+    expect(fpvos_enlarge_width(640, 480) == 1440, "640x480 fills the height");
+    expect(fpvos_enlarge_width(1280, 720) == 1920 && fpvos_enlarge_width(1920, 1080) == 0, "the others as before");
+}
+
+/* Several streams on one port: only the one with parameter sets is the video. */
+static void test_stream_choice(void)
+{
+    static const uint8_t slice[] = {0x02, 0x01, 0xd0, 0x66};
+    static const uint8_t sound[] = {0xfc, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08};
+    static const uint8_t pps[] = {0x68, 0xce, 0x38, 0x80};
+    static const uint8_t frag_h265[] = {0x62, 0x01, 0x81, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00};
+    struct oipc_stream s;
+    uint8_t p[128];
+    size_t n;
+
+    expect(oipc_stream_payload_codec(h265_720, sizeof h265_720) == OIPC_RTP_H265, "an H.265 SPS");
+    expect(oipc_stream_payload_codec(h264_480, sizeof h264_480) == OIPC_RTP_H264, "an H.264 SPS");
+    expect(oipc_stream_payload_codec(slice, sizeof slice) == OIPC_STREAM_UNKNOWN, "a slice says nothing");
+    expect(oipc_stream_payload_codec(pps, sizeof pps) == OIPC_STREAM_UNKNOWN, "nor does a PPS");
+    expect(oipc_stream_payload_codec(sound, sizeof sound) == OIPC_STREAM_UNKNOWN, "nor sound");
+    expect(oipc_stream_payload_codec(frag_h265, sizeof frag_h265) == OIPC_STREAM_UNKNOWN, "nor a fragment");
+
+    oipc_stream_init(&s);
+    expect(oipc_stream_look(&s, p, 5, 0) == OIPC_STREAM_OTHER, "not RTP");
+    n = make_rtp(p, 1, 1, 0, slice, sizeof slice);
+    expect(oipc_stream_look(&s, p, n, 1000) == OIPC_STREAM_UNDECIDED, "nothing known yet");
+    n = make_rtp(p, 2, 1, 0, h265_720, sizeof h265_720);
+    expect(oipc_stream_look(&s, p, n, 2000) == OIPC_STREAM_VIDEO_NEW && s.codec == OIPC_RTP_H265, "found");
+    expect(oipc_stream_look(&s, p, n, 3000) == OIPC_STREAM_VIDEO, "once");
+    n = make_rtp(p, 3, 1, 0, slice, sizeof slice);
+    expect(oipc_stream_look(&s, p, n, 4000) == OIPC_STREAM_VIDEO, "its slices");
+    n = make_rtp(p, 900, 1, 0, sound, sizeof sound);
+    p[1] = 98;
+    p[8] = 0x77;
+    expect(oipc_stream_look(&s, p, n, 5000) == OIPC_STREAM_OTHER, "sound beside it");
+    /* the air unit's program started again: another SSRC */
+    n = make_rtp(p, 70, 1, 0, h265_720, sizeof h265_720);
+    p[8] = 0x55;
+    expect(oipc_stream_look(&s, p, n, 6000) == OIPC_STREAM_VIDEO_NEW, "a new start");
+    /* a second picture stream with a type of its own, first beside the video, then alone */
+    n = make_rtp(p, 5, 1, 0, h264_480, sizeof h264_480);
+    p[1] = 97;
+    p[8] = 0x99;
+    expect(oipc_stream_look(&s, p, n, 7000) == OIPC_STREAM_OTHER, "a second one beside it");
+    expect(oipc_stream_look(&s, p, n, 6000 + OIPC_STREAM_SILENT_US) == OIPC_STREAM_VIDEO_NEW && s.codec == OIPC_RTP_H264, "and alone");
+}
+
 int main(void)
 {
+    test_too_large();
+    test_stalled_decoder();
+    test_small_picture_is_enlarged();
+    test_stream_choice();
     test_size_from_stream();
     test_h264_size();
     test_refused_picture_is_a_loss();

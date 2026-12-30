@@ -233,15 +233,17 @@ def make_psdu(length: int, seq: int, good: bool = True) -> bytes:
 
 def receive(rng, frames, antennas: int, snr_db: float, echo: float = 0.0, ppm: float = 0.0,
             echo_delay: float = 2.0, level: float = 28.0,
-            lead: int = 3000, cfo: float = 0.0, wander: float = 0.0) -> np.ndarray:
+            lead: int = 3000, cfo: float = 0.0, wander: float = 0.0, neighbour: float | None = None) -> np.ndarray:
     """What the radio samples at 192/125 of the channel's rate, [antennas, n, 2] int8. Every chain reaches every antenna with
     its own phase and, with echo > 0, one echo of that amplitude so many samples later. ppm: how much faster the sender's clock is.
     level: rms of the samples during a frame. lead: samples of noise before the first.
     cfo: how much higher its carrier is, over the sample rate. wander: the oscillators' phase swings so many rad either way in
-    25 data symbols."""
+    25 data symbols. neighbour: a station on the next channel is on the air when each frame begins; so many dB of it, over our
+    signal, come through the radio's filter at the edge of what is sampled."""
     fs_ratio = 192 / 125
-    parts = [np.zeros((antennas, lead), complex)]
+    parts, starts = [np.zeros((antennas, lead), complex)], []
     for w in frames:
+        starts.append(sum(p.shape[1] for p in parts))
         n = 125 * -(-(w.shape[1] + 125) // 125)
         spec = np.fft.fft(w, n, axis=1)
         k = np.fft.fftfreq(n)
@@ -263,6 +265,15 @@ def receive(rng, frames, antennas: int, snr_db: float, echo: float = 0.0, ppm: f
     x = np.concatenate(parts, 1)
     turns = cfo * np.arange(x.shape[1]) + wander / (2 * np.pi) * np.sin(2 * np.pi * np.arange(x.shape[1]) / (25 * 80 * fs_ratio))
     x = x * np.exp(2j * np.pi * turns)
+    if neighbour is not None:
+        n = x.shape[1]
+        f = np.fft.fftfreq(n)
+        there = np.fft.fft(rng.normal(size=x.shape) + 1j * rng.normal(size=x.shape)) * ((f > 0.363) | (f < -0.465))
+        there = np.fft.ifft(there)
+        on = np.zeros(n)
+        for s in starts:
+            on[max(0, s - 1500) : s + 400] = 10 ** (neighbour / 20) / np.sqrt(np.mean(np.abs(there) ** 2))
+        x = x + there * on
     noise = 10 ** (-snr_db / 20) / np.sqrt(2) * np.sqrt(fs_ratio)
     x = x + noise * (rng.normal(size=x.shape) + 1j * rng.normal(size=x.shape))
     x *= level / np.sqrt(1 + echo * echo + 2 * noise * noise)
@@ -300,6 +311,7 @@ def main() -> int:
     ap.add_argument("--lead", type=int, default=3000, help="samples of noise before the first frame")
     ap.add_argument("--cfo", type=float, default=0.0, metavar="HZ")
     ap.add_argument("--wander", type=float, default=0.0, metavar="RAD")
+    ap.add_argument("--neighbour", type=float, metavar="DB", help="a station on the next channel when each frame begins")
     ap.add_argument("--width", type=int, default=10, choices=(10, 20), help="MHz: the same samples, at half or full rate")
     ap.add_argument("--seed", type=int, default=5)
     a = ap.parse_args()
@@ -316,7 +328,7 @@ def main() -> int:
     if a.joined is not None:
         frames = [joined(frames, a.joined)]
     rate = 1_536_000 * a.width
-    write_capture(a.out, receive(rng, frames, a.antennas, a.snr, a.echo, a.ppm, a.echo_delay, a.level, a.lead, a.cfo / rate, a.wander), rate)
+    write_capture(a.out, receive(rng, frames, a.antennas, a.snr, a.echo, a.ppm, a.echo_delay, a.level, a.lead, a.cfo / rate, a.wander, a.neighbour), rate)
     return 0
 
 

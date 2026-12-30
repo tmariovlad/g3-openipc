@@ -165,12 +165,23 @@ def tuned(db: int) -> list[str]:
 
 
 def test_10_requests(binary: Path, tmp: str) -> None:
-    run = Run(binary, tmp, 10).start()
-    run.wait_outs(12)
+    # The Analog mod's program sends 72 bytes of statistics since version 0.7.0, 56 before.
+    for env in ({}, {"old_analog": 1}):
+        run = Run(binary, tmp, 10, **env).start()
+        run.wait_outs(12)
+        assert run.end(stop=True) == 0, run.err
+        check_requests(run.outs(), FIRST_10, MORE_10, LAST_10)
+        assert steps(run) == [f"load {run.analog_hook}", "open", *tuned(-5), "put back 0"], steps(run)
+        assert run.stat("usb_lost") == 0 and run.stat("bw") == 4 and run.stat("usb_restarts") == 0
+
+
+def test_statistics_while_running(binary: Path, tmp: str) -> None:
+    """A line every 10 s: after a kill or a crash the log still says how far the reception got."""
+    run = Run(binary, tmp, 20).start()
+    time.sleep(12)
     assert run.end(stop=True) == 0, run.err
-    check_requests(run.outs(), FIRST_10, MORE_10, LAST_10)
-    assert steps(run) == [f"load {run.analog_hook}", "open", *tuned(-5), "put back 0"], steps(run)
-    assert run.stat("usb_lost") == 0 and run.stat("bw") == 4
+    lines = [line for line in run.err.splitlines() if " sdr: " in line]
+    assert len(lines) == 2 and all(" cfo=" in line for line in lines), run.err
 
 
 def check_gain(run: Run, more: str) -> None:
@@ -524,7 +535,7 @@ def test_20_missing_hook(binary: Path, tmp: str) -> None:
 
 def test_20_guards(binary: Path, tmp: str) -> None:
     """What keeps the 10 MHz receiver away from the radio does so at 20 MHz too."""
-    for why, message in (("flying", "O4 aircraft armed"), ("no analog", "Analog FPV mod must be on"),
+    for why, message in (("flying", "O4 aircraft armed"), ("no analog", "Analog FPV mod must be installed"),
                          ("size", "hook size out of bounds")):
         for width in (10, 20):
             run = Run(binary, tmp, width)

@@ -19,14 +19,14 @@ C_DEFAULTS = {
     "width_mhz": "20",
     "antennas": "4",
     "link_id": 7669206,
-    "codec": "h265",
+    "codec": "auto",
 }
 
 ENUMS = {
     "source": ["onboard", "usb"],
     "width_mhz": ["10", "20", "40"],
     "antennas": ["4", "1"],
-    "codec": ["h265", "h264"],
+    "codec": ["auto", "h265", "h264"],
 }
 
 MOD_ID_RE = re.compile(r"^(core\.)?[a-z][a-z0-9_]{1,31}$")
@@ -179,6 +179,9 @@ def main() -> int:
     assert home["glyph"] in ("signal", "router", "wifi", "cast", "display", "picture", "person", "devices", "fault", "settings")
     assert 0 < len(home["idle"]) <= 48 and 0 < len(home["hint"]) <= 64
     assert mod["page"] == {"status": True}
+    # The state text points to this log; without the block it can be read from a PC only.
+    log_name = re.search(r'#define\s+OIPC_SESSION_LOG_NAME\s+"([^"]+)"', session).group(1)
+    assert [x["file"] for x in home["logs"]] == [log_name]
 
     bins = mod["build"]["bins"]["oipc_session"]["src"]
     assert "service/oipc_settings.c" in bins
@@ -186,7 +189,11 @@ def main() -> int:
     # what the user reads before starting it: not proven on goggles, and what each source needs
     assert re.search(r"never run on goggles", entry.get("subtitle", ""), re.I)
     help_src = cfg["source"].get("help", "")
-    assert re.search(r"analog fpv mod", help_src, re.I), "the onboard radio needs that mod installed and on"
+    # With ANALOG chosen that mod holds the radio and the receiver refuses to start.
+    for text in (help_src, mod["description"]):
+        assert re.search(r"analog fpv mod.*installed.*O4 entry.*not ANALOG", text, re.I | re.S)
+        assert not re.search(r"installed and on", text)
+    assert "analog" in mod["requires"]
     assert re.search(r"usb.*unavailable", help_src, re.I), "oipc_usb is not in build.bins"
 
     print("oipc_mod_manifest_test: ok")

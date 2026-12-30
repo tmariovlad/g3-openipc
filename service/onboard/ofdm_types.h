@@ -149,6 +149,8 @@ void       ofdm_rx_feed(ofdm_rx_t *rx, const int8_t *samples, size_t n_samples, 
 void       ofdm_rx_flush(ofdm_rx_t *rx);
 
 const ofdm_stage_stats_t *ofdm_rx_stats(const ofdm_rx_t *rx);
+/* How much higher the sender's carrier is than what the radio is tuned to, smoothed; 0 while not known. */
+int32_t    ofdm_rx_cfo_hz(const ofdm_rx_t *rx);
 
 /* Standalone Stage B+C+D+E burst decoder (zero allocations; used by multi-thread benchmark). */
 int ofdm_rx_decode_burst(ofdm_rx_t *rx, const int8_t *i_raw, const int8_t *q_raw,

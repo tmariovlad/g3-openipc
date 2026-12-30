@@ -20,6 +20,9 @@
 /* About half a second at 60 pictures a second. */
 #define OIPC_VIDEO_KEYFRAME_WAIT 30u
 #define OIPC_VIDEO_DAMAGED_RUN 4u
+/* So many pictures in a row without a free buffer, after 200 ms of waiting each (-2), or refused for another reason. */
+#define OIPC_VIDEO_STALLED_FULL 5u
+#define OIPC_VIDEO_STALLED_REFUSED 60u
 
 struct oipc_video {
     struct oipc_rtp *rtp;
@@ -30,6 +33,8 @@ struct oipc_video {
     int width;
     int height;
     unsigned refused;
+    unsigned refused_run;
+    unsigned pictures;
 };
 
 static uint64_t mono_us(void)
@@ -63,12 +68,19 @@ static void on_access_unit(void *ctx, const uint8_t *data, size_t len, int keyfr
     int width = 0;
     int height = 0;
     int known;
+    int rc;
 
     if (!v || !data || len == 0u || v->state != OIPC_VIDEO_RUNNING) {
         return;
     }
     known = v->codec == OIPC_RTP_H265 ? fpvos_hevc_size(data, len, &width, &height)
                                       : oipc_h264_size(data, len, &width, &height);
+    if (known < 0) {
+        v->width = width;
+        v->height = height;
+        v->state = OIPC_VIDEO_TOO_LARGE;
+        return;
+    }
     if (!v->vout) {
         if (!known) {
             if (!keyframe) {
@@ -85,10 +97,19 @@ static void on_access_unit(void *ctx, const uint8_t *data, size_t len, int keyfr
         v->state = OIPC_VIDEO_SIZE_CHANGED;
         return;
     }
-    if (fpvos_video_submit_au(v->vout, data, len, mono_us()) != 0) {
-        v->refused++;
-        oipc_rtp_picture_lost(v->rtp);
+    v->pictures++;
+    rc = fpvos_video_submit_au(v->vout, data, len, mono_us());
+    if (rc == 0) {
+        v->refused_run = 0;
+        return;
     }
+    v->refused++;
+    v->refused_run++;
+    if (v->refused_run >= (rc == -2 ? OIPC_VIDEO_STALLED_FULL : OIPC_VIDEO_STALLED_REFUSED)) {
+        v->state = OIPC_VIDEO_STALLED;
+        return;
+    }
+    oipc_rtp_picture_lost(v->rtp);
 }
 
 struct oipc_video *oipc_video_create(enum oipc_rtp_codec codec, int width, int height, int hide_gui,
@@ -132,7 +153,7 @@ enum oipc_video_state oipc_video_state(const struct oipc_video *v) { return v ? 
 
 int oipc_video_size(const struct oipc_video *v, int *width, int *height)
 {
-    if (!v || !v->vout) {
+    if (!v || (!v->vout && v->state != OIPC_VIDEO_TOO_LARGE)) {
         return 0;
     }
     *width = v->width;
@@ -141,6 +162,8 @@ int oipc_video_size(const struct oipc_video *v, int *width, int *height)
 }
 
 unsigned oipc_video_refused(const struct oipc_video *v) { return v ? v->refused : 0u; }
+
+unsigned oipc_video_pictures(const struct oipc_video *v) { return v ? v->pictures : 0u; }
 
 int oipc_video_rtp_input(struct oipc_video *v, const uint8_t *pkt, size_t len)
 {

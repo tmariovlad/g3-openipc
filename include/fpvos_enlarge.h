@@ -1,5 +1,5 @@
 /*
- * fpvos_enlarge.h — a picture of 720 or 864 rows to 1080, by the goggles' 2D engine (/dev/dji_c2d): 2.4 ms a picture from 1280x720.
+ * fpvos_enlarge.h — a picture of 480, 720 or 864 rows to 1080, by the goggles' 2D engine (/dev/dji_c2d): 2.4 ms a picture from 1280x720.
  * Those with 1044 and 1056 rows are nearly there: they are shown as they are, without the delay. It also puts a picture that comes in strips together.
  *
  * The engine is reached through DJI's libduml_hal.so. Its parameter block is as c2d_ut, DJI's own test tool, fills it for
@@ -18,7 +18,7 @@
 
 /* How wide a picture of this size is at 1080 rows, 16:9 or 4:3; 0: it is not to be enlarged */
 static inline int fpvos_enlarge_width(int w, int h) {
-    if (h != 720 && h != 864) return 0;
+    if (h != 480 && h != 720 && h != 864) return 0;
     return w * 9 == h * 16 ? FPVOS_ENLARGE_TO_W : w * 3 == h * 4 ? FPVOS_ENLARGE_TO_H * 4 / 3 : 0;
 }
 

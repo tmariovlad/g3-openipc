@@ -289,6 +289,24 @@ static pid_t read_state_supervisor_pid(void)
     return (pid_t)pid;
 }
 
+/* Field 22 of /proc/PID/stat; our programs' names have no spaces. */
+static unsigned long long start_time(pid_t pid)
+{
+    char path[64];
+    unsigned long long start = 0;
+    FILE *f;
+
+    (void)snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
+    f = fopen(path, "r");
+    assert(f != NULL);
+    for (int i = 0; i < 21; i++) {
+        assert(fscanf(f, "%*s") != EOF);
+    }
+    assert(fscanf(f, "%llu", &start) == 1);
+    fclose(f);
+    return start;
+}
+
 static void state_file_path(char *path, size_t cap)
 {
     path_cat(path, cap, g_case, "/run/openipc/session.state");
@@ -814,6 +832,7 @@ static void test_state_file(const char *fake_bin)
     char log_path[OIPC_TEST_PATH];
     char key_path[OIPC_TEST_PATH];
     char pid_line[32];
+    char start_line[48];
     pid_t sup;
 
     case_begin("state");
@@ -830,7 +849,10 @@ static void test_state_file(const char *fake_bin)
     write_key(key_path);
     wait_count(STATE, "value=On\n", 1);
     usleep(100000);
-    assert(count_in(STATE, "\n") == 4 && count_in(STATE, pid_line) == 1 && read_state_supervisor_pid() == sup);
+    /* Who writes it: the pid, and when that process started, as another may have the pid after a power cut. */
+    (void)snprintf(start_line, sizeof start_line, "\nstart=%llu\n", start_time(sup));
+    assert(count_in(STATE, "\n") == 5 && count_in(STATE, pid_line) == 1 && read_state_supervisor_pid() == sup);
+    assert(count_in(STATE, start_line) == 1);
     write_config("source=usb\n");
     wait_count(STATE, "value=No adapter\n", 1);
     assert(run_toggle() == 0);

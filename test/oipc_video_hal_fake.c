@@ -83,6 +83,7 @@ static struct {
     fake_submit_t submit[FAKE_SUBMIT_MAX];
     unsigned submit_n;
     unsigned submit_delay_us;
+    int stalled;
 } G;
 
 struct fake_mem {
@@ -252,6 +253,9 @@ static int fake_decstrm(void *vdec, void *req)
     if (G.submit_delay_us > 0u) {
         usleep(G.submit_delay_us);
     }
+    if (G.stalled) {
+        return 0; /* taken, and never given back */
+    }
     const uint32_t slen = FAKE_U32(strm, FAKE_STRM_LEN);
     fake_mem *smem = FAKE_PTR(strm, FAKE_STRM_MEM);
     if (G.submit_n < FAKE_SUBMIT_MAX && smem && smem->va && slen > 0u && slen <= FAKE_SUBMIT_BUF) {
@@ -388,6 +392,11 @@ int oipc_video_hal_fake_submit_get(unsigned i, const uint8_t **data, size_t *len
         *codec = G.submit[i].codec;
     }
     return 0;
+}
+
+void oipc_video_hal_fake_set_stalled(int stalled)
+{
+    G.stalled = stalled;
 }
 
 void oipc_video_hal_fake_set_submit_delay_us(unsigned delay_us)

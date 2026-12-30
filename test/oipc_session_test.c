@@ -362,7 +362,7 @@ static void test_starts_children(const char *fake_bin)
     assert(strstr(rx_log, "gs.key") != NULL);
     assert(strstr(rx_log, "-a 5602") != NULL);
     assert(strstr(view_log, "-p 5600") != NULL);
-    assert(strstr(view_log, "-c h265") != NULL);
+    assert(strstr(view_log, "-c auto") != NULL);
     assert(strstr(sup_log, "counters") != NULL);
     assert_no_key_bytes(sup_log);
     free(usb_log);

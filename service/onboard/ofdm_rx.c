@@ -1352,6 +1352,13 @@ void ofdm_rx_flush(ofdm_rx_t *rx)
     }
 }
 
+int32_t ofdm_rx_cfo_hz(const ofdm_rx_t *rx)
+{
+    if (!rx || !rx->have_tracked_cfo) return 0;
+    const uint32_t rate = rx->cfg.sample_rate ? rx->cfg.sample_rate : OFDM_SAMPLE_RATE_IN;
+    return (int32_t)((int64_t)rx->tracked_cfo_hz * rate / OFDM_SAMPLE_RATE_IN);
+}
+
 const ofdm_stage_stats_t *ofdm_rx_stats(const ofdm_rx_t *rx)
 {
     return rx ? &rx->stats : NULL;

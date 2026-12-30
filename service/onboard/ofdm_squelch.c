@@ -552,6 +552,49 @@ static void idle_tail_update(ofdm_rx_t *rx, const int8_t *samples, size_t n_samp
     }
 }
 
+/* A low-pass filter of the channel's width, 192/125 samples per hertz of it: half the power at 0.96 of its edge, below a
+ * hundredth from 1.11 on, where the next Wi-Fi channel begins. Symmetric; the sum is 128. */
+#define SQ_TAPS 32u
+static const int8_t k_channel[SQ_TAPS] = {
+    0, 0, 1, 0, -1, 1, 0, -3, 2, 2, -6, 3, 7, -15, 4, 69, 69, 4, -15, 7, 3, -6, 2, 2, -3, 0, 1, -1, 0, 1, 0, 0
+};
+
+/* One antenna's stream at 20 MHz takes in part of the next Wi-Fi channel. AC power of the block at pos inside our channel
+ * only, or a station there opens a burst and hides the preamble of ours. Every second sample is enough for a mean. */
+static uint32_t channel_power(const ofdm_rx_t *rx, const int8_t *samples, size_t pos, size_t blk)
+{
+    int8_t raw[(SQ_TAPS + OFDM_SQUELCH_BLOCK) * 2u], wi[SQ_TAPS + OFDM_SQUELCH_BLOCK], wq[SQ_TAPS + OFDM_SQUELCH_BLOCK];
+    const size_t seen = pos + rx->idle_tail_n, before = seen < SQ_TAPS ? seen : SQ_TAPS, missing = SQ_TAPS - before;
+    if (missing) memset(raw, 0, missing * 2u);
+    copy_raw_before(rx, samples, pos, 2u, before, raw + missing * 2u);
+    memcpy(raw + SQ_TAPS * 2u, samples + pos * 2u, blk * 2u);
+    extract_raw_span(raw, SQ_TAPS + blk, FIQ1_FMT_IQ8, 0, wi, wq);
+
+    uint64_t sum_sq = 0;
+    int64_t si = 0, sq = 0;
+    size_t n = 0;
+    for (size_t i = 1; i <= blk; i += 2u, n++) {
+        int32_t yi = 0, yq = 0;
+#if defined(__ARM_FEATURE_DOTPROD) && defined(__ARM_NEON)
+        const int8x16_t c0 = vld1q_s8(k_channel), c1 = vld1q_s8(k_channel + 16);
+        yi = vaddvq_s32(vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(wi + i), c0), vld1q_s8(wi + i + 16), c1));
+        yq = vaddvq_s32(vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(wq + i), c0), vld1q_s8(wq + i + 16), c1));
+#else
+        for (size_t k = 0; k < SQ_TAPS; k++) {
+            yi += k_channel[k] * wi[i + k];
+            yq += k_channel[k] * wq[i + k];
+        }
+#endif
+        si += yi;
+        sq += yq;
+        sum_sq += (uint64_t)((int64_t)yi * yi + (int64_t)yq * yq);
+    }
+    if (n == 0) return 0;
+    /* A sample of s gives 128 s here, and 256 s^2 is asked for. */
+    const uint64_t dc = (uint64_t)(si * si + sq * sq) / n;
+    return sum_sq > dc ? (uint32_t)((sum_sq - dc) / (64u * n)) : 0u;
+}
+
 static void emit_burst(ofdm_rx_t *rx, ofdm_burst_cb cb1, ofdm_burst2_cb cb2,
                        ofdm_burst4_cb cb4, int dual, void *user)
 {
@@ -659,6 +702,7 @@ static void squelch_feed_impl(ofdm_rx_t *rx, const int8_t *samples, size_t n_sam
         int8_t bi2[OFDM_SQUELCH_BLOCK];
         int8_t bq2[OFDM_SQUELCH_BLOCK];
         uint8_t ant_used = 0, ant_used2 = 0;
+        uint32_t in_channel = 0;
 
         if (!rx->in_burst) {
             int want_a1 = pair_a1;
@@ -672,6 +716,7 @@ static void squelch_feed_impl(ofdm_rx_t *rx, const int8_t *samples, size_t n_sam
             uint32_t cpeak = 0;
             uint32_t cpwr = coarse_idle_power(samples + pos * bps, blk, fmt,
                                               cw_a1, &cpeak);
+            if (fmt == FIQ1_FMT_IQ8) cpwr = in_channel = channel_power(rx, samples, pos, blk);
             if (!rx->noise_init) {
                 rx->noise_q8 = cpwr < SQ_FIRST_FLOOR ? cpwr : SQ_FIRST_FLOOR;
                 rx->noise_init = 1;
@@ -727,7 +772,8 @@ static void squelch_feed_impl(ofdm_rx_t *rx, const int8_t *samples, size_t n_sam
 
         int32_t sum_i = 0, sum_q = 0;
         uint32_t e_blk = dot_i8_energy_and_sum(bi, bq, blk, &sum_i, &sum_q);
-        const uint32_t p_ac = ac_power(e_blk, sum_i, sum_q, blk);
+        uint32_t p_ac = ac_power(e_blk, sum_i, sum_q, blk);
+        if (fmt == FIQ1_FMT_IQ8) p_ac = rx->in_burst ? channel_power(rx, samples, pos, blk) : in_channel;
 
         if (!rx->in_burst) {
             const uint32_t noise_est = rx->noise_q8;

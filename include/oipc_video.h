@@ -15,6 +15,8 @@ enum oipc_video_state {
     OIPC_VIDEO_RUNNING = 0,
     OIPC_VIDEO_SIZE_CHANGED = 1,
     OIPC_VIDEO_NO_DECODER = 2,
+    OIPC_VIDEO_TOO_LARGE = 3, /* oipc_video_size() says how large */
+    OIPC_VIDEO_STALLED = 4,   /* the decoder takes no more pictures */
 };
 
 /*
@@ -25,8 +27,8 @@ enum oipc_video_state {
  *
  * width 0: the decoder is opened by the first picture that says its size, so
  * until then the goggles' own interface stays. The decoder cannot be opened a
- * second time in one process: when the size changes, the state says so and the
- * caller has to end.
+ * second time in one process: when the size changes or the decoder stops taking
+ * pictures, the state says so and the caller has to end.
  *
  * Strip mode is not wired through this glue: it never calls
  * fpvos_video_submit_strip(), and always opens video_out in whole-picture mode.
@@ -45,10 +47,12 @@ void oipc_video_destroy(struct oipc_video *v);
 struct fpvos_video_out *oipc_video_decoder(struct oipc_video *v);
 
 enum oipc_video_state oipc_video_state(const struct oipc_video *v);
-/* The size the decoder was opened with; 0 while there is none. */
+/* The size the decoder was opened with, or the one that is too large for it; 0 while there is none. */
 int oipc_video_size(const struct oipc_video *v, int *width, int *height);
 /* Pictures the decoder did not take. */
 unsigned oipc_video_refused(const struct oipc_video *v);
+/* Pictures that came whole out of the packets and were given to it. */
+unsigned oipc_video_pictures(const struct oipc_video *v);
 
 int oipc_video_rtp_input(struct oipc_video *v, const uint8_t *pkt, size_t len);
 void oipc_video_rtp_reset(struct oipc_video *v);

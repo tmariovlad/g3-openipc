@@ -28,6 +28,8 @@ static void test_codec_values(void)
     assert(!strcmp(codec, "h265"));
     assert(oipc_settings_parse_codec("h264", codec, sizeof codec) == 0);
     assert(!strcmp(codec, "h264"));
+    assert(oipc_settings_parse_codec("auto", codec, sizeof codec) == 0);
+    assert(!strcmp(codec, "auto"));
     assert(oipc_settings_parse_codec("av1", codec, sizeof codec) != 0);
     assert(oipc_settings_parse_codec(NULL, codec, sizeof codec) != 0);
 }
@@ -151,7 +153,7 @@ static void test_load_invalid_ignored(void)
     assert(s.channel == OIPC_SETTINGS_CHANNEL_DEFAULT);
     assert(s.width_mhz == OIPC_SETTINGS_WIDTH_DEFAULT);
     assert(s.link_id == OIPC_SETTINGS_LINK_ID_DEFAULT);
-    assert(!strcmp(s.codec, "h265"));
+    assert(!strcmp(s.codec, "auto"));
 
     oipc_settings_load(&s, "channel=88\n", &env);
     assert(s.channel == 88);
@@ -175,7 +177,7 @@ static void test_defaults_match_manifest(void)
     assert(s.width_mhz == 20);
     assert(s.antennas == 4);
     assert(s.link_id == 7669206u);
-    assert(!strcmp(s.codec, "h265"));
+    assert(!strcmp(s.codec, "auto"));
 }
 
 int main(void)

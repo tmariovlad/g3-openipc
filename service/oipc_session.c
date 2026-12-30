@@ -437,6 +437,35 @@ static pid_t read_state_pid(const char *path)
     return (pid_t)pid;
 }
 
+/* The first lines of the state file: who writes it. With the start time, another process that gets the same pid after a power
+ * cut is not taken for this one: the file is on flash and is still there then. */
+static int state_self(char *out, size_t cap)
+{
+    char stat[512];
+    const char *p = NULL;
+    unsigned long long start = 0;
+    size_t n = 0;
+    FILE *f = fopen("/proc/self/stat", "r");
+
+    if (f != NULL) {
+        n = fread(stat, 1, sizeof stat - 1u, f);
+        fclose(f);
+    }
+    stat[n] = '\0';
+    p = strrchr(stat, ')'); /* the name before it may have spaces */
+    for (int field = 2; p != NULL && field < 22; field++) {
+        p = strchr(p, ' ');
+        if (p != NULL) {
+            p++;
+        }
+    }
+    if (p != NULL) {
+        start = strtoull(p, NULL, 10);
+    }
+    return start == 0 ? snprintf(out, cap, "pid=%d\n", (int)getpid())
+                      : snprintf(out, cap, "pid=%d\nstart=%llu\n", (int)getpid(), start);
+}
+
 static void remove_state_file(const char *path)
 {
     (void)unlink(path);
@@ -652,7 +681,7 @@ static int session_toggle(void)
                 _exit(1);
             }
             g_state_lock_fd = lfd;
-            (void)snprintf(msg, sizeof msg, "pid=%d\n", (int)getpid());
+            (void)state_self(msg, sizeof msg);
             if (ftruncate(lfd, 0) != 0) {
                 release_state_lock(state_path);
                 close(ready_pipe[1]);
@@ -906,12 +935,14 @@ static void tell_state(const char *tone, const char *value, const char *detail)
 {
     static char told[256];
     char text[sizeof told];
+    char self[64];
     int n;
 
     if (g_state_lock_fd < 0) {
         return;
     }
-    n = snprintf(text, sizeof text, "pid=%d\ntone=%s\nvalue=%s\ndetail=%s\n", (int)getpid(), tone, value, detail);
+    (void)state_self(self, sizeof self);
+    n = snprintf(text, sizeof text, "%stone=%s\nvalue=%s\ndetail=%s\n", self, tone, value, detail);
     if (n <= 0 || n >= (int)sizeof text || strcmp(text, told) == 0) {
         return;
     }
@@ -934,7 +965,7 @@ static void tell_session(const oipc_session_children *ch, int64_t now, int min_u
     } else if (onboard && ch->radio_loads_failed >= OIPC_SESSION_RADIO_LOADS) {
         tell_state("red", "Radio stopped", "It failed several times. Change a setting, or switch off and on again");
     } else if (onboard && ch->radio_refused && up < min_uptime_ms) {
-        tell_state("amber", "Radio waits", "Analog off, an O4 aircraft armed, or too warm: see " OIPC_SESSION_LOG_NAME);
+        tell_state("amber", "Radio waits", "ANALOG is on, an O4 aircraft is armed, or too warm: see " OIPC_SESSION_LOG_NAME);
     } else if (onboard && ch->radio_loads_failed > 0 && up < radio_min_uptime_ms) {
         (void)snprintf(detail, sizeof detail, "The internal radio failed %d of %d times", ch->radio_loads_failed,
                        OIPC_SESSION_RADIO_LOADS);
@@ -1294,6 +1325,8 @@ static int session_loop(void)
     const int poll_ms = env_ms("OIPC_SESSION_POLL_MS", 250, 10);
     const int backoff_base = env_ms("OIPC_SESSION_BACKOFF_BASE_MS", 500, 1);
     const int backoff_max = env_ms("OIPC_SESSION_BACKOFF_MAX_MS", 30000, 1);
+    /* DJI's live view can hold the video plane for some seconds; the picture must not wait long after it lets go. */
+    const int view_backoff_max = backoff_max < 4000 ? backoff_max : 4000;
     const int agg_port = env_ms("OIPC_SESSION_AGG_PORT", OIPC_SESSION_AGG_PORT_DEFAULT, 1);
     const int client_port = env_ms("OIPC_SESSION_CLIENT_PORT", OIPC_SESSION_CLIENT_PORT_DEFAULT, 1);
     const uint8_t radio_port = (uint8_t)strtoul(env_str("OIPC_SESSION_RADIO_PORT", "0"), NULL, 10);
@@ -1419,7 +1452,7 @@ static int session_loop(void)
 
             if (reap_child(&ch.view_pid, &ctr.view_exits, &wait_st)) {
                 note_child_exit(&ch, now, min_uptime_ms, OIPC_CHILD_VIEW, wait_st);
-                apply_backoff(&ch.view_backoff_until_ms, now, backoff_base, backoff_max, ch.view_failures);
+                apply_backoff(&ch.view_backoff_until_ms, now, backoff_base, view_backoff_max, ch.view_failures);
             }
         }
 
@@ -1568,7 +1601,7 @@ static int session_loop(void)
                 ch.view_spawn_ms = now;
             } else {
                 ch.view_failures++;
-                apply_backoff(&ch.view_backoff_until_ms, now, backoff_base, backoff_max, ch.view_failures);
+                apply_backoff(&ch.view_backoff_until_ms, now, backoff_base, view_backoff_max, ch.view_failures);
             }
         }
 

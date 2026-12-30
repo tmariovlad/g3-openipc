@@ -29,8 +29,8 @@ static inline uint32_t fpvos_bits_ue(fpvos_bits *b) {
     return (1u << zeros) - 1u + fpvos_bits_get(b, zeros);
 }
 
-/* The size of the pictures in `au` (Annex B), as cropped for display. 1: found, 0: no sequence parameter set that can be
- * read in it, and `w`, `h` are left alone. */
+/* The size of the pictures in `au` (Annex B), as cropped for display. 1: found, -1: found, but larger than
+ * the decoder takes, 0: no sequence parameter set that can be read in it, and `w`, `h` are left alone. */
 static inline int fpvos_hevc_size(const uint8_t *au, size_t len, int *w, int *h) {
     size_t at = 0;
     for (; at + 5u < len; at++)
@@ -67,10 +67,10 @@ static inline int fpvos_hevc_size(const uint8_t *au, size_t len, int *w, int *h)
         width -= sx * (l + r);
         height -= sy * (t + bot);
     }
-    if (b.bit > 8u * n || width < 64u || height < 64u || width > 1920u || height > 1088u) return 0;
+    if (b.bit > 8u * n || width < 64u || height < 64u) return 0;
     *w = (int)width;
     *h = (int)height;
-    return 1;
+    return width > 1920u || height > 1088u ? -1 : 1;
 }
 
 #endif /* FPVOS_SPS_H */

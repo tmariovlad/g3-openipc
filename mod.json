@@ -9,7 +9,7 @@
   "name": "OpenIPC",
   "version": "0.1.0",
   "summary": "Receive OpenIPC (wfb-ng) video on DJI Goggles 3 with the goggles' own radio.",
-  "description": "Work in progress. The goggles' own radio receives a wfb-ng link of 10 MHz with the Analog FPV mod's radio program, or of 20 MHz with this mod's own; the Analog FPV mod must be installed and on for both, because it also tells whether an O4 aircraft is armed. The onboard radio program (oipc_onboard, service/onboard/) is compiled for the goggles but has never run on them; neither has the rest of this mod. The air unit must transmit the width that is set, with one spatial stream (MCS 0 to 7); STBC, LDPC and the short guard interval are all decoded. A USB Wi-Fi adapter is the second way to receive: that C++ program (oipc_usb) is host-tested only against stubs and is not in build.bins because stock tinkerglass cannot produce it yet. Both radio programs feed one wfb-ng decryptor (oipc_rx) and RTP player (oipc_view).",
+  "description": "Work in progress. The goggles' own radio receives a wfb-ng link of 10 MHz with the Analog FPV mod's radio program, or of 20 MHz with this mod's own; the Analog FPV mod must be installed for both, because it also tells whether an O4 aircraft is armed, but not in use: choose an O4 entry in DJI's Select Aircraft, not ANALOG. The onboard radio program (oipc_onboard, service/onboard/) is compiled for the goggles but has never run on them; neither has the rest of this mod. The air unit must transmit the width that is set, with one spatial stream (MCS 0 to 7); STBC, LDPC and the short guard interval are all decoded. A USB Wi-Fi adapter is the second way to receive: that C++ program (oipc_usb) is host-tested only against stubs and is not in build.bins because stock tinkerglass cannot produce it yet. Both radio programs feed one wfb-ng decryptor (oipc_rx) and RTP player (oipc_view).",
   "authors": [
     {
       "name": "wdunn001",
@@ -20,7 +20,8 @@
   "maturity": "alpha",
   "default": false,
   "requires": {
-    "core.menu": "^1.0.0"
+    "core.menu": "^1.0.0",
+    "analog": ">=0.3.0 <1.0.0"
   },
   "capabilities": [
     "restarts the goggles' O4 radio with a receive program in its RAM while it runs (the Analog FPV mod's, or this mod's own for 20 MHz), and with DJI's firmware afterwards",
@@ -145,7 +146,7 @@
       "default": "onboard",
       "options": ["onboard", "usb"],
       "live": true,
-      "help": "onboard: the goggles' own radio; needs the Analog FPV mod installed and on. usb: an RTL8812EU adapter, unavailable in this release."
+      "help": "onboard: the goggles' own radio; needs the Analog FPV mod installed, and an O4 entry chosen in Select Aircraft, not ANALOG. usb: an RTL8812EU adapter, unavailable in this release."
     },
     "channel": {
       "type": "int",
@@ -181,17 +182,18 @@
       "max": 16777215,
       "step": 1,
       "live": true,
-      "help": "wfb-ng link domain (24-bit); must match the air unit. 7669206 is OpenIPC's."
+      "help": "wfb-ng link domain (24-bit); must match the air unit. 7669206 is OpenIPC's. Easier from a PC: tg config openipc link_id=7669206."
     },
     "codec": {
       "type": "enum",
       "label": "Video codec",
-      "default": "h265",
-      "options": ["h265", "h264"],
+      "default": "auto",
+      "options": ["auto", "h265", "h264"],
       "live": true,
-      "help": "Decoder input: H.265 or H.264 RTP from oipc_rx."
+      "help": "auto: whichever the air unit sends. h265 or h264: only that one."
     }
   },
-  "home": { "glyph": "signal", "status": "session.state", "idle": "Off", "hint": "Switch it on under OpenIPC" },
+  "home": { "glyph": "signal", "status": "session.state", "idle": "Off", "hint": "Switch it on under OpenIPC",
+    "logs": [{ "label": "OpenIPC", "file": "openipc.log" }] },
   "page": { "status": true }
 }

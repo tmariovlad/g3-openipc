@@ -94,7 +94,8 @@ commit `6511e516c225375950d3e0d9d5ceb6f2df4fd497`
     for heat is not followed by the next start a degree lower. It is watched
     during the load too.
   - No start while it cannot be known whether an O4 aircraft is armed. The Analog
-    mod writes that, so that mod must be installed and on. Looked at again right
+    mod writes that, also while it is off, so that mod must be installed. With ANALOG
+    chosen in Select Aircraft it uses the radio, and we refuse. Looked at again right
     before the reset; if one was armed since, DJI's service starts again and the
     radio is not reset at all.
   - A start that was refused before the radio was touched ends with exit code 3. The session
@@ -177,6 +178,12 @@ tests is `test/onboard/fake_radio.c`; nothing has run on goggles.**
   the top 8 (packing shift 4), the scale of the 10 MHz stream; the client passes
   them on as they are. Frames with another shift, as OpenOFDM's program sends
   them, are brought to that scale.
+- **The next Wi-Fi channel.** Its station's signal begins 11 MHz from our middle, and
+  the stream takes in 15. Such a station must not open a burst, or our frame's preamble
+  is lost in the middle of it. So for one stream the squelch measures the power behind a
+  low-pass filter of the channel's width (`channel_power()`); the samples that are
+  decoded stay as they were. A real recording of 263 packets, with a station 20 MHz
+  higher on the air for 27 % of the time, gave 212 of them without a filter.
 - **Gain.** Fixed at +20 dB. By OpenOFDM's figures (`view/gain.h`, measured at half
   this bandwidth) rounding to 8 bits is 4.6 steps of 2047 and the receiver's noise
   0.33 at 0 dB, 3 dB more here: they are equal at +20 dB, which costs the weakest
@@ -189,8 +196,8 @@ tests is `test/onboard/fake_radio.c`; nothing has run on goggles.**
   Wi-Fi.
 - **Frequency offset.** The radio's tuning steps are 500 kHz above the channels,
   so the signal should come at -500 kHz; its oscillator can move it back
-  (`IQP_F_NCO_500K`, which OpenOFDM uses). Others measured the opposite once: the
-  samples centred without the shift, 481 kHz off with it. The decoder must
+  (`IQP_F_NCO_500K`, which OpenOFDM uses). The log has what was found, in Hz, as
+  `cfo` in the `sdr:` line. The decoder must
   therefore tolerate 500 kHz to either side plus both crystals, about 730 kHz; it
   does in the tests. The shift is off by default: the decoder subtracts each
   packet's mean, which removes the tuner's own leak only while that is at 0 Hz.

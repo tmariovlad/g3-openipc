@@ -130,13 +130,16 @@ static void sp2_deadline_ms(struct timespec *out, int timeout_ms)
     }
 }
 
+#define SP2_BURST_PAD         32u     /* zeros behind each array: the decoder reads whole vectors */
+/* The samples of the waiting bursts share one ring: 48 of the longest bursts of one antenna, or 9 of four, 100 ms. A place for
+ * the longest burst in every slot would come to 91 MB, about what the goggles have free. */
+#define SP2_RING_BYTES        (SP2_BURST_SLOTS * 2u * (OFDM_MAX_BURST_RAW + 2u * SP2_BURST_PAD))
+
 typedef struct {
-    int8_t   i_raw[OFDM_MAX_BURST_RAW + 32u];
-    int8_t   q_raw[OFDM_MAX_BURST_RAW + 32u];
-    int8_t   i_raw2[OFDM_MAX_BURST_RAW + 32u];
-    int8_t   q_raw2[OFDM_MAX_BURST_RAW + 32u];
-    int8_t   raw_iq8x4[OFDM_MAX_BURST_RAW * 8u + 32u];
-    uint8_t  has_raw4;
+    int8_t  *i_raw, *q_raw;     /* in the ring */
+    int8_t  *i_raw2, *q_raw2;   /* of a second antenna, or NULL */
+    int8_t  *raw_iq8x4;         /* of all four antennas, or NULL */
+    size_t   ring_end;
     size_t   n_raw;
     uint8_t  ant_used;
     uint8_t  ant_used2;   /* 0xFF = single-antenna burst */
@@ -204,7 +207,9 @@ typedef struct {
 
     /* Burst queue (inline Stage A squelch -> 3x OFDM workers) */
     sp2_burst_slot_t *burst_q;
+    int8_t *ring;
     size_t b_head, b_tail, b_count;
+    size_t b_old, b_used;       /* the oldest slot whose samples are still needed, and how many from there on */
     uint32_t q_max_win;
     uint64_t b_next_seq;
     uint64_t b_drops;
@@ -250,6 +255,8 @@ typedef struct {
     uint64_t dec_attempts;
     uint64_t usb_lost;
     uint64_t usb_restarts;
+    uint64_t paused;            /* how often the radio itself stopped the stream */
+    int cfo_hz;
     uint64_t last_rx_ok_us;
     uint64_t last_cpu_ns;
     uint64_t last_wall_ns;
@@ -257,6 +264,7 @@ typedef struct {
     int thermal_c;
     uint64_t ht_refused[SP2_REFUSALS];
     int refused_said[SP2_REFUSALS];
+    int no_rt_said;
 
     /* Burst-active + unconditional raw-ADC AGC accumulator (feeder/squelch thread only). */
     double   agc_rms_sum;
@@ -474,6 +482,34 @@ typedef struct {
     sp2_frames_t frames;
 } sp2_worker_cb_t;
 
+/* Room for need bytes in one piece, or NULL while there is none. Bursts are decoded side by side and end in any order, but their
+ * room is given back in the order in which it was taken. */
+static int8_t *sp2_ring_place(sp2_ctx_t *s, size_t need)
+{
+    while (s->b_used > 0u && !s->burst_q[s->b_old].busy) {
+        s->b_old = (s->b_old + 1u) % SP2_BURST_SLOTS;
+        s->b_used--;
+    }
+    if (s->b_used == SP2_BURST_SLOTS || need > SP2_RING_BYTES) return NULL;
+    if (s->b_used == 0u) return s->ring;
+    const size_t from = (size_t)(s->burst_q[s->b_old].i_raw - s->ring);
+    const size_t to = s->burst_q[(s->b_tail + SP2_BURST_SLOTS - 1u) % SP2_BURST_SLOTS].ring_end;
+    if (to > from) {
+        if (SP2_RING_BYTES - to >= need) return s->ring + to;
+        return from >= need ? s->ring : NULL;
+    }
+    return from - to >= need ? s->ring + to : NULL;
+}
+
+static int8_t *sp2_ring_put(int8_t **at, const int8_t *from, size_t n)
+{
+    int8_t *const to = *at;
+    memcpy(to, from, n);
+    memset(to + n, 0, SP2_BURST_PAD);
+    *at += (n + SP2_BURST_PAD + 15u) & ~(size_t)15u;
+    return to;
+}
+
 static void sp2_on_burst_common(sp2_ctx_t *s,
                                 const int8_t *i1, const int8_t *q1,
                                 const int8_t *i2, const int8_t *q2,
@@ -514,8 +550,12 @@ static void sp2_on_burst_common(sp2_ctx_t *s,
     __atomic_store_n(&s->active_ant, (int)ant1, __ATOMIC_RELAXED);
 
     pthread_mutex_lock(&s->b_mu);
+    const size_t need1 = (n_raw + SP2_BURST_PAD + 15u) & ~(size_t)15u, need4 = raw_iq8x4 ? n_raw * 8u + SP2_BURST_PAD : 0u;
+    const int two = !raw_iq8x4 && ant2 != 0xFFu && i2 && q2;
+    const size_t need = need1 * (two ? 4u : 2u) + ((need4 + 15u) & ~(size_t)15u);
+    int8_t *at = sp2_ring_place(s, need);
 #ifdef __ANDROID__
-    if (s->b_count == SP2_BURST_SLOTS || s->burst_q[s->b_tail].busy) {
+    if (!at) {
         /* Non-blocking drop-if-full so squelch stays real-time on hardware. */
         __atomic_fetch_add(&s->b_drops, 1u, __ATOMIC_RELAXED);
         pthread_mutex_unlock(&s->b_mu);
@@ -523,35 +563,23 @@ static void sp2_on_burst_common(sp2_ctx_t *s,
     }
 #else
     /* Offline host replay waits for a worker slot so ASan runs stay lossless. */
-    while ((s->b_count == SP2_BURST_SLOTS || s->burst_q[s->b_tail].busy) &&
-           !__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
+    while (!at && !__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
         pthread_cond_wait(&s->b_space_cv, &s->b_mu);
+        at = sp2_ring_place(s, need);
     }
-    if (__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
+    if (!at || __atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
         pthread_mutex_unlock(&s->b_mu);
         return;
     }
 #endif
     sp2_burst_slot_t *slot = &s->burst_q[s->b_tail];
-    memcpy(slot->i_raw, i1, n_raw);
-    memcpy(slot->q_raw, q1, n_raw);
-    memset(slot->i_raw + n_raw, 0, 32u);
-    memset(slot->q_raw + n_raw, 0, 32u);
-    if (raw_iq8x4) {
-        memcpy(slot->raw_iq8x4, raw_iq8x4, n_raw * 8u);
-        slot->has_raw4 = 1u;
-        slot->ant_used2 = ant2;
-    } else if (ant2 != 0xFFu && i2 && q2) {
-        memcpy(slot->i_raw2, i2, n_raw);
-        memcpy(slot->q_raw2, q2, n_raw);
-        memset(slot->i_raw2 + n_raw, 0, 32u);
-        memset(slot->q_raw2 + n_raw, 0, 32u);
-        slot->has_raw4 = 0u;
-        slot->ant_used2 = ant2;
-    } else {
-        slot->has_raw4 = 0u;
-        slot->ant_used2 = 0xFFu;
-    }
+    slot->ring_end = (size_t)(at - s->ring) + need;
+    slot->i_raw = sp2_ring_put(&at, i1, n_raw);
+    slot->q_raw = sp2_ring_put(&at, q1, n_raw);
+    slot->i_raw2 = two ? sp2_ring_put(&at, i2, n_raw) : NULL;
+    slot->q_raw2 = two ? sp2_ring_put(&at, q2, n_raw) : NULL;
+    slot->raw_iq8x4 = raw_iq8x4 ? sp2_ring_put(&at, raw_iq8x4, n_raw * 8u) : NULL;
+    slot->ant_used2 = raw_iq8x4 || two ? ant2 : 0xFFu;
     slot->n_raw = n_raw;
     slot->ant_used = ant1;
     slot->seq = s->b_next_seq++;
@@ -559,6 +587,7 @@ static void sp2_on_burst_common(sp2_ctx_t *s,
     slot->busy = 1;
     s->b_tail = (s->b_tail + 1u) % SP2_BURST_SLOTS;
     s->b_count++;
+    s->b_used++;
     if ((uint32_t)s->b_count > s->q_max_win) s->q_max_win = (uint32_t)s->b_count;
     pthread_cond_signal(&s->b_cv);
     pthread_mutex_unlock(&s->b_mu);
@@ -663,8 +692,15 @@ static void *sp2_worker_thread(void *arg)
 {
     sp2_ctx_t *s = (sp2_ctx_t *)arg;
 #ifdef __ANDROID__
-    /* Yield CPU headroom to the tiny I/O-bound AU-submit thread and main RX loop. */
-    (void)setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 4);
+    /* DJI's services take whole cores for a moment, and a burst that waits meanwhile is lost. Raven measured it on these
+     * goggles: 162 dropped fields in 30 s at nice 0, 83 at nice -10 and none with real-time priority 1. The USB reader stays
+     * above, so that a burst that takes long to decode cannot stop the samples. */
+    const struct sched_param sp = { .sched_priority = 1 };
+    if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) != 0) {
+        const int nice_ok = setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), -10) == 0;
+        if (!__atomic_exchange_n(&s->no_rt_said, 1, __ATOMIC_RELAXED))
+            fprintf(stderr, "oipc_onboard: no real-time priority for decoding%s\n", nice_ok ? ", nice -10 instead" : " and none above the others");
+    }
 #endif
     sp2_worker_cb_t cb;
     memset(&cb, 0, sizeof(cb));
@@ -722,7 +758,7 @@ static void *sp2_worker_thread(void *arg)
             cb.ts_ms = (uint32_t)((enq_us >= s->t0_us) ? ((enq_us - s->t0_us) / 1000ULL) : 0ULL);
         }
         /* Decode directly from the owned queue slot (zero worker-side copy of up to 213 KB). */
-        if (slot->has_raw4) {
+        if (slot->raw_iq8x4) {
             (void)ofdm_rx_decode_burst_div4(rx, slot->i_raw, slot->q_raw,
                                             slot->raw_iq8x4, local_n, local_a1, local_a2);
         } else if (local_a2 != 0xFFu && local_a2 != local_a1) {
@@ -742,6 +778,7 @@ static void *sp2_worker_thread(void *arg)
         if (cur->fcs_ok > prev_fcs_ok) {
             __atomic_fetch_add(&s->fcs_ok, cur->fcs_ok - prev_fcs_ok, __ATOMIC_RELAXED);
             prev_fcs_ok = cur->fcs_ok;
+            __atomic_store_n(&s->cfo_hz, (int)ofdm_rx_cfo_hz(rx), __ATOMIC_RELAXED);
             __atomic_store_n(&s->last_rx_ok_us, sp2_now_us(), __ATOMIC_RELEASE);
         }
         uint64_t now[SP2_REFUSALS], add[SP2_REFUSALS], any = 0;
@@ -1243,13 +1280,11 @@ static int sp2_stream_chunk(sp2_ctx_t *s, sp2_usb_t *u, const sp2_req_t *q, cons
     }
     if (fmt != st_want->fmt || fbytes > SP2_RADIO_FRAME_MAX) return -1;
     if (st_want->fmt == SP2_IQP_FMT_IQ88 && four != ((r.status & OIPC_HOOK_STATUS_FOUR) != 0u)) return -1;
-    /* The 20 MHz program's statistics are longer and may grow; only their beginning is used. */
-    uint32_t more_stats = 0;
-    if (st_want->fmt == SP2_IQP_FMT_IQ88) {
-        const uint32_t stats = r.len - q->a[0] * fbytes;
-        if (stats < sizeof(struct sp2_iqp_stats) || stats > SP2_IQP_STATS_MAX) return -1;
-        more_stats = stats - (uint32_t)sizeof(struct sp2_iqp_stats);
-    }
+    /* The statistics at the end are longer in the 20 MHz program and in the Analog mod since its version 0.7.0, and may grow:
+     * the answer says how long it is. Only their beginning is used. */
+    const uint32_t stats = r.len - q->a[0] * fbytes;
+    if (stats < sizeof(struct sp2_iqp_stats) || stats > SP2_IQP_STATS_MAX) return -1;
+    const uint32_t more_stats = stats - (uint32_t)sizeof(struct sp2_iqp_stats);
     if (next && sp2_ask(u, next) < 0) return -1;
 
     for (uint32_t i = 0; i < q->a[0]; i++) {
@@ -1286,6 +1321,7 @@ static int sp2_stream_chunk(sp2_ctx_t *s, sp2_usb_t *u, const sp2_req_t *q, cons
         return -1;
     }
     __atomic_fetch_add(&s->usb_lost, st.lost, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&s->paused, st.pauses, __ATOMIC_RELAXED);
     return more_stats > 0u ? sp2_read_exact(u, fbuf, more_stats, SP2_ANSWER_MS, &s->stop) : 0;
 }
 
@@ -1350,7 +1386,8 @@ static void *sp2_usb_feeder_thread(void *arg)
 {
     sp2_ctx_t *s = (sp2_ctx_t *)arg;
     struct sched_param sp = { .sched_priority = 10 };
-    (void)pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+    if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) != 0)
+        fprintf(stderr, "oipc_onboard: no real-time priority for the USB reader: samples may be lost\n");
 
     sp2_usb_t *u = (sp2_usb_t *)calloc(1, sizeof(*u));
     uint8_t *fbuf = (uint8_t *)malloc(SP2_RADIO_FRAME_MAX);
@@ -1507,7 +1544,7 @@ static void *sp2_usb_feeder_thread(void *arg)
             sp2_fatal(s, EIO, "sparrow2_sdr: USB stream failed 3 times -- restoring O4");
             break;
         }
-        s->usb_restarts++;
+        __atomic_fetch_add(&s->usb_restarts, 1u, __ATOMIC_RELAXED);
         usleep(300000);
         uint8_t junk[16384];
         struct usbdevfs_bulktransfer b = { .ep = (unsigned)u->ep_in, .len = sizeof(junk), .timeout = 50, .data = junk };
@@ -1603,6 +1640,7 @@ static void sp2_free_ctx(sp2_ctx_t *s)
     pthread_cond_destroy(&s->o_cv);
     ofdm_ant_shared_destroy(s->ant_shared);
     free(s->burst_q);
+    free(s->ring);
     free(s->out_q);
     free(s);
 }
@@ -1656,7 +1694,7 @@ static int sp2_may_start(const sp2_ctx_t *s, char *err, size_t errlen)
     const oipc_aircraft air = oipc_aircraft_state(s->analog_dir, s->run_root);
     if (air != OIPC_AIRCRAFT_NONE) {
         snprintf(err, errlen, "%s", air == OIPC_AIRCRAFT_ARMED ? "an O4 aircraft is armed"
-                 : "cannot tell whether an O4 aircraft is armed: the Analog FPV mod must be on");
+                 : "cannot tell whether an O4 aircraft is armed: the Analog FPV mod must be installed");
         return -1;
     }
     int milli[OIPC_SOC_SENSORS];
@@ -1831,9 +1869,10 @@ static int sparrow2_open(falcon_rx_transport_t *t, falcon_rx_transport_opts_t *o
     sp2_cond_init_mono(&s->o_cv);
 
     s->burst_q = (sp2_burst_slot_t *)malloc(SP2_BURST_SLOTS * sizeof(*s->burst_q));
+    s->ring = (int8_t *)malloc(SP2_RING_BYTES);
     s->out_q = (sp2_out_slot_t *)malloc(SP2_OUT_SLOTS * sizeof(*s->out_q));
     s->ant_shared = ofdm_ant_shared_create();
-    if (!s->burst_q || !s->out_q || !s->ant_shared) {
+    if (!s->burst_q || !s->ring || !s->out_q || !s->ant_shared) {
         sp2_free_ctx(s);
         errno = ENOMEM;
         return -1;
@@ -2070,7 +2109,8 @@ static int sparrow2_format_stats(falcon_rx_transport_t *t, char *out, size_t cap
     int n = snprintf(out, cap,
                      "sdr: ch=%d ant=%s gain=%d agc=%d bw=%u bursts=%llu fcs_ok=%llu fcs_bad=%llu "
                      "usb_lost=%llu ring_drop=%llu cpu_pct=%.1f q_max=%u p95_ms=%.1f hdd_pct=%.1f "
-                     "hdd_skip=%llu mrc_retry=%llu mrc_ok=%llu mrc_skip=%llu reorder_to=%llu reorder_drop=%llu frame_drop=%llu clip=%d",
+                     "hdd_skip=%llu mrc_retry=%llu mrc_ok=%llu mrc_skip=%llu reorder_to=%llu reorder_drop=%llu frame_drop=%llu clip=%d "
+                     "usb_restarts=%llu paused=%llu cfo=%d",
                      s->channel, which, __atomic_load_n(&s->live_gain_db, __ATOMIC_RELAXED), s->agc_en,
                      (unsigned)s->bw_code,
                      (unsigned long long)bursts,
@@ -2083,7 +2123,9 @@ static int sparrow2_format_stats(falcon_rx_transport_t *t, char *out, size_t cap
                      (unsigned long long)mrc_r, (unsigned long long)mrc_ok,
                      (unsigned long long)mrc_skip,
                      (unsigned long long)reorder_to, (unsigned long long)reorder_drop,
-                     (unsigned long long)__atomic_load_n(&s->frame_drop, __ATOMIC_RELAXED), clip_now);
+                     (unsigned long long)__atomic_load_n(&s->frame_drop, __ATOMIC_RELAXED), clip_now,
+                     (unsigned long long)__atomic_load_n(&s->usb_restarts, __ATOMIC_RELAXED),
+                     (unsigned long long)__atomic_load_n(&s->paused, __ATOMIC_RELAXED), __atomic_load_n(&s->cfo_hz, __ATOMIC_RELAXED));
     if (n > 0 && (size_t)n < cap && tc > 0) {
         int m = snprintf(out + n, cap - (size_t)n, " temp=%dC", tc);
         if (m > 0) n += m;

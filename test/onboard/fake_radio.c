@@ -158,8 +158,11 @@ static void kill_guardian(const char *when)
 
 static unsigned sample_bytes(uint32_t fmt) { return fmt == FMT_IQ8X4 ? 8u : 2u; }
 static uint32_t asked_fmt(const req_t *q) { return (q->a[3] & F_IQ88) == F_IQ88 ? FMT_IQ88 : FMT_IQ8X4; }
-/* The program of the 20 MHz stream counts more than the Analog mod's. */
-static unsigned stats_bytes(uint32_t fmt) { return fmt == FMT_IQ88 ? 96u : 56u; }
+/* The Analog mod's program has 72 bytes of counts since its version 0.7.0 and had 56 before; the 20 MHz stream's has more. */
+static unsigned stats_bytes(uint32_t fmt)
+{
+    return fmt == FMT_IQ88 ? 96u : getenv("OIPC_FAKE_RADIO_OLD_ANALOG") ? 56u : 72u;
+}
 
 static int combined(const req_t *q) { return asked_fmt(q) == FMT_IQ88 && (q->a[3] & OIPC_HOOK_F_FOUR); }
 

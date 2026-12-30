@@ -100,6 +100,15 @@ typedef struct oipc_rx {
     int out_sock;
     struct sockaddr_in out_addr;
 
+    /* What came in, for the line in the log. */
+    struct {
+        unsigned long long packets;
+        unsigned long long sessions;       /* accepted, repeated ones too */
+        unsigned long long sessions_bad;   /* not opened by the key, or of another link */
+        unsigned long long undecryptable;  /* data without a session, or that its key does not open */
+        unsigned long long repaired;       /* by error correction */
+        unsigned long long sent;
+    } seen;
 } oipc_rx;
 
 static void send_to_socket(oipc_rx *rx, const uint8_t *payload, uint16_t packet_size)
@@ -144,6 +153,7 @@ static void emit_fec_fragment(oipc_rx *rx, int ring_idx, int fragment_idx)
     }
     if ((phdr.flags & OIPC_WFB_PACKET_FEC_ONLY) == 0) {
         send_to_socket(rx, payload, packet_size);
+        rx->seen.sent++;
         RX_HIT(data_emit);
     }
 }
@@ -200,6 +210,7 @@ static void apply_fec(oipc_rx *rx, int ring_idx)
         ring->fragment_map[repaired_idx[i]] = max_frag;
     }
     RX_HIT(data_fec_apply);
+    rx->seen.repaired += (unsigned)repaired_count;
 }
 
 static void close_block(oipc_rx *rx, int ring_idx)
@@ -414,6 +425,7 @@ static void process_data_packet(oipc_rx *rx, const uint8_t *buf, size_t size, co
 
     if (rx->fec_p == NULL) {
         RX_HIT(data_no_fec);
+        rx->seen.undecryptable++;
         return;
     }
 
@@ -428,6 +440,7 @@ static void process_data_packet(oipc_rx *rx, const uint8_t *buf, size_t size, co
             (unsigned long long)(size - oipc_wblock_hdr_wire_size()), buf,
             (unsigned long long)oipc_wblock_hdr_wire_size(), buf + 1, rx->session_key) != 0) {
         RX_HIT(data_decrypt_fail);
+        rx->seen.undecryptable++;
         return;
     }
 
@@ -615,6 +628,7 @@ void oipc_rx_process_packet(oipc_rx *rx, const uint8_t *buf, size_t size, const 
                             const struct sockaddr_in *sender)
 {
     RX_HIT(entry);
+    rx->seen.packets++;
     if (size == 0 || size > OIPC_MAX_FORWARDER_PACKET) {
         RX_HIT(reject_size);
         return;
@@ -631,7 +645,11 @@ void oipc_rx_process_packet(oipc_rx *rx, const uint8_t *buf, size_t size, const 
         return;
 
     case OIPC_WFB_PACKET_SESSION:
-        (void)handle_session(rx, buf, size);
+        if (handle_session(rx, buf, size) == 0) {
+            rx->seen.sessions++;
+        } else {
+            rx->seen.sessions_bad++;
+        }
         return;
 
     case OIPC_WFB_PACKET_DEDUP_STATS:
@@ -731,6 +749,8 @@ static int open_rx_socket(int port)
     struct sockaddr_in saddr;
     int fd;
     int opt = 1;
+    /* The radio side hands over what it held back for 45 ms at once. The system's default holds some 25 long packets. */
+    int buf = 1024 * 1024;
 
     fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) {
@@ -740,6 +760,7 @@ static int open_rx_socket(int port)
         close(fd);
         return -1;
     }
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
     memset(&saddr, 0, sizeof(saddr));
     saddr.sin_family = AF_INET;
     /* Loopback only: forwarder datagrams must not be accepted from other hosts. */
@@ -752,12 +773,26 @@ static int open_rx_socket(int port)
     return fd;
 }
 
+#define OIPC_RX_TELL_MS 10000u
+
+/* Packets but no session: the key or the link ID is not the air unit's. */
+static void tell(const oipc_rx *rx)
+{
+    fprintf(stderr,
+            "oipc_rx: packets=%llu sessions=%llu bad_sessions=%llu undecryptable=%llu repaired=%llu sent=%llu%s\n",
+            rx->seen.packets, rx->seen.sessions, rx->seen.sessions_bad, rx->seen.undecryptable, rx->seen.repaired,
+            rx->seen.sent,
+            rx->seen.sessions == 0 && rx->seen.sessions_bad != 0 ? " -- gs.key does not fit the air unit" : "");
+}
+
 static int network_loop(oipc_rx *rx, int srv_port)
 {
     uint8_t buf[OIPC_MAX_FORWARDER_PACKET];
     uint8_t fwd_wire[OIPC_WRXFWD_WIRE_SIZE];
     oipc_wrxfwd fwd;
     struct pollfd fds[1];
+    uint64_t tell_ms = time_ms() + OIPC_RX_TELL_MS;
+    unsigned long long told = 0;
     int fd;
 
     fd = open_rx_socket(srv_port);
@@ -793,6 +828,13 @@ static int network_loop(oipc_rx *rx, int srv_port)
             return 1;
         }
         cur = time_ms();
+        if (cur >= tell_ms) {
+            if (rx->seen.packets != told) {
+                tell(rx);
+                told = rx->seen.packets;
+            }
+            tell_ms = cur + OIPC_RX_TELL_MS;
+        }
         if (cur >= get_flush_ts(rx)) {
             flush_blocks(rx);
         }

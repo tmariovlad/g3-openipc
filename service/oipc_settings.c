@@ -47,7 +47,7 @@ void oipc_settings_defaults(oipc_settings *out)
     out->width_mhz = OIPC_SETTINGS_WIDTH_DEFAULT;
     out->antennas = OIPC_SETTINGS_ANTENNAS_DEFAULT;
     out->link_id = OIPC_SETTINGS_LINK_ID_DEFAULT;
-    (void)snprintf(out->codec, sizeof out->codec, "h265");
+    (void)snprintf(out->codec, sizeof out->codec, "auto");
 }
 
 int oipc_settings_parse_source(const char *value, oipc_settings_source *out)
@@ -70,6 +70,10 @@ int oipc_settings_parse_codec(const char *value, char *out, size_t cap)
 {
     if (value == NULL || out == NULL || cap == 0) {
         return -1;
+    }
+    if (strcmp(value, "auto") == 0) {
+        (void)snprintf(out, cap, "auto");
+        return 0;
     }
     if (strcmp(value, "h264") == 0) {
         (void)snprintf(out, cap, "h264");

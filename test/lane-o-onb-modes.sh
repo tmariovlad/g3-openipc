@@ -182,6 +182,11 @@ start all_arrive loud_noise 4 1 --mcs 1 --snr 8 --level 60 --lead 500000
 # The two chains cancel each other on some carriers of the header, a pilot among them.
 start all_arrive header_notches 48 1 --mcs 0 --stbc --bytes 100 --snr 5 --level 20
 
+# A station on the next channel is on the air when a frame begins. It must not take the place of our frame's preamble.
+start all_arrive neighbour_weak 8 1 --mcs 2 --neighbour -8
+start all_arrive neighbour_mcs2 8 1 --mcs 2 --neighbour 3 --level 20
+start all_arrive neighbour_mcs4 8 1 --mcs 4 --stbc --ldpc --neighbour 0 --level 20
+
 # The phase of a real radio does not follow a straight line.
 start all_arrive wander_mcs4 8 1 --mcs 4 --snr 20 --wander 0.3
 start all_arrive wander_mcs7 8 1 --mcs 7 --snr 28 --wander 0.3

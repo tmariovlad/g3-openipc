@@ -192,7 +192,7 @@ struct fpvos_video_out {
     uint32_t ready_n;     /* pictures since the last refresh, and the newest of them. Under mu */
     uint64_t ready_pts, ready_us;
 
-    /* 720 and 864 rows: a thread enlarges the newest picture (fpvos_enlarge.h), the display gets that. Under mu but for `enlarge`. */
+    /* 480, 720 and 864 rows: a thread enlarges the newest picture (fpvos_enlarge.h), the display gets that. Under mu but for `enlarge`. */
     int big;
     fpvos_enlarge enlarge;
     uint32_t big_limit;   /* bench: the engine "fails" after so many */
@@ -327,12 +327,22 @@ static int gui_hide_begin(void) {
     snprintf(hide_path, sizeof hide_path, "%s/" TG_FILE_GUI_HIDE, run_root);
     snprintf(ack_path, sizeof ack_path, "%s/" TG_FILE_GUI_HIDDEN, run_root);
 
-    int fd = open(hide_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-    if (fd < 0) return -1;
-    if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
-        close(fd);
-        return -1;
+    /* core.display deletes a lease that nobody holds: the file just locked may no longer be the one with that name. */
+    int fd = -1;
+    for (int tries = 0; tries < 10 && fd < 0; tries++) {
+        struct stat mine, named;
+        fd = open(hide_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        if (fd < 0) return -1;
+        if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+            close(fd);
+            return -1;
+        }
+        if (fstat(fd, &mine) != 0 || stat(hide_path, &named) != 0 || mine.st_ino != named.st_ino || mine.st_dev != named.st_dev) {
+            close(fd);
+            fd = -1;
+        }
     }
+    if (fd < 0) return -1;
     char msg[64];
     lease_line(msg, sizeof msg, 0);
     if (ftruncate(fd, 0) == 0) (void)write(fd, msg, strlen(msg));
@@ -909,9 +919,10 @@ static int cb_frame_full(void *user, void *desc) {
     return 0;
 }
 
-static int cb_error(void *user, int code) {
+static int cb_error(void *user, void *desc, uint32_t what) {
     fpvos_video_out *v = user;
-    (void)code;
+    (void)desc;
+    (void)what;
     atomic_fetch_add(&v->errors, 1);
     return 0;
 }
@@ -1185,7 +1196,7 @@ int fpvos_video_submit_strip(fpvos_video_out *v, unsigned k, unsigned overlap, c
     strip_dec *d = &v->strip[k];
     if (!d->vdec) { /* its size is in the first keyframe */
         int w = 0, h = 0;
-        if (!fpvos_hevc_size(au, len, &w, &h)) return 0;
+        if (fpvos_hevc_size(au, len, &w, &h) <= 0) return 0;
         uint8_t *copy = malloc(len);
         if (!copy) return -1;
         memcpy(copy, au, len);

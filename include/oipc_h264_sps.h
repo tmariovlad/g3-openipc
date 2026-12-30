@@ -140,12 +140,12 @@ static inline int oipc_h264_size(const uint8_t *au, size_t len, int *w, int *h)
         width -= sx * (l + r);
         height -= sy * (t + bot);
     }
-    if (b.bit > 8u * n || width < 64u || height < 64u || width > 1920u || height > 1088u) {
+    if (b.bit > 8u * n || width < 64u || height < 64u) {
         return 0;
     }
     *w = (int)width;
     *h = (int)height;
-    return 1;
+    return width > 1920u || height > 1088u ? -1 : 1;
 }
 
 #endif /* OIPC_H264_SPS_H */

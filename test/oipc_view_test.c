@@ -271,6 +271,60 @@ static void test_udp_h264_key_codec(void)
     expect(va.rc == 0, "view exit h264");
 }
 
+/* -c auto: nothing says which codec comes. Sound with sequence numbers of its own is between the video's packets. */
+static void test_auto_codec(const int port, int h264)
+{
+    static const uint8_t h264_sps[] = {0x67, 0x42, 0xc0, 0x32, 0xda, 0x01, 0x40, 0x16, 0xe4};
+    static const uint8_t h264_pps[] = {0x68, 0xce, 0x38, 0x80};
+    static const uint8_t h264_idr[] = {0x65, 0x88, 0xaa, 0xbb};
+    static const uint8_t h265_vps[] = {0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60};
+    static const uint8_t h265_sps[] = {0x42, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03,
+                                       0x00, 0x78, 0xa0, 0x02, 0x80, 0x80, 0x2d, 0x16, 0x59, 0x59, 0xa4, 0x93, 0x2b, 0xc0, 0x5a,
+                                       0x02, 0x00, 0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x03, 0x00, 0x78, 0x10};
+    static const uint8_t h265_pps[] = {0x44, 0x01, 0xc0, 0x00};
+    static const uint8_t h265_idr[] = {0x26, 0x01, 0xaf, 0x09};
+    static const uint8_t sound[] = {0xfc, 0x01, 0x02, 0x03};
+    const uint8_t *nals4[] = {h264_sps, h264_pps, h264_idr};
+    const size_t lens4[] = {sizeof h264_sps, sizeof h264_pps, sizeof h264_idr};
+    const uint8_t *nals5[] = {h265_vps, h265_sps, h265_pps, h265_idr};
+    const size_t lens5[] = {sizeof h265_vps, sizeof h265_sps, sizeof h265_pps, sizeof h265_idr};
+    const unsigned per = h264 ? 3u : 4u;
+    char port_s[16];
+    char a0[] = "oipc_view";
+    char a1[] = "-p";
+    char *argv[] = {a0, a1, port_s, NULL};
+    struct view_args va = {3, argv, -1};
+    pthread_t th;
+    const uint8_t *got = NULL;
+    size_t got_len = 0;
+    uint32_t codec = 99u;
+
+    oipc_video_hal_fake_reset();
+    setenv("OIPC_VIEW_HIDE_GUI", "0", 1);
+    setenv("OIPC_VIEW_SILENCE_MS", "5000", 1);
+    (void)snprintf(port_s, sizeof port_s, "%d", port);
+    expect(pthread_create(&th, NULL, view_thread, &va) == 0, "pthread view auto");
+    wait_view_ready();
+    for (unsigned i = 0; i < 3u * per; i++) {
+        uint8_t rtp[128];
+        size_t len = make_rtp(rtp, (uint16_t)(900u + 7u * i), 5u * i, 1, sound, sizeof sound);
+
+        rtp[1] = 98;
+        rtp[8] = 0x77;
+        expect(udp_send_rtp(port, rtp, len) == 0, "sound rtp");
+        len = make_rtp(rtp, (uint16_t)(1u + i), 100u + 3000u * (i / per), i % per == per - 1u,
+                       h264 ? nals4[i % per] : nals5[i % per], h264 ? lens4[i % per] : lens5[i % per]);
+        expect(udp_send_rtp(port, rtp, len) == 0, "auto rtp");
+    }
+    usleep(300000);
+    expect(oipc_video_hal_fake_submit_count() == 3u, "every picture beside the sound");
+    expect(oipc_video_hal_fake_submit_get(0, &got, &got_len, &codec) == 0, "auto codec readback");
+    expect(codec == (uint32_t)(h264 ? FPVOS_CODEC_H264 : FPVOS_CODEC_HEVC), "the codec that was sent");
+    oipc_view_stop();
+    expect(pthread_join(th, NULL) == 0, "join view auto");
+    expect(va.rc == 0, "view exit auto");
+}
+
 static void test_udp_key_to_decoder(void)
 {
     const int port = 37654;
@@ -649,6 +703,8 @@ int main(void)
 {
     alarm(180);
     test_udp_h264_key_codec();
+    test_auto_codec(37661, 0);
+    test_auto_codec(37662, 1);
     test_udp_key_to_decoder();
     test_udp_large_idr_packet();
     test_silence_reset_requires_key();

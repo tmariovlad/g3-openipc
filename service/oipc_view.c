@@ -7,6 +7,7 @@
 #endif
 
 #include "oipc_view.h"
+#include "oipc_stream.h"
 #include "oipc_video.h"
 #include "video_out.h"
 
@@ -24,11 +25,14 @@
 #include <sys/socket.h>
 
 /* oipc_rx already puts the packets in order; a longer wait only adds delay after a loss. */
-#define OIPC_VIEW_REORDER 8u
+#define OIPC_VIEW_REORDER 1u
 /* What comes in while the decoder opens or has no free buffer: over a second at 8 Mbit/s. */
 #define OIPC_VIEW_SOCKET_BUF (1 << 20)
 #define OIPC_VIEW_POLL_MS 250
 #define OIPC_VIEW_RX_BUF   4096u
+#define OIPC_VIEW_CODEC_AUTO (-1)
+#define OIPC_VIEW_CODEC_BAD  (-2)
+#define OIPC_VIEW_TELL_US 10000000u
 
 static volatile sig_atomic_t g_stop;
 #ifdef OIPC_VIEW_TEST
@@ -117,10 +121,10 @@ static int open_listen_socket(int port)
     return fd;
 }
 
-static enum oipc_rtp_codec parse_codec(const char *s)
+static int parse_codec(const char *s)
 {
-    if (s == NULL) {
-        return OIPC_RTP_H265;
+    if (strcmp(s, "auto") == 0) {
+        return OIPC_VIEW_CODEC_AUTO;
     }
     if (strcmp(s, "h265") == 0 || strcmp(s, "hevc") == 0) {
         return OIPC_RTP_H265;
@@ -128,7 +132,37 @@ static enum oipc_rtp_codec parse_codec(const char *s)
     if (strcmp(s, "h264") == 0 || strcmp(s, "avc") == 0) {
         return OIPC_RTP_H264;
     }
-    return (enum oipc_rtp_codec)-1;
+    return OIPC_VIEW_CODEC_BAD;
+}
+
+static const char *codec_name(int codec)
+{
+    return codec == OIPC_RTP_H264 ? "H.264" : "H.265";
+}
+
+struct view_counts {
+    unsigned long long packets;
+    unsigned long long other;
+};
+
+/* How far the stream gets: without a picture, the first of these that stays 0 says where it stops. */
+static void tell(const struct view_counts *c, const struct oipc_stream *stream, struct oipc_video *pipe)
+{
+    uint32_t decoded = 0;
+    uint32_t shown = 0;
+    uint32_t skipped = 0;
+    uint32_t errors = 0;
+    int w = 0;
+    int h = 0;
+
+    fpvos_video_stats(oipc_video_decoder(pipe), &decoded, &shown, &skipped, &errors);
+    (void)oipc_video_size(pipe, &w, &h);
+    fprintf(stderr,
+            "oipc_view: packets=%llu other_streams=%llu codec=%s size=%dx%d pictures=%u refused=%u decoded=%u "
+            "ready=%u skipped=%u errors=%u\n",
+            c->packets, c->other, stream->codec == OIPC_STREAM_UNKNOWN ? "unknown" : codec_name(stream->codec), w, h,
+            oipc_video_pictures(pipe), oipc_video_refused(pipe), (unsigned)decoded, (unsigned)shown, (unsigned)skipped,
+            (unsigned)errors);
 }
 
 static void view_shutdown(struct oipc_video *pipe)
@@ -148,7 +182,7 @@ static void view_shutdown(struct oipc_video *pipe)
 
 static void usage(const char *prog)
 {
-    fprintf(stderr, "Usage: %s -p <port> -c h265|h264\n", prog);
+    fprintf(stderr, "Usage: %s -p <port> -c auto|h265|h264\n", prog);
 }
 
 static int view_poll(struct pollfd *fds, nfds_t nfds, int timeout_ms)
@@ -175,11 +209,17 @@ static ssize_t view_recv(int fd, void *buf, size_t len, int flags)
     return recv(fd, buf, len, flags);
 }
 
-static int run_loop(int port, enum oipc_rtp_codec codec)
+static int run_loop(int port, int codec)
 {
     const int silence_ms = silence_ms_cfg();
     const uint64_t silence_us = (uint64_t)silence_ms * 1000u;
     struct oipc_video *pipe = NULL;
+    struct oipc_stream stream;
+    struct view_counts counts = {0, 0};
+    uint64_t tell_us = mono_us() + OIPC_VIEW_TELL_US;
+    int told_codec = 0;
+    int auto_codec = OIPC_STREAM_UNKNOWN;
+    int codec_changed = 0;
     int fd;
     uint64_t last_rx_us = 0;
     int had_rx = 0;
@@ -191,8 +231,12 @@ static int run_loop(int port, enum oipc_rtp_codec codec)
         return 1;
     }
 
-    pipe = oipc_video_create(codec, 0, 0, hide_gui_cfg(), OIPC_VIEW_REORDER);
-    if (!pipe) {
+    oipc_stream_init(&stream);
+    /* With "auto" the first parameter set opens it. */
+    if (codec != OIPC_VIEW_CODEC_AUTO) {
+        pipe = oipc_video_create((enum oipc_rtp_codec)codec, 0, 0, hide_gui_cfg(), OIPC_VIEW_REORDER);
+    }
+    if (!pipe && codec != OIPC_VIEW_CODEC_AUTO) {
         fprintf(stderr, "oipc_view: video pipeline unavailable\n");
         close(fd);
         return 1;
@@ -204,6 +248,12 @@ static int run_loop(int port, enum oipc_rtp_codec codec)
         uint64_t now;
 
         now = mono_us();
+        if (now >= tell_us) {
+            if (counts.packets != 0u) {
+                tell(&counts, &stream, pipe);
+            }
+            tell_us = now + OIPC_VIEW_TELL_US;
+        }
         if (had_rx && last_rx_us > 0u && now > last_rx_us && now - last_rx_us >= silence_us) {
             oipc_video_rtp_reset(pipe);
             had_rx = 0;
@@ -243,6 +293,7 @@ static int run_loop(int port, enum oipc_rtp_codec codec)
         while (!g_stop) {
             uint8_t buf[OIPC_VIEW_RX_BUF];
             ssize_t n;
+            enum oipc_stream_verdict what;
 
             n = view_recv(fd, buf, sizeof buf, MSG_DONTWAIT | MSG_TRUNC);
             if (n < 0) {
@@ -263,12 +314,71 @@ static int run_loop(int port, enum oipc_rtp_codec codec)
             if (n > (ssize_t)sizeof buf) {
                 continue;
             }
+            counts.packets++;
+            now = mono_us();
+            what = oipc_stream_look(&stream, buf, (size_t)n, now);
+            if (what == OIPC_STREAM_OTHER) {
+                counts.other++;
+                continue;
+            }
+            if (what == OIPC_STREAM_VIDEO_NEW) {
+                if (pipe && codec == OIPC_VIEW_CODEC_AUTO && stream.codec != auto_codec) {
+                    codec_changed = 1;
+                    break;
+                }
+                if (codec != OIPC_VIEW_CODEC_AUTO && stream.codec != codec && !told_codec) {
+                    fprintf(stderr, "oipc_view: the air unit sends %s, but the setting is %s: no picture\n",
+                            codec_name(stream.codec), codec_name(codec));
+                    told_codec = 1;
+                }
+                if (pipe) {
+                    /* Its sequence numbers have nothing to do with those before. */
+                    oipc_video_rtp_reset(pipe);
+                } else {
+                    auto_codec = stream.codec;
+                    fprintf(stderr, "oipc_view: the air unit sends %s\n", codec_name(auto_codec));
+                    pipe = oipc_video_create((enum oipc_rtp_codec)auto_codec, 0, 0, hide_gui_cfg(), OIPC_VIEW_REORDER);
+                    if (!pipe) {
+                        break;
+                    }
+                }
+            }
+            if (!pipe) {
+                continue;
+            }
             (void)oipc_video_rtp_input(pipe, buf, (size_t)n);
-            last_rx_us = mono_us();
+            last_rx_us = now;
             had_rx = 1;
             if (oipc_video_state(pipe) != OIPC_VIDEO_RUNNING) {
                 break;
             }
+        }
+        if (codec_changed) {
+            fprintf(stderr, "oipc_view: the codec changed, ending to start again\n");
+            break;
+        }
+        if (!pipe) {
+            if (auto_codec == OIPC_STREAM_UNKNOWN) {
+                continue;
+            }
+            fprintf(stderr, "oipc_view: video pipeline unavailable\n");
+            exit_code = 1;
+            break;
+        }
+        if (oipc_video_state(pipe) == OIPC_VIDEO_TOO_LARGE) {
+            int w = 0;
+            int h = 0;
+
+            (void)oipc_video_size(pipe, &w, &h);
+            fprintf(stderr, "oipc_view: pictures of %dx%d are too large, 1920x1088 is the most: change it on the air unit\n",
+                    w, h);
+            exit_code = 1;
+            break;
+        }
+        if (oipc_video_state(pipe) == OIPC_VIDEO_STALLED) {
+            fprintf(stderr, "oipc_view: the decoder takes no more pictures, ending to start again\n");
+            exit_code = 1;
+            break;
         }
         if (oipc_video_state(pipe) == OIPC_VIDEO_SIZE_CHANGED) {
             fprintf(stderr, "oipc_view: the picture size changed, ending to start again\n");
@@ -282,6 +392,9 @@ static int run_loop(int port, enum oipc_rtp_codec codec)
     }
 
     close(fd);
+    if (counts.packets != 0u) {
+        tell(&counts, &stream, pipe);
+    }
     view_shutdown(pipe);
     return exit_code;
 }
@@ -289,7 +402,7 @@ static int run_loop(int port, enum oipc_rtp_codec codec)
 int oipc_view_main_entry(int argc, char **argv)
 {
     int port = 0;
-    enum oipc_rtp_codec codec = OIPC_RTP_H265;
+    int codec = OIPC_VIEW_CODEC_AUTO;
     int opt;
 
     g_stop = 0;
@@ -313,8 +426,9 @@ int oipc_view_main_entry(int argc, char **argv)
             break;
         }
         case 'c': {
-            enum oipc_rtp_codec c = parse_codec(optarg);
-            if ((int)c < 0) {
+            const int c = parse_codec(optarg);
+
+            if (c == OIPC_VIEW_CODEC_BAD) {
                 usage(argv[0]);
                 return 2;
             }
