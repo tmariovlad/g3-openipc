@@ -46,7 +46,8 @@ oipc_onboard  (service/onboard/)    --+    wrxfwd_t     decrypt,    RTP         
 ```
 
 - **Radio sources** take the same arguments (`--channel-id --wifi-channel --width --udp-port`; `oipc_usb` also needs
-  `--device`, and `oipc_onboard` also takes `--antennas 1|4`) and send the same datagram, so everything after port 5602 does not know which one is running.
+  `--device`, and `oipc_onboard` also takes `--antennas 1|4`) and send the same datagram, so everything after port
+  5602 does not know which one is running.
   `channel_id` is `link_id << 8 | radio_port`.
 - **`oipc_session`** (menu entry `toggle`) polls the config file, the USB adapter and the key `gs.key` in the mod's
   data directory, and restarts children with backoff. Changing `source` restarts all children; `channel`,
@@ -63,7 +64,8 @@ oipc_onboard  (service/onboard/)    --+    wrxfwd_t     decrypt,    RTP         
   guardian: never add a second place that resets it. It needs the Analog mod installed and on (radio hook
   at 10 MHz, armed state). At 20 MHz it loads our own `openipc_radio_hook.bin` and checks its answer to a ping, and for
   four antennas `openipc_radio_cp.bin` for the radio's second core (`iqcap_load_second()`: the word that starts it is written
-  last). Whatever fails there ends in one antenna, with one line in the log.
+  last). If that program or its stream fails, one antenna goes on, with one line in the log; a firmware word that
+  is not DJI's still refuses the whole start.
 
 Test vectors are generated on every run and never stored: `tools/make_vectors.sh` runs the real `wfb_tx` in debug
 mode behind `tools/run_wfb_tx_guard.sh`, and `tools/make_ofdm_vectors.py` turns those packets into radio samples.
