@@ -489,13 +489,33 @@ static void poly1305_finish(oipc_poly1305_state *st, unsigned char mac[16])
 
 /* --- Public API --- */
 
+int oipc_crypto_box_beforenm(unsigned char *k, const unsigned char *sender_pk, const unsigned char *recipient_sk)
+{
+    return crypto_box_beforenm(k, sender_pk, recipient_sk);
+}
+
 int oipc_crypto_box_open_easy(unsigned char *m, unsigned long long *mlen,
                               const unsigned char *c, unsigned long long clen,
                               const unsigned char *n,
                               const unsigned char *sender_pk,
                               const unsigned char *recipient_sk)
 {
-    unsigned char k[crypto_box_BEFORENMBYTES];
+    unsigned char k[OIPC_CRYPTO_BOX_BEFORENMBYTES];
+    int ret;
+
+    if (oipc_crypto_box_beforenm(k, sender_pk, recipient_sk) != 0) {
+        return -1;
+    }
+    ret = oipc_crypto_box_open_easy_afternm(m, mlen, c, clen, n, k);
+    secure_zero(k, sizeof k);
+    return ret;
+}
+
+int oipc_crypto_box_open_easy_afternm(unsigned char *m, unsigned long long *mlen,
+                                      const unsigned char *c, unsigned long long clen,
+                                      const unsigned char *n,
+                                      const unsigned char *k)
+{
     unsigned char *mbuf;
     unsigned char *cbuf;
     unsigned long long mlen0;
@@ -506,16 +526,11 @@ int oipc_crypto_box_open_easy(unsigned char *m, unsigned long long *mlen,
     }
     mlen0 = clen - OIPC_CRYPTO_BOX_MACBYTES;
 
-    if (crypto_box_beforenm(k, sender_pk, recipient_sk) != 0) {
-        return -1;
-    }
-
     cbuf = (unsigned char *)malloc((size_t)clen + crypto_box_BOXZEROBYTES);
     mbuf = (unsigned char *)malloc((size_t)mlen0 + crypto_box_ZEROBYTES);
     if (!cbuf || !mbuf) {
         free(cbuf);
         free(mbuf);
-        secure_zero(k, sizeof k);
         return -1;
     }
 
@@ -532,7 +547,6 @@ int oipc_crypto_box_open_easy(unsigned char *m, unsigned long long *mlen,
 
     free(cbuf);
     free(mbuf);
-    secure_zero(k, sizeof k);
     return ret;
 }
 

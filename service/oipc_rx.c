@@ -78,8 +78,7 @@ typedef struct {
 } oipc_rx_ring_item;
 
 typedef struct oipc_rx {
-    uint8_t rx_secretkey[OIPC_CRYPTO_BOX_SECRETKEYBYTES];
-    uint8_t tx_publickey[OIPC_CRYPTO_BOX_PUBLICKEYBYTES];
+    uint8_t box_key[OIPC_CRYPTO_BOX_BEFORENMBYTES]; /* of both keys, for all session packets */
     uint8_t session_key[OIPC_CRYPTO_AEAD_CHACHA20POLY1305_KEYBYTES];
     uint8_t session_packet[OIPC_MAX_SESSION_PACKET];
     size_t session_packet_len;
@@ -568,10 +567,10 @@ static int handle_session(oipc_rx *rx, const uint8_t *buf, size_t size)
         return 0;
     }
 
-    if (oipc_crypto_box_open_easy(session_tmp, &plain_len,
-                                  buf + oipc_wsession_hdr_wire_size(),
-                                  (unsigned long long)(size - oipc_wsession_hdr_wire_size()),
-                                  shdr.session_nonce, rx->tx_publickey, rx->rx_secretkey) != 0) {
+    if (oipc_crypto_box_open_easy_afternm(session_tmp, &plain_len,
+                                          buf + oipc_wsession_hdr_wire_size(),
+                                          (unsigned long long)(size - oipc_wsession_hdr_wire_size()),
+                                          shdr.session_nonce, rx->box_key) != 0) {
         RX_HIT(session_decrypt_fail);
         return -1;
     }
@@ -649,6 +648,8 @@ oipc_rx *oipc_rx_create(const char *keypair_path, uint64_t epoch, uint32_t chann
 {
     oipc_rx *rx;
     FILE *fp;
+    uint8_t secret_key[OIPC_CRYPTO_BOX_SECRETKEYBYTES];
+    uint8_t sender_key[OIPC_CRYPTO_BOX_PUBLICKEYBYTES];
 
     rx = calloc(1, sizeof(*rx));
     if (rx == NULL) {
@@ -665,8 +666,8 @@ oipc_rx *oipc_rx_create(const char *keypair_path, uint64_t epoch, uint32_t chann
         free(rx);
         return NULL;
     }
-    if (fread(rx->rx_secretkey, OIPC_CRYPTO_BOX_SECRETKEYBYTES, 1, fp) != 1 ||
-        fread(rx->tx_publickey, OIPC_CRYPTO_BOX_PUBLICKEYBYTES, 1, fp) != 1) {
+    if (fread(secret_key, sizeof(secret_key), 1, fp) != 1 || fread(sender_key, sizeof(sender_key), 1, fp) != 1 ||
+        oipc_crypto_box_beforenm(rx->box_key, sender_key, secret_key) != 0) {
         fclose(fp);
         free(rx);
         return NULL;

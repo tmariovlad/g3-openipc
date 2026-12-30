@@ -14,6 +14,7 @@ extern "C" {
 #define OIPC_CRYPTO_BOX_NONCEBYTES 24
 #endif
 #define OIPC_CRYPTO_BOX_MACBYTES 16
+#define OIPC_CRYPTO_BOX_BEFORENMBYTES 32
 
 #ifndef OIPC_CRYPTO_AEAD_CHACHA20POLY1305_KEYBYTES
 #define OIPC_CRYPTO_AEAD_CHACHA20POLY1305_KEYBYTES 32
@@ -22,6 +23,16 @@ extern "C" {
 #ifndef OIPC_CRYPTO_AEAD_CHACHA20POLY1305_ABYTES
 #define OIPC_CRYPTO_AEAD_CHACHA20POLY1305_ABYTES 16
 #endif
+
+/* As crypto_box_beforenm and crypto_box_open_easy_afternm of libsodium: the costly part, the same for every message between
+ * the two keys, and the opening of one message with its result k. */
+int oipc_crypto_box_beforenm(unsigned char *k, const unsigned char *sender_pk, const unsigned char *recipient_sk);
+int oipc_crypto_box_open_easy_afternm(unsigned char *m,
+                                      unsigned long long *mlen,
+                                      const unsigned char *c,
+                                      unsigned long long clen,
+                                      const unsigned char *n,
+                                      const unsigned char *k);
 
 /* libsodium-compatible crypto_box_open_easy (receiver pk is own secret side). */
 int oipc_crypto_box_open_easy(unsigned char *m,

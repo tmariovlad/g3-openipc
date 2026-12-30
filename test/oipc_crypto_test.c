@@ -47,6 +47,17 @@ static void test_box_roundtrip_sizes(void)
                "oipc box open");
         expect(outlen == mlen, "box mlen");
         expect(memcmp(msg, opened, mlen) == 0, "box plaintext");
+        unsigned char k[OIPC_CRYPTO_BOX_BEFORENMBYTES], k_sodium[crypto_box_BEFORENMBYTES];
+        expect(oipc_crypto_box_beforenm(k, pk_tx, sk_rx) == 0 && crypto_box_beforenm(k_sodium, pk_tx, sk_rx) == 0 &&
+                   memcmp(k, k_sodium, sizeof k) == 0,
+               "box key as libsodium's");
+        memset(opened, 0, mlen + 1);
+        expect(oipc_crypto_box_open_easy_afternm(opened, &outlen, c, clen, nonce, k) == 0 && outlen == mlen &&
+                   memcmp(msg, opened, mlen) == 0,
+               "box open with a key made before");
+        c[0] ^= 1;
+        expect(oipc_crypto_box_open_easy_afternm(opened, &outlen, c, clen, nonce, k) != 0,
+               "a flipped bit is refused with a key made before");
         free(msg);
         free(c);
         free(opened);
