@@ -160,6 +160,27 @@ static void joined(void)
     CHECK(steps == 0u, "%u of %u packets", (unsigned)steps, (unsigned)TRIALS);
 }
 
+/* A packet's own power goes up and down by more than AP_MRC4_EDGE from one pair of lines to another. That is no edge: it keeps
+ * its weights, also when it fills the whole frame. The noise before it was there to see */
+static void unbroken(void)
+{
+    enum { TRIALS = 200 };
+    uint32_t cut = 0u;
+    ap_mrc4_t m;
+    ap_mrc4_reset(&m);
+    for (uint32_t t = 0; t < TRIALS; t++) {
+        const chan_t g = channel();
+        fill(0u, 2u * N, 4, NULL, 0);
+        fill(3000u, 2u * N, 4, &g, 60);
+        frame(&m, 0u, N);
+        for (uint32_t i = 0; i + 1u < m.segs; i++) cut += m.seg[i].end > 3000u;
+        frame(&m, N, N);
+        cut += m.segs - 1u;
+    }
+    printf("mrc4_test: packets over 1.8 frames: %u cuts inside %u of them\n", (unsigned)cut, (unsigned)TRIALS);
+    CHECK(cut <= TRIALS / 100u, "%u", (unsigned)cut);
+}
+
 /* Never more parts than there is room for; they end where the frame does, each after the one before */
 static void many(void)
 {
@@ -298,6 +319,11 @@ static void edges(void)
     fill(0u, RECS, 6, &g, 40);
     frame(&m, RECS - N / 2u, N);        /* around the ring's end */
     CHECK(gain(&m, 100u, &g) >= 980u, "%u", (unsigned)gain(&m, 100u, &g));
+    /* a burst whose first samples are the end of a quiet line: the part begins before that line, at the frame's start too */
+    uint32_t p[AP_MRC4_LINES], from[AP_MRC4_SEGS];
+    for (uint32_t i = 0; i < AP_MRC4_LINES; i++) p[i] = i < 1u || i > 40u ? 100u : 2000u;
+    p[1] = 350u;
+    CHECK(ap_mrc4_edges(p, 200u, from) == 3u && from[1] == 0u && from[2] == 41u, "%u, %u", (unsigned)from[1], (unsigned)from[2]);
     was = m;
     frame(&m, 0u, 200u);                /* a stub before a pause: nothing changes */
     CHECK(m.segs == 1u && m.seg[0].end == 200u && !memcmp(m.seg[0].w, &was.wr01, 24) && !memcmp(m.vr, was.vr, 32) && m.shift == was.shift && m.peak == was.peak, "a stub changed the weights");
@@ -310,6 +336,7 @@ int main(void)
     weights();
     two();
     joined();
+    unbroken();
     many();
     level();
     clipping();

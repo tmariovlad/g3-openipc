@@ -28,7 +28,9 @@
 #define AP_MRC4_USED      16u     /* about as many of them, up to twice, make a part's weights; half as many when there are more
                                      * than two parts, for this is what takes the time */
 #define AP_MRC4_SEGS      5u      /* parts of a frame with weights of their own */
-#define AP_MRC4_EDGE      4u      /* a burst begins or ends where the power of two lines is so many times that of the two before */
+#define AP_MRC4_EDGE      3u      /* a burst begins or ends where the power of two lines is so many times that of the two before */
+#define AP_MRC4_CALM      3u      /* and the weaker two have at most so many times the power of the quietest two seen: noise is,
+                                     * by chance, 0.4 to 1.6 of its mean, and a dip in a strong packet's own power is above that */
 #define AP_MRC4_NORM      89      /* |w| in Q7: 8 parts of it add up to at most sqrt(8) * 89 = 252, so no sum passes int16 */
 #define AP_MRC4_FIRST     2u      /* the antenna alone before the first weights */
 #define AP_MRC4_SHIFT_MIN 3u
@@ -299,14 +301,16 @@ static inline void ap_mrc4_level(ap_mrc4_t *m, uint32_t pow, uint32_t quiet)
 }
 
 /* Where the frame's parts begin, as numbers of lines, from the lines' powers: at the last quiet line before a burst, and
- * where a burst ends if none that stands out begins after it: a weaker one may. Returns how many, one at least. */
-static inline uint32_t ap_mrc4_edges(const uint32_t p[AP_MRC4_LINES], uint32_t from[AP_MRC4_SEGS])
+ * where a burst ends if none that stands out begins after it: a weaker one may. quiet is the power of the quietest two lines
+ * in this frame and those the noise is being judged by. Returns how many, one at least. */
+static inline uint32_t ap_mrc4_edges(const uint32_t p[AP_MRC4_LINES], uint32_t quiet, uint32_t from[AP_MRC4_SEGS])
 {
+    const uint32_t calm = AP_MRC4_CALM * quiet;
     uint32_t k = 1u, fell = 0u;
     from[0] = 0u;
     for (uint32_t i = 2u; i + 1u < AP_MRC4_LINES; i++) {
         const uint32_t was = p[i - 2u] + p[i - 1u], is = p[i] + p[i + 1u];
-        const uint32_t up = is > AP_MRC4_EDGE * was, down = was > AP_MRC4_EDGE * is;
+        const uint32_t up = is > AP_MRC4_EDGE * was && was <= calm, down = was > AP_MRC4_EDGE * is && is <= calm;
         if (!up && !down) continue;
         if (!(up && fell)) {
             if (k == AP_MRC4_SEGS) break;
@@ -335,7 +339,7 @@ static __attribute__((noinline, unused)) void ap_mrc4_frame(ap_mrc4_t *m, const 
             p[i] = ap_mrc4_line_power(ring + ((first + at[i] * 32u) % ring_len >> 2));
             if (i && p[i - 1u] + p[i] < quiet) quiet = p[i - 1u] + p[i];
         }
-        segs = ap_mrc4_edges(p, from);
+        segs = ap_mrc4_edges(p, quiet < m->quiet ? quiet : m->quiet, from);
     }
     for (uint32_t k = 0u; k < segs; k++) {
         const uint32_t end = k + 1u < segs ? from[k + 1u] : AP_MRC4_LINES;
