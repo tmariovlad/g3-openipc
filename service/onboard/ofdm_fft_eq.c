@@ -1572,8 +1572,9 @@ static void match_gain(const ofdm_rx_t *rx, size_t actual_syms, size_t n_data_to
     }
 }
 
-/* Limit per code word: a good one takes 2 to 5, and more than this seldom saves one */
-#define LDPC_ITERATIONS 12u
+/* Limit per code word. A good one takes 2 to 5; in fading a few come out between 12 and 20, more than that is seldom of
+ * use. A word that does not come out ends the frame, so a lost frame pays the limit once per attempt. */
+#define LDPC_ITERATIONS 20u
 
 enum { PAYLOAD_NONE = 0, PAYLOAD_BAD = 1, PAYLOAD_GOOD = 2 };
 

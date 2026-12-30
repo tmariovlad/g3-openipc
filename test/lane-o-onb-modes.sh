@@ -109,6 +109,8 @@ done
 NEED=ht_ldpc start all_arrive ldpc_joined 4 1 --ldpc --mcs 2 --joined 80
 # Too weak for one antenna
 NEED=mrc_ok start all_arrive ldpc_rescued 8 4 --ldpc --mcs 3 --snr 8 --echo 0.5
+# A word with many weak bits takes more iterations than the others
+NEED=ht_ldpc start all_arrive ldpc_slow_word 4 1 --ldpc --stbc --mcs 1 --snr 5 --echo 0.5 --bytes 1468 --seed 29
 
 # Short guard interval: data symbols of 72 samples. The clocks still drift apart over a long frame.
 for mcs in 0 1 2 3 4; do
