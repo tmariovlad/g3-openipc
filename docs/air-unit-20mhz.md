@@ -70,8 +70,9 @@ This shows what the programs were told. What is really on air, a recording shows
 
 ## 4. Receive
 
-In the mod choose the source `onboard`, channel 161, width 20, and the `link_id` of `/etc/wfb.yaml` (7669206 unless
-changed). The goggles need the `gs.key` that belongs to the `drone.key` of the unit.
+In the mod choose the source `onboard`, channel 161, width 20, antennas 4, all of them the defaults, and the `link_id` of
+`/etc/wfb.yaml` (7669206 unless changed). If there is no picture, try antennas 1: the goggles then receive with one
+antenna, which needs less of the radio to work. The goggles need the `gs.key` that belongs to the `drone.key` of the unit.
 
 Start with the recording test. It needs no key and nothing installed on the goggles.
 

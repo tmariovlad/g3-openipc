@@ -28,11 +28,14 @@ B: RTL8812EU on USB-C -> oipc_usb (C++, devourer) ------------+
   (AGPL-3.0-or-later), copied into `service/onboard/`.
 - Needs the Analog FPV mod of tinkerglass installed and on: its radio program is
   loaded for 10 MHz, and it knows whether an O4 aircraft is armed.
-- Channel width 10 MHz (the default) or 20 MHz, as set on the air unit. For
-  20 MHz a radio program of this mod is loaded, which sends one antenna.
+- Channel width 20 MHz (the default, as OpenIPC sends) or 10 MHz, as set on the
+  air unit. For 20 MHz two radio programs of this mod are loaded, one for each
+  of the radio's two processor cores; together they combine all four antennas.
+  If that fails, or with the setting `antennas` at 1, one antenna receives.
 - The air unit must transmit MCS 1 to 4, long guard interval, without STBC and
   LDPC. OpenIPC's defaults differ:
   [docs/onboard-radio.md](docs/onboard-radio.md). How to set one up:
+  [docs/air-unit-20mhz.md](docs/air-unit-20mhz.md), or for 10 MHz
   [docs/air-unit-10mhz.md](docs/air-unit-10mhz.md). **Unverified** with a real one.
 - What moving it onto the radio's DSP would take: [docs/onboard-dsp.md](docs/onboard-dsp.md).
 

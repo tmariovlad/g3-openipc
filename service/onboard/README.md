@@ -100,15 +100,17 @@ tests is `test/onboard/fake_radio.c`; nothing has run on goggles.**
   to the pads, the converters and the modem; a test checks that nothing sent to it
   while parking, tuning and changing the gain needs that. All checks of the 10 MHz start apply, also the Analog mod's armed state.
 - **Stream.** The request, frames and flags are those of OpenOFDM's IQ recorder
-  (`RADIO_FLAGS_IQ88`): one antenna, int8 I and Q, 30.72 MS/s, 61.4 MB/s, frames
-  of 31744 bytes with 15864 samples (0.516 ms), 48 frames to a request.
+  (`RADIO_FLAGS_IQ88`): int8 I and Q, 30.72 MS/s, 61.4 MB/s, frames of 31744
+  bytes with 15864 samples (0.516 ms), 48 frames to a request. The samples are
+  those of all four antennas, combined in the radio, or of one antenna
+  ([below](#four-antennas)).
 - **What the decoder gets.** `FIQ1_FMT_IQ8` samples in stream order, through
   `ofdm_squelch_feed_cb`. HT20 at 30.72 MS/s has the same samples as
   half-clocked HT10 at 15.36 MS/s, so the decoder is unchanged: every
   frequency it names (`cfo_hz`) is half the real one, every time twice the real
   one. The longest burst (`OFDM_MAX_BURST_RAW` samples) lasts half as long, so the
   PSDU limits per MCS are those of 10 MHz.
-- **Level.** The radio's samples are 12 bits, full scale 2047. Its program sends
+- **Level.** With one antenna: the radio's samples are 12 bits, full scale 2047. Its program sends
   the top 8 (packing shift 4), the scale of the 10 MHz stream; the client passes
   them on as they are. Frames with another shift, as OpenOFDM's program sends
   them, are brought to that scale.
@@ -136,12 +138,67 @@ tests is `test/onboard/fake_radio.c`; nothing has run on goggles.**
   | Variable | Values | Default at 20 MHz |
   |---|---|---|
   | `OIPC_ONBOARD_NCO` | `1`: the radio shifts the samples by 500 kHz | off |
-  | `FALCON_SDR_ANT` | antenna 0 to 3 | 2 |
+  | `FALCON_SDR_ANT` | antenna 0 to 3, when one antenna receives | 2 |
   | `FALCON_GAIN_DB` | -20 to 31 | 20 |
-  | `FALCON_SDR_AGC` | `1`: the gain follows the signal | off: fixed gain |
+  | `FALCON_SDR_AGC` | `1`: the gain follows the signal, with one antenna only | off: fixed gain |
+
+  `--antennas 1` records one antenna as the converter gave it. With four, a
+  recording has the radio's weights and scale in it.
 
 - **Not known:** whether the goggles' processor decodes 20 MHz in real time, how
   well one antenna receives compared with four, and the right gain.
+
+### Four antennas
+
+`--antennas 4`, the default, asks the radio to combine all four into the one
+stream ([`fw/hook/README.md`](../../fw/hook/README.md), "Four antennas").
+`--antennas 1` takes one, and neither loads nor writes anything for the second
+core. At 10 MHz the option changes nothing: the Analog mod's program sends all
+four side by side, and the decoder here combines them. **Tested against
+`fake_radio.c` only; nothing has run on goggles.**
+
+- **Loading** (`iqcap_load_second()`). The combining needs the radio's second
+  core, and that core needs `openipc_radio_cp.bin`. After the check of DJI's
+  ten firmware words and before any core is started: refuse an image that does
+  not fit, look at the word of the second core's idle loop, copy the image,
+  read back all of it, clear the page both cores share, look at the idle word
+  again, and only then replace it with the jump to the image. Until that last
+  word nothing can run the image, whatever fails or dies before it. The read-back takes a console
+  command for each of 557 words, about 12 s more at each start.
+- **An idle word that is not DJI's.** The check of the ten firmware words, which
+  is for one antenna too, then refuses the whole start and writes
+  nothing. It does the same with our own word there: the second core could be
+  running the place the image goes to. Every start resets the radio and loads
+  all of DJI's images first, so a second start should find DJI's word.
+- **When it fails.** An image that is missing, does not fit or arrived wrong, and
+  a page that is not clear, leave the second core as DJI has it: the start goes on with one antenna.
+  When a transfer broke off, or the idle word can be neither set nor put back,
+  the radio is reset and loaded once more, without the second program. When the radio's program
+  refuses the stream, or three streams failed, one antenna takes over in
+  the running program. Each case writes one line, "no four antennas (...): one
+  antenna (2) instead", and there is no way back to four until the next start.
+- **Level.** The radio scales the sum so that packets fill the 8 bits and noise is
+  3 to 8 steps, so a sample's size says nothing of the receiver. Clipping is told by the
+  frame header's `peak` alone, the highest of the four on the scale of one
+  antenna. The gain control needs the sizes and stays off. The squelch compares
+  with the noise it sees, and the scale is made for it.
+- **Gain.** The +20 dB stay. Each antenna is rounded to 8 bits before the
+  sum, at the same step as a single one, so rounding and noise are equal at the
+  same gain, and each clips at the same level. The sum lowers both alike.
+- **Going back.** The second core's program, its idle word and the calibration
+  that a stream of four antennas changes (the receivers' delays) are in the radio's memory only.
+  The guardian resets the chip and starts DJI's service, which has to load
+  the firmware anew. That a reset leaves no firmware is what our own
+  loader builds on: after the same reset the chip waits in its boot ROM, and
+  gets all images again, with those of both cores and of the receiver (`cp.img`, `ap.img`, `l1c.img`).
+  A radio start brings the calibration back; OpenOFDM's authors measured that
+  on goggles (`pk_cal_align()` in `fw/hook/hook.c`). DJI's service is off
+  while our program is in the radio, so it cannot save the changed one.
+  **Not proven until goggles are here:** that DJI's service loads the same
+  images, that the idle word is DJI's again after a restore and at a second
+  start, and the calibration after our own restore. To check: read
+  `0x70004118` and the tables at `0x7120ec30` before the first start and
+  after a restore.
 
 The 10 MHz stream still uses the installed Analog mod's `radio_hook.bin`, which
 this tree does not ship.

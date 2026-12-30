@@ -46,11 +46,11 @@ oipc_onboard  (service/onboard/)    --+    wrxfwd_t     decrypt,    RTP         
 ```
 
 - **Radio sources** take the same arguments (`--channel-id --wifi-channel --width --udp-port`; `oipc_usb` also needs
-  `--device`) and send the same datagram, so everything after port 5602 does not know which one is running.
+  `--device`, and `oipc_onboard` also takes `--antennas 1|4`) and send the same datagram, so everything after port 5602 does not know which one is running.
   `channel_id` is `link_id << 8 | radio_port`.
 - **`oipc_session`** (menu entry `toggle`) polls the config file, the USB adapter and the key `gs.key` in the mod's
   data directory, and restarts children with backoff. Changing `source` restarts all children; `channel`,
-  `width_mhz` or `link_id` restart the radio and `oipc_rx`; `codec` restarts only `oipc_view`. Without a valid key
+  `width_mhz`, `antennas` or `link_id` restart the radio and `oipc_rx`; `codec` restarts only `oipc_view`. Without a valid key
   nothing runs. Paths, ports and child binaries can be overridden with the `OIPC_SESSION_*` and `TG_*` variables,
   which is how the tests drive it.
 - **`oipc_rx`** is a C port of wfb-ng's aggregator (`rx.cpp`), with TweetNaCl and local ChaCha20-Poly1305 instead of
@@ -61,7 +61,9 @@ oipc_onboard  (service/onboard/)    --+    wrxfwd_t     decrypt,    RTP         
   guards (armed check, locks, temperature watchdog, a guardian process that restores the stock radio), decided in
   `radio_guard.c` and tested by `lane-o-onb-guard.sh`. Do not remove or bypass them. The radio is restored only by the
   guardian: never add a second place that resets it. It needs the Analog mod installed and on (radio hook
-  at 10 MHz, armed state). At 20 MHz it loads our own `openipc_radio_hook.bin` and checks its answer to a ping.
+  at 10 MHz, armed state). At 20 MHz it loads our own `openipc_radio_hook.bin` and checks its answer to a ping, and for
+  four antennas `openipc_radio_cp.bin` for the radio's second core (`iqcap_load_second()`: the word that starts it is written
+  last). Whatever fails there ends in one antenna, with one line in the log.
 
 Test vectors are generated on every run and never stored: `tools/make_vectors.sh` runs the real `wfb_tx` in debug
 mode behind `tools/run_wfb_tx_guard.sh`, and `tools/make_ofdm_vectors.py` turns those packets into radio samples.
@@ -72,7 +74,8 @@ mode behind `tools/run_wfb_tx_guard.sh`, and `tools/make_ofdm_vectors.py` turns 
   `service/oipc_wire.c` (GPL-3.0). `usb/oipc_usb_wire.*` duplicates the datagram layout on purpose;
   `test/oipc_usb_wire_layout_test.c` checks that the two match. Change both together.
 - **Settings live in several places:** `config` in `mod.json`, `include/oipc_settings.h`, `service/oipc_settings.c`, and
-  the expected values in `test/oipc_mod_manifest_test.py`, which checks `mod.json` against the header.
+  the expected values in `test/oipc_mod_manifest_test.py`, which checks `mod.json` against the header. A new one also
+  goes into `service/oipc_session.c` (environment, child's arguments, the comparison that restarts the children).
 - **`mod.json` is under test.** `tools/check_build.sh` and `test/mod_build_manifest.py` both require a fixed phrase in
   its `description` ("has never run on them", to be changed after the first run on goggles), require `oipc_onboard` with
   every source of `service/onboard/` in `build.bins`, and require that `oipc_usb` is absent. One `.cpp` entry there breaks
@@ -82,7 +85,7 @@ mode behind `tools/run_wfb_tx_guard.sh`, and `tools/make_ofdm_vectors.py` turns 
   with an NDK after every change. Decisions that can be tested belong in `radio_guard.c` or `iq_cap_safety.c`.
 - **The 10 MHz requests are frozen** in `test/oipc_onboard_radio_test.py`: the Analog mod's program has to understand them.
 - **`oipc_onboard` rejects channels below 94.** It accepts only 5470-5969 MHz; the setting allows 36 and up, for USB.
-  The defaults, channel 161 and link ID 7669206, are OpenIPC's. The default width is 10: onboard takes 10 or
+  The defaults, channel 161 and link ID 7669206, are OpenIPC's. The default width is 20, as OpenIPC's: onboard takes 10 or
   20 and turns 40 into 10, USB turns 10 into 20. `OIPC_ONBOARD_20MHZ` in `service/oipc_onboard.c` switches 20 MHz off.
 - Nothing transmits yet: `host-tests.sh` fails if a transmit call name (such as `pcap_inject` or `AF_PACKET`) appears anywhere in `service/`,
   `usb/` or `include/`, comments included, or if any `*.key` file is in the tree.
@@ -108,11 +111,12 @@ mode behind `tools/run_wfb_tx_guard.sh`, and `tools/make_ofdm_vectors.py` turns 
 - [docs/onboard-dsp.md](docs/onboard-dsp.md): cost of moving the onboard receiver to the radio's CEVA DSP; the FFT
   kernel in `dsp/` runs only in the simulator.
 - [fw/hook/README.md](fw/hook/README.md): the radio hook, our program for the radio chip that streams 20 MHz of I/Q samples:
-  origin (OpenOFDM), commands, frame format, which registers it refuses to write, how to bring back the four-antenna
-  combining (MRC4), what is unverified.
+  origin (OpenOFDM), commands, frame format, which registers it refuses to write, the combining of four antennas (MRC4)
+  on two cores, what is unverified.
 - [service/onboard/README.md](service/onboard/README.md): changes from Falcon and which frames are dropped.
   Its section "20 MHz" has the stream: request, sample format and level, frequency offset (500 kHz shift, NCO), and the
-  choice of antenna and gain for a first recording.
+  choice of antennas and gain for a first recording; "Four antennas" has the loading of the second core's program, what
+  happens when it fails, and what the restore of DJI's firmware takes back.
 - [tools/VECTOR_FORMAT.md](tools/VECTOR_FORMAT.md) and [tools/OFDM_VECTOR_FORMAT.md](tools/OFDM_VECTOR_FORMAT.md):
   file formats of the wfb-ng packet vectors and the OFDM sample vectors.
 - [third_party/ceva-sdk/README.md](third_party/ceva-sdk/README.md): origin of the CEVA-XC assembler and simulator.

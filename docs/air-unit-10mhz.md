@@ -1,8 +1,9 @@
 # Setting an OpenIPC air unit for the goggles' own radio
 
-The internal receiver of this mod decodes 10 MHz channels by default, MCS 1 to 4, without STBC and LDPC. (It can also be
-set to 20 MHz; the air unit then keeps its width, but STBC and LDPC still have to be off.) A stock OpenIPC
-air unit transmits 20 MHz, and its first start switches STBC and LDPC on. These steps change that. They are for units
+The internal receiver of this mod decodes 20 MHz channels by default, for which there is
+[a guide of its own](air-unit-20mhz.md), and 10 MHz channels with the mod's channel width set to 10; MCS 1 to 4, without
+STBC and LDPC. A stock OpenIPC
+air unit transmits 20 MHz, and its first start switches STBC and LDPC on. These steps change both. They are for units
 with an RTL8812EU radio (RunCam WiFiLink 1 and 2, for example); the USB adapter path does not need them.
 
 **Not tried yet on an air unit or with goggles.** The commands follow the
@@ -72,7 +73,7 @@ about 9 MHz wide. If it is not, the driver has a second way, `monitor_chan_overr
 ## 4. Pair and receive
 
 The goggles need the `gs.key` that belongs to the `drone.key` of the unit; put it in the mod's key slot. In the mod
-choose the source `onboard`, the same channel, and the `link_id` of `/etc/wfb.yaml` (7669206 unless changed). If the
+choose the source `onboard`, the same channel, channel width 10 (it starts on 20), and the `link_id` of `/etc/wfb.yaml` (7669206 unless changed). If the
 unit still sends STBC, LDPC or a short guard interval, the log of `oipc_onboard` says which.
 
 ## Back to the old settings
