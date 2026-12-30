@@ -144,9 +144,25 @@ static int test_llr64(void)
     return 0;
 }
 
+/* What is wrong with the channel estimate at the pilots looks like a slope in every symbol; the clocks make one that grows. */
+static int test_slope(void)
+{
+    static ofdm_rx_t rx;
+    for (long t = 0; t < 200; t++) {
+        const size_t n = 1u + rnd(400);
+        const float grow = ((float)rnd(2001) - 1000.0f) * 1e-3f * 40e-6f * 80.0f * OFDM_SHIFT_RAD, wrong = ((float)rnd(2001) - 1000.0f) * 2e-5f;
+        for (size_t m = 0; m < n; m++) rx.pil_th1[m] = wrong + grow * (float)(m + 1u);
+        float a, b, mid;
+        fit_slope(&rx, n, &a, &b, &mid);
+        const float first = a - b * mid, last = a + b * ((float)(n - 1u) - mid);
+        if (fabsf(first - grow) > 0.0012f || (n >= 100u && fabsf(last - grow * (float)n) > 0.003f)) return fail("slope", t);
+    }
+    return 0;
+}
+
 int main(void)
 {
-    if (test_idle_power() || test_burst_across_calls() || test_llr64()) return 1;
+    if (test_idle_power() || test_burst_across_calls() || test_llr64() || test_slope()) return 1;
     printf("OK: forms agree\n");
     return 0;
 }

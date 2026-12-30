@@ -928,18 +928,25 @@ static void smooth_phase(ofdm_rx_t *rx, size_t actual_syms, int qam, float th1_a
     }
 }
 
-/* Burst-wide linear SFO trend th1(m) = th1_a + th1_b * (m - mid) */
+/* The slope over the tones grows from the training symbol on, one symbol before the data, by what the clocks differ:
+ * th1(m) = th1_a + th1_b * (m - mid) = th1_b * (m + 1). What the pilots show has a constant on top, the error of the channel
+ * estimate at four tones. It is fitted too, against the noise of two training symbols, and left out: it is wrong for all
+ * the other tones. */
 static void fit_slope(const ofdm_rx_t *rx, size_t actual_syms, float *th1_a, float *th1_b, float *mid_m)
 {
-    *th1_a = 0.0f;
-    *th1_b = 0.0f;
-    *mid_m = 0.5f * (float)(actual_syms > 0 ? actual_syms - 1u : 0u);
-    if (actual_syms < 4u) {
-        for (size_t m = 0; m < actual_syms; m++) *th1_a += rx->pil_th1[m];
-        if (actual_syms > 0) *th1_a /= (float)actual_syms;
-    } else {
-        fit_linear_f(rx->pil_th1, actual_syms, th1_a, th1_b);
+    /* Clocks 100 ppm apart; the standard allows 40. */
+    const float most = 100e-6f * (float)OFDM_SYM_N * OFDM_SHIFT_RAD;
+    const float n = (float)actual_syms, s1 = 0.5f * n * (n + 1.0f), s2 = s1 * (2.0f * n + 1.0f) / 3.0f;
+    float sy = 0.0f, sxy = 0.0f;
+    for (size_t m = 0; m < actual_syms; m++) {
+        sy += rx->pil_th1[m];
+        sxy += (float)(m + 1u) * rx->pil_th1[m];
     }
+    const float den = (n + 2.0f) * s2 - s1 * s1;
+    const float grow = den > 0.0f ? ((n + 2.0f) * sxy - s1 * sy) / den : 0.0f;
+    *th1_b = fminf(most, fmaxf(-most, grow));
+    *mid_m = 0.5f * (n - 1.0f);
+    *th1_a = *th1_b * (*mid_m + 1.0f);
 }
 
 static inline void compute_sfo_lut(int16_t sfo_re[56], int16_t sfo_im[56],
