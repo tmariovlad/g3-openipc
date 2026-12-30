@@ -558,6 +558,48 @@ def run_multiblock_scenarios(
     )
 
 
+def check_log_line(vectors: Path, oipc_rx: Path) -> None:
+    """After ten seconds the log says what came in, and whether the key is another air unit's."""
+    own = vectors / CASES[2]
+    others = [vectors / c / "gs.key" for c in CASES]
+    own_key = own / "gs.key"
+    wrong_key = next((k for k in others if k.read_bytes() != own_key.read_bytes()), None)
+    if wrong_key is None:
+        raise AssertionError("every vector case has the same key")
+    session, data = split_session_data(read_packets(own / "packets.wfbv"))
+
+    runs = []
+    for key in (own_key, wrong_key):
+        probe, port = bind_ephemeral()
+        probe.close()
+        out_sock, out_port = bind_ephemeral()
+        cmd = [str(oipc_rx), "-a", str(port), "-K", str(key), "-c", "127.0.0.1", "-u", str(out_port)]
+        cmd += ["-e", "0", "-i", "0", "-p", "0"]
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        runs.append((proc, port, out_sock))
+    time.sleep(0.2)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as send_sock:
+        for _, port, _ in runs:
+            for pkt in [session, *data]:
+                send_sock.sendto(pkt, ("127.0.0.1", port))
+        time.sleep(10.5)
+        for _, port, _ in runs:
+            send_sock.sendto(session, ("127.0.0.1", port))
+    time.sleep(0.3)
+    logs = []
+    for proc, _, out_sock in runs:
+        logs.append(stop_proc_with_stderr(proc))
+        out_sock.close()
+
+    hint = "gs.key does not fit"
+    count = len(data) + 1  # the packet that wakes it for the line is not in the line yet
+    if f"packets={count} sessions=1 bad_sessions=0 undecryptable=0 " not in logs[0] or hint in logs[0]:
+        raise AssertionError(f"log with the right key: {logs[0]!r}")
+    if f"packets={count} sessions=0 bad_sessions=1 undecryptable={len(data)} " not in logs[1] or hint not in logs[1]:
+        raise AssertionError(f"log with another key: {logs[1]!r}")
+    print("ok log line, right and wrong key", flush=True)
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 5:
         print(
@@ -607,6 +649,7 @@ def main(argv: list[str]) -> int:
             )
 
     run_multiblock_scenarios(vectors, wfb_rx, oipc_rx, wfb_tx)
+    check_log_line(vectors, oipc_rx)
 
     print(f"parity ok for {len(CASES)} vector case(s) plus multiblock scenarios", flush=True)
     return 0
