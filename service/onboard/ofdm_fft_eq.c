@@ -2024,15 +2024,16 @@ static int demod_stbc(ofdm_rx_t *rx, const ofdm_mrc_sig_t *sigs, size_t n, const
     return finish_frame(rx, md, result, seed, meta);
 }
 
-/* Sums over 48 samples from i on, against those 16 earlier: the short training symbols repeat. The resampler gives at most 9335
- * in re and im, so four products fit in 32 bits, but the 96 of a strongly clipped signal do not. */
+/* Sums over 48 samples from i on, against those 16 earlier: the short training symbols repeat. pwr is the greater power of the
+ * two windows: where a frame ends, the later one is nearly empty, and divided by its power alone anything looks like a preamble.
+ * The resampler gives at most 9335 in re and im, so four products fit in 32 bits, but the 96 of a strongly clipped signal do not. */
 static inline void stf_autocorr_at(const int16_t *sr, const int16_t *si, size_t i,
                                    int64_t *rr, int64_t *ri, int64_t *pwr)
 {
 #if defined(__ARM_FEATURE_QRDMX) && defined(__ARM_NEON)
-    int64x2_t sum_r = vdupq_n_s64(0), sum_i = vdupq_n_s64(0), sum_p = vdupq_n_s64(0);
+    int64x2_t sum_r = vdupq_n_s64(0), sum_i = vdupq_n_s64(0), sum_p = vdupq_n_s64(0), sum_b = vdupq_n_s64(0);
     for (size_t k = 0; k < 48u; k += 8u) {
-        int32x4_t acc_r = vdupq_n_s32(0), acc_i = vdupq_n_s32(0), acc_p = vdupq_n_s32(0);
+        int32x4_t acc_r = vdupq_n_s32(0), acc_i = vdupq_n_s32(0), acc_p = vdupq_n_s32(0), acc_b = vdupq_n_s32(0);
         int16x8_t ar = vld1q_s16(sr + i + k);
         int16x8_t ai = vld1q_s16(si + i + k);
         int16x8_t br = vld1q_s16(sr + i + k - 16u);
@@ -2049,26 +2050,32 @@ static inline void stf_autocorr_at(const int16_t *sr, const int16_t *si, size_t 
         acc_p = vmlal_s16(acc_p, vget_low_s16(ai), vget_low_s16(ai));
         acc_p = vmlal_high_s16(acc_p, ar, ar);
         acc_p = vmlal_high_s16(acc_p, ai, ai);
+        acc_b = vmlal_s16(acc_b, vget_low_s16(br), vget_low_s16(br));
+        acc_b = vmlal_s16(acc_b, vget_low_s16(bi), vget_low_s16(bi));
+        acc_b = vmlal_high_s16(acc_b, br, br);
+        acc_b = vmlal_high_s16(acc_b, bi, bi);
         sum_r = vpadalq_s32(sum_r, acc_r);
         sum_i = vpadalq_s32(sum_i, acc_i);
         sum_p = vpadalq_s32(sum_p, acc_p);
+        sum_b = vpadalq_s32(sum_b, acc_b);
     }
     *rr = vaddvq_s64(sum_r);
     *ri = vaddvq_s64(sum_i);
-    *pwr = vaddvq_s64(sum_p);
+    const int64_t p = vaddvq_s64(sum_p), b = vaddvq_s64(sum_b);
 #else
-    int64_t r = 0, im = 0, p = 0;
+    int64_t r = 0, im = 0, p = 0, b = 0;
     for (size_t k = 0; k < 48u; k++) {
         int64_t ar = sr[i + k], ai = si[i + k];
         int64_t br = sr[i + k - 16u], bi = si[i + k - 16u];
         r += ar * br + ai * bi;
         im += ai * br - ar * bi;
         p += ar * ar + ai * ai;
+        b += br * br + bi * bi;
     }
     *rr = r;
     *ri = im;
-    *pwr = p;
 #endif
+    *pwr = p > b ? p : b;
 }
 
 int ofdm_sync_and_demod(ofdm_rx_t *rx, size_t n_10m, ofdm_pkt_meta_t *meta)

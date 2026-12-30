@@ -166,7 +166,7 @@ static int test_autocorr(void)
     for (long t = 0; t < 2000; t++) {
         int16_t re[64], im[64];
         const uint32_t range = t % 4 == 3 ? 1u + rnd(9336) : 9336u;
-        int64_t want[3] = {0, 0, 0}, got[3];
+        int64_t want[3] = {0, 0, 0}, earlier = 0, got[3];
         for (int k = 0; k < 64; k++) {
             const int sign_re = t % 4 == 0 ? 1 : t % 4 == 1 ? ((k >> 3) & 1 ? -1 : 1) : (rnd(2) ? 1 : -1), sign_im = rnd(2) ? 1 : -1;
             re[k] = (int16_t)(sign_re * (int)(t % 4 == 3 ? rnd(range) : range - 1u));
@@ -176,7 +176,9 @@ static int test_autocorr(void)
             want[0] += (int64_t)re[k] * re[k - 16] + (int64_t)im[k] * im[k - 16];
             want[1] += (int64_t)im[k] * re[k - 16] - (int64_t)re[k] * im[k - 16];
             want[2] += (int64_t)re[k] * re[k] + (int64_t)im[k] * im[k];
+            earlier += (int64_t)re[k - 16] * re[k - 16] + (int64_t)im[k - 16] * im[k - 16];
         }
+        if (earlier > want[2]) want[2] = earlier;
         stf_autocorr_at(re, im, 16, &got[0], &got[1], &got[2]);
         if (memcmp(want, got, sizeof(want))) return fail("correlation of the short training symbols", t);
     }

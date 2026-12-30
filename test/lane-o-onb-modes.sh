@@ -155,6 +155,9 @@ NEED=mrc_ok start all_arrive qam64_rescued_mcs7 8 4 --mcs 7 --snr 19 --bytes 140
 # Too little silence for the squelch to end the burst: 4 us at 20 MHz. A frame of another station may come first.
 start all_arrive joined 4 1 --mcs 2 --joined 80
 start all_arrive joined_4ant 4 4 --mcs 2 --joined 80 --bytes 1400
+# With this noise the end of one frame looks more like a preamble than the next preamble does.
+start all_arrive joined_edge_120 5 1 --mcs 2 --joined 120 --seed 22
+start all_arrive joined_edge_160 5 1 --mcs 2 --joined 160 --seed 28
 start all_arrive after_block_ack 4 1 --mcs 2 --block-ack 80
 start all_arrive after_block_ack_4ant 4 4 --mcs 4 --block-ack 80
 
