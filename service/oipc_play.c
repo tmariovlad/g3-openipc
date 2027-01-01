@@ -658,6 +658,10 @@ int main(int argc, char **argv)
         }
         tell_rate(rate / s.strip.count);
         whole_pictures(&film, s.strip.count);
+        if (film.nals == 0u) {
+            fprintf(stderr, "oipc_play: %s has no whole picture with -s %s\n", argv[optind], tops);
+            return 2;
+        }
         s.hdr = PLAY_HDR_MAX;
         s.room = PLAY_PAYLOAD - OIPC_STRIP_EXT_SIZE;
     }

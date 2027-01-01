@@ -21,7 +21,7 @@ from oipc_strip_streams import four, in_order
 
 PLAY, VIEW, RIG = (os.path.abspath(x) for x in sys.argv[1:4])
 WORK = tempfile.mkdtemp(prefix="oipc_strips_")
-RUNNING, SIZE_CHANGED = 0, 1
+RUNNING, SIZE_CHANGED, TOO_LARGE = 0, 1, 3
 PICTURES = 24
 
 # width, rows of a strip, rows that the SPS cuts off below, first rows, the seams that come of it
@@ -470,6 +470,10 @@ def test_changes():
     assert ext(moved[0]).tops == (0, 224, 432, 656)
     r = decoder_gets(a + [b"R"] + moved)
     assert r.state == SIZE_CHANGED and len(r.given) == 4 * PICTURES
+    # as much is shown as before, but the decoder writes 16 rows more, which its buffers do not have
+    higher = flat(packets_for(CUT)[1].values())
+    r = decoder_gets(a + [b"R"] + higher)
+    assert r.state == SIZE_CHANGED and r.opened == [(1600, 240)] and len(r.given) == 4 * PICTURES, r
     lone = [p for p in a if ext(p).strip == 1]
     r = decoder_gets(lone + [b"R"] + whole)
     assert r.state == RUNNING and r.opened == [(1280, 192)] and len(r.given) == PICTURES and r.counts.given == 0
@@ -503,6 +507,24 @@ def test_too_many_rows():
         assert f"2 strips of 1280x560 make up {rows} rows: 1088 are the most" in r.log, r.log
         p = subprocess.run([PLAY, "-n", "-s", f"0,{top}", write("film", one_film(strips))], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
         assert p.returncode == 2 and f"make up {rows} rows: 1088 are the most".encode() in p.stdout, p.stdout
+
+
+def test_too_large_before_it_is_cut():
+    """What the decoder writes counts, not what is shown of it."""
+    for form, rows in ((SMALL._replace(cut=960), 1088), (SMALL._replace(cut=976), 1104)):
+        r = decoder_gets(flat(packets_for(form)[1].values()))
+        if rows == 1088:
+            assert r.opened == [(640, rows)] and r.state == RUNNING and r.counts.given == 4 * PICTURES, r
+        else:
+            assert r.opened == [] and r.given == [] and r.state == TOO_LARGE, r
+
+
+def test_less_than_one_picture():
+    """A film with fewer strips than one picture has: there is nothing to send."""
+    strips = film(HD)
+    path = write("film", b"".join(strips[k][0] for k in range(3)))
+    p = subprocess.run([PLAY, "-n", "-l", "1", "-s", rows(HD), path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+    assert p.returncode == 2 and b"no whole picture" in p.stdout, (p.returncode, p.stdout)
 
 
 def test_unequal_heights():

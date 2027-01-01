@@ -10,6 +10,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* The largest picture that the decoder takes */
+#define FPVOS_MOST_WIDTH  1920u
+#define FPVOS_MOST_HEIGHT 1088u
+
 typedef struct { const uint8_t *p; size_t n, bit; } fpvos_bits;
 
 static inline uint32_t fpvos_bits_get(fpvos_bits *b, unsigned count) {
@@ -70,7 +74,7 @@ static inline int fpvos_hevc_size(const uint8_t *au, size_t len, int *w, int *h)
     if (b.bit > 8u * n || width < 64u || height < 64u) return 0;
     *w = (int)width;
     *h = (int)height;
-    return width > 1920u || height > 1088u ? -1 : 1;
+    return width > FPVOS_MOST_WIDTH || height > FPVOS_MOST_HEIGHT ? -1 : 1;
 }
 
 #endif /* FPVOS_SPS_H */

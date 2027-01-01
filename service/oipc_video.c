@@ -163,7 +163,7 @@ static int same_form(const struct oipc_strips *a, const struct oipc_strips *b)
  * The first picture for the decoder says how large a strip is. Returns 0 if they fit together and the decoder is open: for
  * the coded size, as it may write the rows that the conformance window cuts off.
  */
-static int open_for_strips(struct oipc_video *v, int known, int width, int height)
+static int open_for_strips(struct oipc_video *v, int known, int width, int height, int coded_width, int coded_height)
 {
     v->form.width = width;
     v->form.height = height;
@@ -181,8 +181,7 @@ static int open_for_strips(struct oipc_video *v, int known, int width, int heigh
         unusable(v, why);
         return -1;
     }
-    (void)oipc_join_coded_size(v->join, &width, &height);
-    return open_decoder(v, width, height);
+    return open_decoder(v, coded_width, coded_height);
 }
 
 /* Counts what is missing between this strip and the one before it in the same place */
@@ -220,6 +219,8 @@ static void on_strip(void *ctx, const struct oipc_rtp_strip *s, const uint8_t *d
     size_t au_len = 0;
     int width = 0;
     int height = 0;
+    int coded_width = 0;
+    int coded_height = 0;
     int known;
 
     if (v->state != OIPC_VIDEO_RUNNING) {
@@ -259,18 +260,21 @@ static void on_strip(void *ctx, const struct oipc_rtp_strip *s, const uint8_t *d
         return;
     }
     known = fpvos_hevc_size(au, au_len, &width, &height);
-    if (known < 0) {
-        v->width = width;
-        v->height = height;
+    /* The decoder writes the coded size, of which the conformance window may show any part: its limits and its buffers go by that. */
+    (void)oipc_join_coded_size(v->join, &coded_width, &coded_height);
+    if (known < 0 || coded_width > (int)FPVOS_MOST_WIDTH || coded_height > (int)FPVOS_MOST_HEIGHT) {
+        v->width = known < 0 ? width : coded_width;
+        v->height = known < 0 ? height : coded_height;
         v->state = OIPC_VIDEO_TOO_LARGE;
         return;
     }
     if (!v->vout) {
-        if (open_for_strips(v, known, width, height) != 0) {
+        if (open_for_strips(v, known, width, height, coded_width, coded_height) != 0) {
             oipc_join_not_taken(v->join);
             return;
         }
-    } else if (known && (width != v->form.width || height != v->form.height)) {
+    } else if (coded_width != v->width || coded_height != v->height ||
+               (known && (width != v->form.width || height != v->form.height))) {
         v->state = OIPC_VIDEO_SIZE_CHANGED;
         return;
     }
