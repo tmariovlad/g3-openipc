@@ -22,10 +22,11 @@ ffmpeg -f lavfi -i testsrc2=s=1280x720:r=60 -t 10 -pix_fmt yuv420p -c:v libx264 
 ## A film of pictures in strips
 
 [Pictures in strips](strips.md) go through the decoder as many small pictures. `tools/make_strip_film.py` makes such a film with
-ffmpeg and checks it on the PC, with one software decoder (`hd90`, `720`, `480` or `480x3`; 5 seconds unless `--seconds` says otherwise):
+ffmpeg and checks it on the PC, with one software decoder. Without `--form` it is 1600x896 in four strips of 224 rows; `hd90x2` is
+the same in two strips, `hd90s` has strips that share rows, and `704`, `704x2`, `720`, `480` and `480x3` are smaller pictures. 5 seconds unless `--seconds` says otherwise:
 
 ```sh
-python3 tools/make_strip_film.py hd90 strips.h265
+python3 tools/make_strip_film.py strips.h265
 ```
 
 It prints the two commands to play what it wrote, each answering another question:
@@ -33,7 +34,7 @@ It prints the two commands to play what it wrote, each answering another questio
 | File | Started with | Answers |
 |---|---|---|
 | `strips.joined.h265` | `-r 360` | Does DJI's decoder take the joined stream, and how fast? |
-| `strips.h265` | `-s 0,208,432,656 -r 360` | The same with the packets of an air unit: does `oipc_view` put them together and join them in time? |
+| `strips.h265` | `-s 0,224,448,672 -r 360` | The same with the packets of an air unit: does `oipc_view` put them together and join them in time? |
 
 `-r` counts strips: 360 is 90 pictures a second, 400 is the most. `--late` lets some strips in the joined file come behind the next ones, as
 after a repaired packet. `--keep-level` leaves the level of a single strip in its headers; with `-s`, `OIPC_VIEW_RATE=0` in front of the

@@ -7,6 +7,7 @@ usage: oipc_strips_test.py OIPC_PLAY OIPC_VIEW OIPC_STRIPS_RIG
 import collections
 import os
 import random
+import re
 import socket
 import struct
 import subprocess
@@ -24,14 +25,16 @@ PICTURES = 24
 
 # width, rows of a strip, rows that the SPS cuts off below, first rows, the seams that come of it
 Form = collections.namedtuple("Form", "width height cut tops seams")
-FORMS = [
-    Form(1600, 240, 0, (0, 208, 432, 656), (224, 440, 664, 896)),
-    Form(1600, 240, 16, (0, 208, 432, 656), (224, 440, 664, 896)),
-    Form(1280, 192, 0, (0, 176, 352, 528), (184, 360, 536, 720)),
-    Form(640, 128, 0, (0, 112, 224, 352), (120, 232, 352, 480)),
-    Form(640, 160, 0, (0, 160, 320), (160, 320, 480, 480)),
-    Form(640, 240, 0, (0, 240), (240, 480, 480, 480)),
-]
+HD = Form(1600, 224, 0, (0, 224, 448, 672), (224, 448, 672, 896))  # no row twice
+HALVES = Form(1600, 448, 0, (0, 448), (448, 896, 896, 896))
+SHARED = Form(1600, 240, 0, (0, 208, 432, 656), (224, 440, 664, 896))
+CUT = SHARED._replace(cut=16)
+HD720 = Form(1280, 192, 0, (0, 176, 352, 528), (184, 360, 536, 720))
+SMALL = Form(640, 128, 0, (0, 112, 224, 352), (120, 232, 352, 480))
+THREE = Form(640, 160, 0, (0, 160, 320), (160, 320, 480, 480))
+FORMS = (HD, HALVES, SHARED, CUT, HD720, SMALL, THREE,
+         Form(1280, 176, 0, (0, 176, 352, 528), (176, 352, 528, 704)), Form(1280, 352, 0, (0, 352), (352, 704, 704, 704)),
+         Form(1280, 336, 0, (0, 336), (336, 672, 672, 672)), Form(1280, 160, 0, (0, 160, 320, 480), (160, 320, 480, 640)))
 
 
 def film(form, seed=1, **more):
@@ -80,7 +83,7 @@ def ext(p):
     return Ext(p[16] & 15, p[17] >> 4, p[17] >> 1 & 1, *struct.unpack(">HHH", p[18:24]), struct.unpack(">4H", p[24:32]))
 
 
-Result = collections.namedtuple("Result", "opened given refused state counts form seams")
+Result = collections.namedtuple("Result", "opened given refused state counts form seams log")
 Counts = collections.namedtuple("Counts", "given lost late waited unusable")
 
 
@@ -104,7 +107,7 @@ def decoder_gets(packets, hold=0, rate=None):
             refused += struct.unpack_from(">Q", out, at)
             at += 8
     v = struct.unpack_from(">18I", out, at + 1)
-    return Result(opened, given, refused, v[0], Counts(*v[1:6]), v[6:14], v[14:18])
+    return Result(opened, given, refused, v[0], Counts(*v[1:6]), v[6:14], v[14:18], r.stderr.decode())
 
 
 def expected(strips, order, rate=120):
@@ -123,6 +126,25 @@ def by_strip(packets):
     for p in packets:
         out.setdefault((ext(p).picture, ext(p).strip), []).append(p)
     return out
+
+
+def test_document():
+    """docs/strips.md is what others build from: its example has the bytes that are pinned, and its table is what is tested here."""
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "strips.md"), encoding="utf-8") as f:
+        text = f.read()
+    block = text.split("Example: ")[1].split("```text\n")[1].split("```")[0]
+    packet = bytes.fromhex("".join(re.match(r"((?:[0-9a-f]{2} {1,2})+)", line + " ").group(1) for line in block.splitlines()))
+    assert packet.hex() == "9060123400015f90aabbccdd" "51530004" "14220000" "00070380" "000000e0" "01c002a0" "0201"
+    assert ext(packet) == (4, 2, 1, 0, 7, 896, (0, 224, 448, 672))
+
+    numbers = lambda cell: tuple(int(x) for x in cell.split(","))
+    table = [[c.strip(" *") for c in line.split("|")[1:-1]] for line in text.split("| Picture |")[1].split("\n\n")[0].splitlines()[2:]]
+    assert {(int(h), numbers(tops), numbers(seams)) for _, h, tops, _, seams in table} == {(f.height, f.tops, f.seams[:len(f.tops) - 1]) for f in FORMS}
+    for picture, h, tops, shared, _ in table:
+        tops, h = numbers(tops), int(h)
+        both = tuple(a + h - b for a, b in zip(tops, tops[1:]))
+        assert (numbers(shared) if shared != "none" else (0,) * len(both)) == both and h >= 128 and all(t % 16 == 0 for t in tops), picture
+        assert str(tops[-1] + h) in re.split(r"\D+", picture), picture
 
 
 def test_packets():
@@ -167,7 +189,7 @@ def flat(groups):
 
 def test_lost_strip():
     """None of its packets, or one of them: the other strips come as before, and the lost one is named by nobody."""
-    for form in (FORMS[0], FORMS[4]):
+    for form in (HD, HALVES, SHARED, THREE):
         strips, groups = packets_for(form, apart=False)
         for gone in ((10, 1), (3, 0), (7, len(strips) - 1)):
             order = [x for x in groups if x != gone]
@@ -179,11 +201,11 @@ def test_lost_strip():
 
 def test_repaired_packet():
     """It comes behind later strips. They do not wait for it, and its strip still goes to the decoder when it is there."""
-    for form in (FORMS[0], FORMS[4]):
+    for form in (HD, HALVES, SHARED, THREE):
         strips, groups = packets_for(form, apart=False)
         late = (9, 0)
         group = groups[late]
-        behind = (9, 2)
+        behind = (9, min(2, len(strips) - 1))
         sent = flat(group[:-1] if x == late else g + group[-1:] * (x == behind) for x, g in groups.items())
         order = [x for x in groups if x != late]
         order.insert(order.index(behind) + 1, late)
@@ -223,7 +245,7 @@ def view_gets(packets, **more):
 
 
 def test_hold():
-    strips, groups = packets_for(FORMS[0], poc_bits=8)  # strip 2 has a keyframe at 11
+    strips, groups = packets_for(HD, poc_bits=8)  # strip 2 has a keyframe at 11
     sent = flat(g for x, g in groups.items() if x != (8, 2))
     r = decoder_gets(sent, hold=1)
     assert set(groups) - set(where(r, 4)) == {(8, 2), (9, 2), (10, 2)} and r.counts[1:] == (1, 0, 2, 0)
@@ -234,22 +256,22 @@ def test_hold():
 
 
 def test_level():
-    """The rate reaches the joiner, in oipc_view as well."""
-    strips, groups = packets_for(FORMS[2])
+    """The rate reaches the joiner, in oipc_view as well. oipc_play tells it the film's, unless somebody has said another."""
+    strips, groups = packets_for(HD720)
     for rate in (0, 90, 300):
         r = decoder_gets(flat(groups.values()), rate=rate)
         assert [au for _, au in r.given] == expected(strips, in_order(PICTURES, 4), rate), rate
     dump = write("dump", b"")
-    for rate, want in (("300", 300), ("0", 0), ("x", 120)):
+    for rate, want in (("300", 300), ("0", 0), ("x", 120), (None, 100)):
         write("dump", b"")
-        log = through_view(FORMS[2], write("film", one_film(strips)), dump, 400, 1, OIPC_VIEW_RATE=rate)
+        log = through_view(HD720, write("film", one_film(strips)), dump, 400, 1, **({} if rate is None else {"OIPC_VIEW_RATE": rate}))
         with open(dump, "rb") as f:
             assert f.read() == b"".join(expected(strips, in_order(PICTURES, 4), want)), (rate, log)
 
 
 def test_refused():
     """What the decoder did not take is never named as a reference."""
-    strips, groups = packets_for(FORMS[0], apart=False)
+    strips, groups = packets_for(HD, apart=False)
     for gone in ((10, 1), (23, 3)):
         order = [x for x in groups if x != gone]
         r = decoder_gets(flat([b"X"] * (x == gone) + g for x, g in groups.items()))
@@ -258,9 +280,9 @@ def test_refused():
 
 def test_changes():
     """Another form, or whole pictures, needs another decoder. So does nothing else, not even strips that lead to no picture."""
-    a = flat(packets_for(FORMS[0])[1].values())
-    b = flat(packets_for(FORMS[3])[1].values())
-    whole = play(write("whole", b"".join(film(FORMS[2])[0])), "-r", "400")
+    a = flat(packets_for(SHARED)[1].values())
+    b = flat(packets_for(SMALL)[1].values())
+    whole = play(write("whole", b"".join(film(HD720)[0])), "-r", "400")
     assert whole[0][0] == 0x80
     for first, then in ((a, b), (b, a), (a, whole), (whole, b)):
         assert decoder_gets(first + [b"R"] + then).state == SIZE_CHANGED
@@ -279,14 +301,35 @@ def test_changes():
 
 def test_strips_that_do_not_fit():
     """The rows of the packets and the size in the SPS must agree, or nothing is opened."""
-    _, groups = packets_for(FORMS[0])
+    _, groups = packets_for(SHARED)
     wrong = [p[:22] + struct.pack(">H", 900) + p[24:] for p in flat(groups.values())]
     r = decoder_gets(wrong)
     assert r.opened == [] and r.given == [] and r.counts.unusable > 0
-    path = write("film", one_film(film(FORMS[0])))
+    path = write("film", one_film(film(SHARED)))
     for bad in ("0", "", "0,208,432,", "0,208,432,656,880", "0,208,432,656,", "0,250,432,656", "16,208,432,656", "0,209,432,656", "0,208,x,656", "0,208,208,656", "-16,0"):
         p = subprocess.run([PLAY, "-n", "-s", bad, path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
         assert p.returncode == 2 and b"do not make up a picture" in p.stdout, (bad, p.stdout)
+
+
+def test_unequal_heights():
+    """One decoder cannot take strips of two heights: nothing is shown wrongly, and the message says what is the matter."""
+    low, high = Form(1280, 176, 0, HD720.tops, ()), HD720
+    a, b = film(low), film(high)
+    mixed = a[:3] + b[3:]
+    p = subprocess.run([PLAY, "-n", "-s", rows(high), write("film", one_film(mixed))], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+    assert p.returncode == 2 and b"strip 3 is 1280x192, strip 0 1280x176: all strips need the same size" in p.stdout, p.stdout
+
+    from_low, from_high = packets_for(low)[1], packets_for(high)[1]
+    for total in (704, 720):  # as the first three say, and as the picture really is
+        sent = []
+        for x in from_low:
+            for p in (from_high if x[1] == 3 else from_low)[x]:
+                sent.append(p[:2] + struct.pack(">H", len(sent)) + p[4:22] + struct.pack(">H", total) + p[24:])
+        r = decoder_gets(sent)
+        if total == 704:
+            assert r.counts.given == 3 * PICTURES and r.counts.unusable == PICTURES and "all strips need the same size" in r.log, r
+        else:
+            assert r.opened == [] and "strips of 1280x176 from 0,176,352,528 do not make up 720 rows: all strips need the same size" in r.log, r.log
 
 
 def test_garbage():
@@ -329,14 +372,14 @@ def through_view(form, path, dump, rate, rounds, **more):
 
 def test_programs():
     """oipc_play starts the real oipc_view, whose decoder is fake, at the speeds of docs/strips.md. The film goes round, and ends in the middle of a picture."""
-    for form, rate in ((FORMS[0], 360), (FORMS[1], 360), (FORMS[2], 400), (FORMS[3], 400), (FORMS[4], 240)):
+    for form, rate in ((HD, 360), (HALVES, 180), (SHARED, 360), (CUT, 360), (HD720, 400), (SMALL, 400), (THREE, 240)):
         strips, count = film(form), len(form.tops)
         path, dump = write("film", one_film(strips) + strips[0][0]), write("dump", b"")
         log = through_view(form, path, dump, rate, 3)
         total = 3 * PICTURES * count
         assert f"pictures={total} refused=0 decoded={total} ready={total} " in log, log
         assert f"oipc_view: strips={count} rows={form.seams[count - 1]} given={total} lost=0 late=0 waited=0 unusable=0\n" in log, log
-        m = ref.Merger(count)
+        m = ref.Merger(count, rate=-(-rate // count))
         want = [m.feed(1 + PICTURES * r + n, k, strips[k][n]) for r in range(3) for n, k in in_order(PICTURES, count)]
         with open(dump, "rb") as f:
             assert f.read() == b"".join(want), form

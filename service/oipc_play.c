@@ -432,7 +432,7 @@ static int usage(void)
             "  -r    default 60, at most 400\n"
             "  -l    how many times, default 3; 0: until it is stopped\n"
             "  -p    default %d\n"
-            "  -s    the film's pictures are strips of larger ones: the row at which each begins, as 0,208,432,656\n"
+            "  -s    the film's pictures are strips of larger ones: the row at which each begins, as 0,224,448,672\n"
             "  -n    only send: oipc_view runs already\n"
             "  -f    start even if another program has the video decoder open\n",
             PLAY_PORT);
@@ -447,8 +447,29 @@ static int number(const char *s, double min, double max, double *out)
     return end != s && *end == '\0' && *out >= min && *out <= max;
 }
 
+/* One decoder takes them all, so every strip must have the first one's size. */
+static int same_sizes(const struct film *f, int strips, int width, int height)
+{
+    size_t small = 0;
+
+    for (size_t i = 0; i < f->nals; i++) {
+        const struct nal *n = &f->nal[i];
+        int w = width;
+        int h = height;
+
+        /* with its start code, which is in front of it in the file */
+        if ((f->data[n->at] >> 1 & 0x3f) == 33 && fpvos_hevc_size(f->data + n->at - 3, n->len + 3u, &w, &h) != 0 && (w != width || h != height)) {
+            fprintf(stderr, "oipc_play: strip %d is %dx%d, strip 0 %dx%d: all strips need the same size\n", (int)(small % (size_t)strips), w, h,
+                    width, height);
+            return 0;
+        }
+        small += n->ends_picture != 0;
+    }
+    return 1;
+}
+
 /* The strips that `-s` names, as the film's own size completes them. 0: they make up a picture */
-static int read_strips(const char *tops, const struct film *f, struct oipc_strip_ext *e)
+static int read_strips(const char *tops, const struct film *f, struct oipc_strip_ext *e, int *width, int *height)
 {
     struct oipc_strips s;
 
@@ -477,7 +498,18 @@ static int read_strips(const char *tops, const struct film *f, struct oipc_strip
     e->count = s.count;
     e->rows = s.rows;
     memcpy(e->top, s.top, sizeof e->top);
+    *width = s.width;
+    *height = s.height;
     return 0;
+}
+
+/* oipc_view cannot see how many pictures a second come, and needs it for the level of the stream that it makes of the strips. */
+static void tell_rate(double pictures)
+{
+    char s[16];
+
+    (void)snprintf(s, sizeof s, "%d", (int)pictures + (pictures > (int)pictures));
+    (void)setenv("OIPC_VIEW_RATE", s, 0);
 }
 
 /* Leaves off the strips of a last picture that is not whole. */
@@ -604,10 +636,17 @@ int main(int argc, char **argv)
     s.hdr = PLAY_RTP_HDR;
     s.room = PLAY_PAYLOAD;
     if (tops != NULL) {
-        if (read_strips(tops, &film, &s.strip) != 0) {
+        int width = 0;
+        int height = 0;
+
+        if (read_strips(tops, &film, &s.strip, &width, &height) != 0) {
             fprintf(stderr, "oipc_play: the strips of %s do not make up a picture with -s %s\n", argv[optind], tops);
             return 2;
         }
+        if (!same_sizes(&film, s.strip.count, width, height)) {
+            return 2;
+        }
+        tell_rate(rate / s.strip.count);
         whole_pictures(&film, s.strip.count);
         s.hdr = PLAY_HDR_MAX;
         s.room = PLAY_PAYLOAD - OIPC_STRIP_EXT_SIZE;

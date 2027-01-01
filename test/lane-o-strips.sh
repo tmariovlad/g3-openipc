@@ -20,7 +20,7 @@ cc "${cflags[@]}" -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -f
 python3 -B test/oipc_strips_test.py "$work/oipc_play" "$work/oipc_view" "$work/oipc_strips_rig"
 
 if ffmpeg -hide_banner -encoders 2>/dev/null | grep -c libx265 >/dev/null; then
-  python3 -B tools/make_strip_film.py --seconds 0.5 --late 480x3 "$work/film.h265"
+  python3 -B tools/make_strip_film.py --seconds 0.5 --late --form 480x3 "$work/film.h265"
   port="$(python3 -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
   for f in "-s 0,160,320 film.h265" "film.joined.h265"; do
     # shellcheck disable=SC2086 # two words

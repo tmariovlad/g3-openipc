@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Makes a test film of pictures in strips for oipc_play, and checks it: one decoder has to give back every strip as it was coded.
 
-usage: make_strip_film.py [--seconds S] [--mbit M] [--late] [--keep-level] {%s} FILM.h265
+usage: make_strip_film.py [--form {%s}] [--seconds S] [--mbit M] [--late] [--keep-level] FILM.h265
+
+The form is hd90 unless another is named: 1600x896 in four strips of 224 rows, no row twice. hd90x2 is the same in two, hd90s has shared rows.
 
 Writes two files. FILM.h265 has the strips as an air unit codes them, one after the other: play it with the -s and -r that are
 printed. FILM.joined.h265 has them as oipc_view gives them to the decoder, so that the decoder can be tried alone, without -s.
@@ -24,7 +26,11 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 # The sizes of docs/strips.md; `rate`: pictures a second
 Film = collections.namedtuple("Film", "width height tops rate")
 FILMS = {
-    "hd90": Film(1600, 240, (0, 208, 432, 656), 90),
+    "hd90": Film(1600, 224, (0, 224, 448, 672), 90),
+    "hd90x2": Film(1600, 448, (0, 448), 90),
+    "hd90s": Film(1600, 240, (0, 208, 432, 656), 90),
+    "704": Film(1280, 176, (0, 176, 352, 528), 99),
+    "704x2": Film(1280, 352, (0, 352), 99),
     "720": Film(1280, 192, (0, 176, 352, 528), 99),
     "480": Film(640, 128, (0, 112, 224, 352), 100),
     "480x3": Film(640, 160, (0, 160, 320), 100),
@@ -117,7 +123,7 @@ def join(program, records, strips, hold=0, rate=None):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    p.add_argument("form", choices=FILMS)
+    p.add_argument("--form", choices=FILMS, default="hd90")
     p.add_argument("film")
     p.add_argument("--seconds", type=float, default=5)
     p.add_argument("--mbit", type=float, default=8)

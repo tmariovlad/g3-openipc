@@ -159,7 +159,11 @@ static int open_for_strips(struct oipc_video *v, int known, int width, int heigh
     v->form.width = width;
     v->form.height = height;
     if (!known || !oipc_strips_valid(&v->form)) {
-        unusable(v, "the strips do not make up the picture");
+        char why[160];
+
+        (void)snprintf(why, sizeof why, "%d strips of %dx%d from %d,%d,%d,%d do not make up %d rows: all strips need the same size", v->form.count,
+                       width, height, v->form.top[0], v->form.top[1], v->form.top[2], v->form.top[3], v->form.rows);
+        unusable(v, why);
         return -1;
     }
     (void)oipc_join_coded_size(v->join, &width, &height);

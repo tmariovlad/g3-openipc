@@ -170,6 +170,7 @@ struct sps {
     int ok;
     uint32_t id;
     uint32_t width, height; /* coded, before the conformance window */
+    uint32_t shown_width, shown_height;
     unsigned level;         /* as the decoder gets it; 0: as it came */
     uint32_t chroma;
     unsigned planes;
@@ -438,10 +439,16 @@ static void read_sps(struct sps *s, const uint8_t *nal, size_t len, unsigned per
     s->planes = s->chroma == 3u ? get(&r, 1) : 0u;
     width = get_ue_max(&r, 8192);
     height = get_ue_max(&r, 8192);
-    if (get(&r, 1) != 0u) {
-        for (int i = 0; i < 4; i++) {
-            (void)get_ue(&r);
-        }
+    s->shown_width = width;
+    s->shown_height = height;
+    if (get(&r, 1) != 0u) { /* counted in chroma samples; what makes no sense only spoils the numbers to compare */
+        const uint32_t x = s->chroma == 1u || s->chroma == 2u ? 2u : 1u;
+        const uint32_t y = s->chroma == 1u ? 2u : 1u;
+
+        s->shown_width -= x * get_ue(&r);
+        s->shown_width -= x * get_ue(&r);
+        s->shown_height -= y * get_ue(&r);
+        s->shown_height -= y * get_ue(&r);
     }
     (void)get_ue(&r);
     (void)get_ue(&r);
@@ -741,6 +748,7 @@ struct oipc_join {
     size_t sps_len;
     uint8_t sps[2u * JOIN_MAX_SET];
     uint32_t width, height; /* what it says */
+    uint32_t shown_width, shown_height;
     struct strip strip[OIPC_STRIPS_MAX];
     const char *why;
     uint8_t *out;
@@ -972,7 +980,9 @@ enum oipc_join_result oipc_join_feed(struct oipc_join *j, int strip, uint64_t pi
     first = !j->now.begun;
     if (!first && (t->sps.len != j->sps_len || memcmp(t->sps.nal, j->sps, j->sps_len) != 0)) {
         if (strip != 0 || !irap) {
-            return bad(j, "another SPS than in strip 0");
+            return bad(j, t->sps.ok && (t->sps.shown_width != j->shown_width || t->sps.shown_height != j->shown_height)
+                              ? "its size is not that of strip 0: all strips need the same size"
+                              : "another SPS than in strip 0");
         }
         first = 1; /* the air unit changed its settings */
     }
@@ -1037,6 +1047,8 @@ enum oipc_join_result oipc_join_feed(struct oipc_join *j, int strip, uint64_t pi
         j->sps_len = t->sps.len;
         j->width = t->sps.width;
         j->height = t->sps.height;
+        j->shown_width = t->sps.shown_width;
+        j->shown_height = t->sps.shown_height;
     }
     if (tells_pps) {
         memcpy(t->told, t->pps.nal, t->pps.len);

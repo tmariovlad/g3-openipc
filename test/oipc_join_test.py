@@ -75,7 +75,7 @@ def levels(au):
 def test_level():
     """All strips go through one decoder, so the stream says the level of all together: 30 times the level's number."""
     for w, h, strips, rate, level in (
-        (1600, 240, 4, 90, 150), (1600, 224, 4, 90, 123), (1600, 256, 4, 90, 150), (1280, 192, 4, 99, 123), (1280, 192, 4, 120, 123),
+        (1600, 240, 4, 90, 150), (1600, 224, 4, 90, 123), (1600, 224, 4, 120, 150), (1600, 448, 2, 90, 123), (1600, 256, 4, 90, 150), (1280, 192, 4, 99, 123), (1280, 192, 4, 120, 123),
         (640, 128, 4, 100, 93), (640, 128, 4, 120, 120), (640, 160, 3, 100, 93), (1600, 240, 4, None, 150), (1600, 240, 4, 0, 93),
         (1920, 272, 4, 260, 156), (64, 64, 1, 1, 93),
     ):
@@ -187,8 +187,14 @@ def test_reset_and_new_settings():
         check_buffer([au for _, au in got])
         check_buffer([au for _, au in got[24:]])
     # one strip alone with other settings is not joined
+    a, b = (four(seed, sao=sao, w=640, h=192, crop=0) for seed, sao in ((9, 0), (10, 1)))
     got = join([feed(k, FIRST, a[k][0]) for k in range(3)] + [feed(3, FIRST, b[3][0]), feed(0, FIRST + 1, a[0][1])])
     assert [rc for rc, _ in got] == [GIVE, GIVE, GIVE, BAD, GIVE] and b"another SPS" in got[3][1]
+    # nor one of another height, also if only the window tells them apart
+    for h, crop in ((176, 0), (192, 16)):
+        a, b = four(11, w=1280, h=h, crop=crop), four(11, w=1280, h=192, crop=0)
+        got = join([feed(k, FIRST, a[k][0]) for k in range(3)] + [feed(3, FIRST, b[3][0])])
+        assert [rc for rc, _ in got] == [GIVE, GIVE, GIVE, BAD] and b"same size" in got[3][1], got[3]
 
 
 def test_refusals():
@@ -255,7 +261,9 @@ def real_decoder():
     for name, film, extra in (("one keyframe", FILMS["hd90"], lambda k: "keyint=1000"),
                               ("keyframes apart", FILMS["480"], lambda k: f"keyint={20 + 3 * k}:min-keyint={20 + 3 * k}"),
                               ("intra refresh", FILMS["720"], lambda k: "intra-refresh=1:keyint=30"),
-                              ("coded as 256 rows", FILMS["hd90"], lambda k: f"min-cu-size=32:keyint={20 + 3 * k}"),
+                              ("two strips", FILMS["hd90x2"], lambda k: f"keyint={20 + 3 * k}"),
+                              ("shared rows", FILMS["hd90s"], lambda k: f"keyint={20 + 3 * k}"),
+                              ("coded as 256 rows", FILMS["hd90s"], lambda k: f"min-cu-size=32:keyint={20 + 3 * k}"),
                               ("three strips", FILMS["480x3"], lambda k: f"keyint={20 + 3 * k}")):
         count = len(film.tops)
         strips = [ref.split(encode(film, k, N, 8.0, extra(k))) for k in range(count)]
@@ -274,22 +282,26 @@ def real_decoder():
         got = joined(strips, whole)
         assert len(got) == count * N and not differs(got), name
 
-        if film == FILMS["hd90"]:
-            log = ffmpeg("-v", "info", "-f", "hevc", "-i", "-", "-c", "copy", "-bsf:v", "trace_headers", "-f", "null", "-", data=twin[0])[1]
-            assert [x.split()[-1] for x in log.splitlines() if "general_level_idc" in x][:2] == ["150"] * 2, "FFmpeg reads another level"
-            assert joined(strips, whole, rate=0) == got, name + ": the level must change no picture"
+        if name == "one keyframe":
+            for rate, level in ((90, "123"), (120, "150")):
+                au = join([feed(0, FIRST, strips[0][0])], count, rate=rate)[0][1]
+                log = ffmpeg("-v", "info", "-f", "hevc", "-i", "-", "-c", "copy", "-bsf:v", "trace_headers", "-f", "null", "-", data=au)[1]
+                assert [x.split()[-1] for x in log.splitlines() if "general_level_idc" in x][:2] == [level] * 2, "FFmpeg reads another level"
+                assert joined(strips, whole, rate=rate) == got, name + ": the level must change no picture"
+            assert joined(strips, whole, rate=0) == got
 
         late = list(whole)
-        for n, k, by in ((9, 1, 2), (17, 0, 3), (25, 2, 2), (33, 1, 1)):  # not further than behind its own next one
+        for n, k, by in ((9, 1, 2), (17, 0, 3), (25, count - 1, 2), (33, 1, 1)):  # not further than behind its own next one
             i = late.index((n, k))
             late.insert(i + min(by, count - 1), late.pop(i))
         got = joined(strips, late)
         assert len(got) == count * N and not differs(got), name + ": late strips"
 
-        got = joined(strips, [x for x in whole if x != (10, 2)])
+        gone = (10, min(2, count - 1))
+        got = joined(strips, [x for x in whole if x != gone])
         off = differs(got)
-        assert off and {k for _, k in off} == {2} and min(n for n, _ in off) == 11, name + ": a lost strip harms itself only"
-        assert differs(joined(strips, whole, refused={(10, 2)})) == off, name + ": refused by the decoder is the same as lost"
+        assert off and {k for _, k in off} == {gone[1]} and min(n for n, _ in off) == 11, name + ": a lost strip harms itself only"
+        assert differs(joined(strips, whole, refused={gone})) == off, name + ": refused by the decoder is the same as lost"
         if name == "keyframes apart":
             assert max(n for n, _ in off) == 25, "clean again from its keyframe on"
             got = joined(strips, [x for x in whole if x != (10, 2)], hold=1)
