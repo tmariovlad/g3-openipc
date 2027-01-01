@@ -12,6 +12,8 @@
 
 #define OIPC_SETTINGS_WIDTH_DEFAULT 20 /* what an OpenIPC air unit sends out of the box */
 #define OIPC_SETTINGS_ANTENNAS_DEFAULT 4 /* all of the goggles' own, combined; only 20 MHz has the choice */
+#define OIPC_SETTINGS_PANEL_LOCK_DEFAULT 0 /* neither this nor the next has run on goggles */
+#define OIPC_SETTINGS_STRIPS_DIRECT_DEFAULT 0
 #define OIPC_SETTINGS_LINK_ID_DEFAULT 7669206u /* as OpenIPC's wfb.yaml */
 #define OIPC_SETTINGS_LINK_ID_MAX 16777215u
 
@@ -26,6 +28,8 @@ typedef struct {
     int width_mhz;
     int antennas;
     uint32_t link_id;
+    int panel_lock;    /* the panel runs at the camera's rate */
+    int strips_direct; /* pictures in strips: each is written into the picture on the panel */
     char codec[8];
 } oipc_settings;
 
@@ -36,6 +40,8 @@ typedef struct {
     const char *width_mhz;
     const char *antennas;
     const char *link_id;
+    const char *panel_lock;
+    const char *strip_form;
 } oipc_settings_env;
 
 void oipc_settings_defaults(oipc_settings *out);
@@ -46,6 +52,8 @@ int oipc_settings_parse_codec(const char *value, char *out, size_t cap);
 int oipc_settings_parse_channel(const char *value, int *out);
 int oipc_settings_parse_width_mhz(const char *value, int *out);
 int oipc_settings_parse_antennas(const char *value, int *out);
+int oipc_settings_parse_panel_lock(const char *value, int *out);
+int oipc_settings_parse_strip_form(const char *value, int *direct);
 int oipc_settings_parse_link_id(const char *value, uint32_t *out);
 
 /* What the radio program is started with: 20 or 40 MHz for USB (10 becomes 20), 10 or 20 for onboard (40 becomes 10). */

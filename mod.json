@@ -195,6 +195,22 @@
       "options": ["auto", "h265", "h264"],
       "live": true,
       "help": "auto: whichever the air unit sends. h265 or h264: only that one."
+    },
+    "panel_lock": {
+      "type": "enum",
+      "label": "Panel follows the camera",
+      "default": "off",
+      "options": ["off", "on"],
+      "live": true,
+      "help": "Experimental, never run on goggles. on: the panel refreshes at the camera's rate (57.5 to 62.5 or 85 to 100 a second), for less delay. It goes dark for a moment when it is set. Leave DJI's Album and other video alone meanwhile."
+    },
+    "strip_form": {
+      "type": "enum",
+      "label": "Pictures in strips",
+      "default": "joined",
+      "options": ["joined", "direct"],
+      "live": true,
+      "help": "Only for an air unit that sends each picture in strips. joined: shown when the whole picture is there. direct: experimental, each strip goes at once into the picture on the panel, not enlarged."
     }
   },
   "home": { "glyph": "signal", "status": "session.state", "idle": "Off", "hint": "Switch it on under OpenIPC",

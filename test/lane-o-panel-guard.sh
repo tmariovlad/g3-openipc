@@ -28,4 +28,11 @@ mkdir "$work/panels"
 build checked -g -fsanitize=address,undefined -fno-sanitize-recover=all
 mkdir "$work/panels-checked"
 ASAN_OPTIONS=detect_leaks=0 "$work/checked" "$work/panels-checked"
+
+# The real programs, in real time: a film, the panel locked to it, and then the viewer ends
+cc -std=c11 -Wall -Wextra -Werror -Iinclude service/oipc_play.c -o "$work/oipc_play"
+cc -std=c11 -Wall -Wextra -Werror -Iinclude -Itest \
+  service/oipc_{rtp,video,view}.c service/{video_out,panel_out,fpvos_enlarge}.c test/oipc_panel_fake.c \
+  -o "$work/oipc_view" -Wl,--wrap=dlopen -Wl,--wrap=dlsym -Wl,--wrap=dlerror -lpthread -ldl -lm
+TMPDIR="$work" python3 test/oipc_panel_view_test.py "$work/oipc_play" "$work/oipc_view"
 echo "lane-o-panel-guard: ok"

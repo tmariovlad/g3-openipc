@@ -110,6 +110,8 @@ typedef struct {
     int width_mhz;
     int antennas;
     uint32_t link_id;
+    int panel_lock;
+    int strips_direct;
     int have_key;
 } oipc_session_children;
 
@@ -245,6 +247,8 @@ static void read_session_settings(oipc_session_children *ch, oipc_settings *cfg)
         .width_mhz = getenv("OIPC_SESSION_WIDTH_MHZ"),
         .antennas = getenv("OIPC_SESSION_ANTENNAS"),
         .link_id = getenv("OIPC_SESSION_LINK_ID"),
+        .panel_lock = getenv("OIPC_SESSION_PANEL_LOCK"),
+        .strip_form = getenv("OIPC_SESSION_STRIP_FORM"),
     };
 
     if (load_config_text(text, sizeof text) != 0) {
@@ -256,6 +260,8 @@ static void read_session_settings(oipc_session_children *ch, oipc_settings *cfg)
     ch->width_mhz = cfg->width_mhz;
     ch->antennas = cfg->antennas;
     ch->link_id = cfg->link_id;
+    ch->panel_lock = cfg->panel_lock;
+    ch->strips_direct = cfg->strips_direct;
     (void)snprintf(ch->codec, sizeof ch->codec, "%s", cfg->codec);
 }
 
@@ -1202,15 +1208,22 @@ static pid_t spawn_radio(const oipc_session_children *ch, uint32_t channel_id, i
     }
 }
 
-static pid_t spawn_view(int client_port, const char *codec)
+static pid_t spawn_view(int client_port, const oipc_session_children *ch)
 {
     char port[12];
     char codec_buf[16];
-    char *argv[] = {(char *)"oipc_view", (char *)"-p", port, (char *)"-c", codec_buf, NULL};
+    char *argv[] = {(char *)"oipc_view", (char *)"-p", port, (char *)"-c", codec_buf, NULL, NULL, NULL};
+    int n = 5;
 
     (void)snprintf(port, sizeof port, "%d", client_port);
-    (void)snprintf(codec_buf, sizeof codec_buf, "%s", codec);
-    log_msg("start oipc_view port=%s codec=%s", port, codec);
+    (void)snprintf(codec_buf, sizeof codec_buf, "%s", ch->codec);
+    if (ch->panel_lock) {
+        argv[n++] = (char *)"-l";
+    }
+    if (ch->strips_direct) {
+        argv[n++] = (char *)"-d";
+    }
+    log_msg("start oipc_view port=%s codec=%s panel_lock=%d strips_direct=%d", port, ch->codec, ch->panel_lock, ch->strips_direct);
     return spawn_program("OIPC_SESSION_VIEW_BIN", argv);
 }
 
@@ -1348,6 +1361,8 @@ static int session_loop(void)
     int64_t seen_ms = 0;
     struct stat key = {0};
     char last_codec[sizeof ch.codec];
+    int last_lock;
+    int last_direct;
 
     install_stop_handlers();
 
@@ -1360,6 +1375,8 @@ static int session_loop(void)
     last_source = ch.source;
     used = seen = radio_settings(&ch);
     (void)snprintf(last_codec, sizeof last_codec, "%s", ch.codec);
+    last_lock = ch.panel_lock;
+    last_direct = ch.strips_direct;
 
     log_msg("oipc_session start source=%s channel=%d width=%d antennas=%d link_id=%u codec=%s key_present=%d",
             ch.source == OIPC_SETTINGS_SRC_ONBOARD ? "onboard" : "usb", ch.channel, ch.width_mhz, ch.antennas,
@@ -1415,14 +1432,20 @@ static int session_loop(void)
             ch.rx_backoff_until_ms = 0;
             used = want;
         }
-        if (strcmp(ch.codec, last_codec) != 0) {
-            log_msg("codec changed to %s", ch.codec);
+        if (strcmp(ch.codec, last_codec) != 0 || ch.panel_lock != last_lock || ch.strips_direct != last_direct) {
+            if (strcmp(ch.codec, last_codec) != 0) {
+                log_msg("codec changed to %s", ch.codec);
+            } else {
+                log_msg("display settings changed panel_lock=%d strips_direct=%d", ch.panel_lock, ch.strips_direct);
+            }
             stop_child_sync(&ch.view_pid, &ctr.view_exits, OIPC_SESSION_VIEW_STOP_MS);
             ch.view_failures = 0;
             ch.view_spawn_ms = 0;
             ch.view_backoff_until_ms = 0;
             radio_anew(&ch);
             (void)snprintf(last_codec, sizeof last_codec, "%s", ch.codec);
+            last_lock = ch.panel_lock;
+            last_direct = ch.strips_direct;
         }
 
         {
@@ -1590,7 +1613,7 @@ static int session_loop(void)
         }
 
         if (ch.view_pid <= 0 && now >= ch.view_backoff_until_ms) {
-            pid_t pid = spawn_view(client_port, ch.codec);
+            pid_t pid = spawn_view(client_port, &ch);
 
             if (pid > 0) {
                 ctr.view_starts++;

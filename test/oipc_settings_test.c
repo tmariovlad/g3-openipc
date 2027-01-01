@@ -60,6 +60,31 @@ static void test_width_values(void)
     assert(oipc_settings_parse_width_mhz("", &w) != 0);
 }
 
+static void test_display_values(void)
+{
+    oipc_settings s;
+    oipc_settings_env env = {0};
+    int on = -1;
+
+    oipc_settings_defaults(&s);
+    assert(s.panel_lock == 0 && s.strips_direct == 0);
+    assert(oipc_settings_parse_panel_lock("on", &on) == 0 && on == 1);
+    assert(oipc_settings_parse_panel_lock("off", &on) == 0 && on == 0);
+    assert(oipc_settings_parse_panel_lock("1", &on) != 0 && oipc_settings_parse_panel_lock("", &on) != 0);
+    assert(oipc_settings_parse_panel_lock(NULL, &on) != 0 && on == 0);
+    assert(oipc_settings_parse_strip_form("direct", &on) == 0 && on == 1);
+    assert(oipc_settings_parse_strip_form("joined", &on) == 0 && on == 0);
+    assert(oipc_settings_parse_strip_form("on", &on) != 0 && on == 0);
+    oipc_settings_load(&s, "panel_lock=on\nstrip_form=direct\n", NULL);
+    assert(s.panel_lock == 1 && s.strips_direct == 1);
+    oipc_settings_load(&s, "panel_lock=yes\nstrip_form=fast\n", NULL);
+    assert(s.panel_lock == 0 && s.strips_direct == 0);
+    env.panel_lock = "off";
+    env.strip_form = "joined";
+    oipc_settings_load(&s, "panel_lock=on\nstrip_form=direct\n", &env);
+    assert(s.panel_lock == 0 && s.strips_direct == 0);
+}
+
 static void test_antennas_values(void)
 {
     oipc_settings s;
@@ -188,6 +213,7 @@ int main(void)
     test_channel_bounds();
     test_width_values();
     test_antennas_values();
+    test_display_values();
     test_link_id_bounds();
     test_radio_width();
     test_untouched_width();

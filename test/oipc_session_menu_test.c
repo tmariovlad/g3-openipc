@@ -696,6 +696,39 @@ static void test_antennas_restart(const char *fake_bin)
     assert(waitpid(sup, NULL, 0) == sup);
 }
 
+/* The display's two settings: the viewer starts anew with them, radio and oipc_rx stay. Without them its arguments are what they
+ * always were. */
+static void test_display_restart(const char *fake_bin)
+{
+    char log_path[OIPC_TEST_PATH];
+    char view_log[OIPC_TEST_PATH];
+    char *log;
+    int radio = 0;
+    int view = 0;
+    pid_t sup;
+
+    case_begin("display");
+    path_cat(log_path, sizeof log_path, g_case, "/run/sup.log");
+    path_cat(view_log, sizeof view_log, g_case, "/run/child_view.log");
+    env_common(fake_bin, log_path);
+    write_config("source=onboard\n");
+    sup = start_supervisor();
+    wait_new_child("onboard", "/run/child_onboard.log", "--antennas 4", &radio);
+    wait_new_child("view", "/run/child_view.log", "-c auto", &view);
+    log = read_all(view_log);
+    assert(log != NULL && strstr(log, "-l") == NULL && strstr(log, "-d") == NULL);
+    free(log);
+    write_config("source=onboard\npanel_lock=on\n");
+    wait_new_child("view", "/run/child_view.log", "-c auto -l", &view);
+    write_config("source=onboard\npanel_lock=on\nstrip_form=direct\n");
+    wait_new_child("view", "/run/child_view.log", "-c auto -l -d", &view);
+    write_config("source=onboard\nstrip_form=direct\n");
+    wait_new_child("view", "/run/child_view.log", "-c auto -d", &view);
+    assert(read_child_pid("onboard") == radio);
+    kill(sup, SIGTERM);
+    assert(waitpid(sup, NULL, 0) == sup);
+}
+
 /* How often `needle` is in a file of this case. */
 static int count_in(const char *name, const char *needle)
 {
@@ -972,6 +1005,7 @@ int main(int argc, char **argv)
     test_menu_stale_pid_not_killed(argv[1]);
     test_radio_settings_restart(argv[1]);
     test_antennas_restart(argv[1]);
+    test_display_restart(argv[1]);
     test_loads_stop(argv[1]);
     test_loads_far_apart(argv[1]);
     test_refusals_go_on(argv[1]);

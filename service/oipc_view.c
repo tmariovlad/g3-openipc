@@ -84,6 +84,13 @@ static int hide_gui_cfg(void)
     return 1;
 }
 
+static int env_on(const char *name)
+{
+    const char *v = getenv(name);
+
+    return v != NULL && strcmp(v, "1") == 0;
+}
+
 static int silence_ms_cfg(void)
 {
     const char *v = getenv("OIPC_VIEW_SILENCE_MS");
@@ -155,6 +162,7 @@ static void tell(const struct view_counts *c, const struct oipc_stream *stream, 
     uint32_t errors = 0;
     int w = 0;
     int h = 0;
+    char line[240];
 
     fpvos_video_stats(oipc_video_decoder(pipe), &decoded, &shown, &skipped, &errors);
     (void)oipc_video_size(pipe, &w, &h);
@@ -164,6 +172,12 @@ static void tell(const struct view_counts *c, const struct oipc_stream *stream, 
             c->packets, c->other, stream->codec == OIPC_STREAM_UNKNOWN ? "unknown" : codec_name(stream->codec), w, h,
             oipc_video_pictures(pipe), oipc_video_refused(pipe), (unsigned)decoded, (unsigned)shown, (unsigned)skipped,
             (unsigned)errors);
+    if (fpvos_video_strip_status(oipc_video_decoder(pipe), line, sizeof line)) {
+        fprintf(stderr, "oipc_view: %s\n", line);
+    }
+    if (fpvos_video_panel_status(oipc_video_decoder(pipe), line, sizeof line)) {
+        fprintf(stderr, "oipc_view: %s\n", line);
+    }
 }
 
 static void view_shutdown(struct oipc_video *pipe)
@@ -183,7 +197,10 @@ static void view_shutdown(struct oipc_video *pipe)
 
 static void usage(const char *prog)
 {
-    fprintf(stderr, "Usage: %s -p <port> -c auto|h265|h264\n", prog);
+    fprintf(stderr, "Usage: %s -p <port> -c auto|h265|h264 [-l] [-d]\n"
+                    "  -l  the panel follows the camera's rate\n"
+                    "  -d  pictures in strips: each strip at once into the picture on the panel\n"
+                    "%s panel-guard </dev/null gives the panel its own timing back\n", prog, prog);
 }
 
 static int view_poll(struct pollfd *fds, nfds_t nfds, int timeout_ms)
@@ -405,6 +422,10 @@ int oipc_view_main_entry(int argc, char **argv)
     int port = 0;
     int codec = OIPC_VIEW_CODEC_AUTO;
     int opt;
+    /* By the environment too: for oipc_play, which starts us */
+    struct fpvos_video_prefs prefs = {
+        .lock = env_on("OIPC_VIEW_PANEL_LOCK"), .direct = env_on("OIPC_VIEW_STRIPS_DIRECT"), .slow_rows = env_on("OIPC_VIEW_SLOW_ROWS"),
+    };
 
     /* How panel_out.c starts us a second time: it mends the panel's timing when the first ends without having done so */
     if (argc == 2 && strcmp(argv[1], "panel-guard") == 0) {
@@ -418,7 +439,7 @@ int oipc_view_main_entry(int argc, char **argv)
 #endif
     optind = 0;
 
-    while ((opt = getopt(argc, argv, "p:c:h")) != -1) {
+    while ((opt = getopt(argc, argv, "p:c:ldh")) != -1) {
         switch (opt) {
         case 'p': {
             char *end = NULL;
@@ -441,6 +462,12 @@ int oipc_view_main_entry(int argc, char **argv)
             codec = c;
             break;
         }
+        case 'l':
+            prefs.lock = 1;
+            break;
+        case 'd':
+            prefs.direct = 1;
+            break;
         default:
             usage(argv[0]);
             return opt == 'h' ? 0 : 2;
@@ -451,6 +478,8 @@ int oipc_view_main_entry(int argc, char **argv)
         usage(argv[0]);
         return 2;
     }
+
+    fpvos_video_prefer(&prefs);
 
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, on_signal);

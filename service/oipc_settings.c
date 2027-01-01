@@ -47,6 +47,8 @@ void oipc_settings_defaults(oipc_settings *out)
     out->width_mhz = OIPC_SETTINGS_WIDTH_DEFAULT;
     out->antennas = OIPC_SETTINGS_ANTENNAS_DEFAULT;
     out->link_id = OIPC_SETTINGS_LINK_ID_DEFAULT;
+    out->panel_lock = OIPC_SETTINGS_PANEL_LOCK_DEFAULT;
+    out->strips_direct = OIPC_SETTINGS_STRIPS_DIRECT_DEFAULT;
     (void)snprintf(out->codec, sizeof out->codec, "auto");
 }
 
@@ -130,6 +132,20 @@ int oipc_settings_parse_antennas(const char *value, int *out)
     *out = value[0] - '0';
     return 0;
 }
+
+/* One of two words: 0 or 1 */
+static int parse_either(const char *value, const char *zero, const char *one, int *out)
+{
+    if (value == NULL || out == NULL || (strcmp(value, zero) != 0 && strcmp(value, one) != 0)) {
+        return -1;
+    }
+    *out = strcmp(value, one) == 0;
+    return 0;
+}
+
+int oipc_settings_parse_panel_lock(const char *value, int *out) { return parse_either(value, "off", "on", out); }
+
+int oipc_settings_parse_strip_form(const char *value, int *direct) { return parse_either(value, "joined", "direct", direct); }
 
 int oipc_settings_parse_link_id(const char *value, uint32_t *out)
 {
@@ -237,6 +253,12 @@ void oipc_settings_load(oipc_settings *out, const char *config_text, const oipc_
         if (cfg_line_value(config_text, "link_id", v, sizeof v)) {
             apply_field_link_id(out, v);
         }
+        if (cfg_line_value(config_text, "panel_lock", v, sizeof v)) {
+            (void)oipc_settings_parse_panel_lock(v, &out->panel_lock); /* as it was if it is no valid value */
+        }
+        if (cfg_line_value(config_text, "strip_form", v, sizeof v)) {
+            (void)oipc_settings_parse_strip_form(v, &out->strips_direct);
+        }
     }
 
     if (env != NULL) {
@@ -257,6 +279,12 @@ void oipc_settings_load(oipc_settings *out, const char *config_text, const oipc_
         }
         if (env_present(env->link_id)) {
             apply_field_link_id(out, env->link_id);
+        }
+        if (env_present(env->panel_lock)) {
+            (void)oipc_settings_parse_panel_lock(env->panel_lock, &out->panel_lock);
+        }
+        if (env_present(env->strip_form)) {
+            (void)oipc_settings_parse_strip_form(env->strip_form, &out->strips_direct);
         }
     }
 }

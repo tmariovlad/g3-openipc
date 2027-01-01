@@ -20,6 +20,8 @@ C_DEFAULTS = {
     "antennas": "4",
     "link_id": 7669206,
     "codec": "auto",
+    "panel_lock": "off",
+    "strip_form": "joined",
 }
 
 ENUMS = {
@@ -27,6 +29,8 @@ ENUMS = {
     "width_mhz": ["10", "20", "40"],
     "antennas": ["4", "1"],
     "codec": ["auto", "h265", "h264"],
+    "panel_lock": ["off", "on"],
+    "strip_form": ["joined", "direct"],
 }
 
 MOD_ID_RE = re.compile(r"^(core\.)?[a-z][a-z0-9_]{1,31}$")
@@ -46,6 +50,8 @@ def parse_c_macros(path: Path) -> dict[str, int]:
         "OIPC_SETTINGS_CHANNEL_MAX",
         "OIPC_SETTINGS_WIDTH_DEFAULT",
         "OIPC_SETTINGS_ANTENNAS_DEFAULT",
+        "OIPC_SETTINGS_PANEL_LOCK_DEFAULT",
+        "OIPC_SETTINGS_STRIPS_DIRECT_DEFAULT",
         "OIPC_SETTINGS_LINK_ID_DEFAULT",
         "OIPC_SETTINGS_LINK_ID_MAX",
     ):
@@ -146,6 +152,12 @@ def main() -> int:
     assert ant["default"] == str(macros["OIPC_SETTINGS_ANTENNAS_DEFAULT"]) and ant["live"] is True
     # It changes nothing at 10 MHz or with the adapter.
     assert re.search(r"onboard radio at 20 MHz", ant.get("help", ""))
+
+    for key, macro in (("panel_lock", "OIPC_SETTINGS_PANEL_LOCK_DEFAULT"), ("strip_form", "OIPC_SETTINGS_STRIPS_DIRECT_DEFAULT")):
+        field = cfg[key]
+        assert field["options"].index(field["default"]) == macros[macro] and field["live"] is True
+        # Both change what the display does, and no goggles have seen either.
+        assert re.search(r"experimental", field.get("help", ""), re.I)
 
     lid = cfg["link_id"]
     assert lid["min"] == 0
