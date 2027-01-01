@@ -264,6 +264,11 @@ def test_changes():
     assert whole[0][0] == 0x80
     for first, then in ((a, b), (b, a), (a, whole), (whole, b)):
         assert decoder_gets(first + [b"R"] + then).state == SIZE_CHANGED
+    # the same size, but strip 1 begins at another row: only the packets say so
+    moved = [p[:26] + struct.pack(">H", 224) + p[28:] for p in a]
+    assert ext(moved[0]).tops == (0, 224, 432, 656)
+    r = decoder_gets(a + [b"R"] + moved)
+    assert r.state == SIZE_CHANGED and len(r.given) == 4 * PICTURES
     lone = [p for p in a if ext(p).strip == 1]
     r = decoder_gets(lone + [b"R"] + whole)
     assert r.state == RUNNING and r.opened == [(1280, 192)] and len(r.given) == PICTURES and r.counts.given == 0
