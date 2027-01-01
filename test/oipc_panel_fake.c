@@ -457,11 +457,30 @@ static int fake_blending(void *disp, int8_t plane, void *cfg)
     return 0;
 }
 
+static int fake_initialize(void *devices)
+{
+    (void)devices;
+    map_state();
+    if (P->refuse_init) {
+        P->refuse_init--;
+        return -1;
+    }
+    return 0;
+}
+
+static int display_device; /* it opens once in a process, as the decoder's does */
+static int display_opens;
+
 static int fake_display_open(void *dev, void **disp, uint8_t vop)
 {
     static int d;
 
     (void)dev, (void)vop;
+    map_state();
+    if (P->refuse_display) {
+        P->refuse_display--;
+        return -1;
+    }
     (void)answered(asked(FAKE_OPEN), 0);
     *disp = &d;
     return 0;
@@ -563,6 +582,10 @@ static int fake_device_open(const char *name, void *cfg, void **h)
     static int dev;
 
     *h = &dev;
+    if (strcmp(name, "/dev/dji_display") == 0) {
+        *h = &display_device;
+        return display_opens++ ? (display_opens--, -16) : 0;
+    }
     if (strncmp(name, "/dev/vdec", 9) != 0) {
         return 0;
     }
@@ -586,7 +609,12 @@ static int fake_device_start(void *h, void *cfg)
 }
 
 static int fake_ok2(void *a, void *b) { (void)a, (void)b; return 0; }
-static int fake_ok1(void *a) { (void)a; return 0; }
+
+static int fake_device_close(void *h)
+{
+    display_opens -= h == &display_device;
+    return 0;
+}
 
 /* ---- the 2D unit ---- */
 
@@ -693,8 +721,8 @@ void *__wrap_dlsym(void *handle, const char *name)
 {
     static const struct { const char *name; void *f; } F[] = {
 #define S(n, f) { "duss_hal_" n, (void *)(intptr_t)(f) }
-        S("initialize", fake_ok1), S("device_open", fake_device_open), S("device_start", fake_device_start),
-        S("device_stop", fake_ok2), S("device_close", fake_ok1), S("mem_alloc", fake_mem_alloc), S("mem_map", fake_mem_map),
+        S("initialize", fake_initialize), S("device_open", fake_device_open), S("device_start", fake_device_start),
+        S("device_stop", fake_ok2), S("device_close", fake_device_close), S("mem_alloc", fake_mem_alloc), S("mem_map", fake_mem_map),
         S("mem_free", fake_mem_free), S("vdec_decstrm", fake_decstrm), S("display_open", fake_display_open),
         S("display_close", fake_display_close), S("display_aquire_plane", fake_plane), S("display_release_plane", fake_release),
         S("display_register_frame_cycle_callback", fake_reg_pop), S("display_push_frame", fake_push),

@@ -25,6 +25,8 @@ struct fake_panel {
     uint32_t deaf;           /* so many new timings are not taken, though the driver says so */
     uint32_t refuse;         /* so many new timings are refused */
     uint32_t refuse_mode;    /* the same for DJI's own */
+    uint32_t refuse_init;    /* so many times the library does not start */
+    uint32_t refuse_display; /* and so many times the display does not open, though its device did */
     uint32_t kill_op, kill_nth, kill_after; /* the program dies with SIGKILL at the n-th call of this; 0: of any */
     uint32_t left;           /* it was not DJI's timing, or the output was off, when the program died */
     uint32_t calls;

@@ -33,6 +33,8 @@ static const uint32_t k_timing[T_WORDS] = { 237600, 1920, 2040, 2084, 0, 0, 1080
  * the kernel both report the new: 9 of 16 were right, and 32 of 32 after waiting for a refresh. */
 #define START_US 100.0
 
+static void tell_ours_stays(void) { fprintf(stderr, "panel: KEEPS OUR TIMING: restart the goggles before playing a video\n"); }
+
 static double mono_us(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -129,6 +131,7 @@ static void on_term(int sig) { (void)sig; g_term = 1; }
 static int reset_for_sure(int (*reset)(void)) {
     int r = -1;
     for (int i = 0; i < GUARD_TRIES && (r = reset()) != 0; i++) usleep(300000);
+    if (r) tell_ours_stays(); /* nobody else is left to say it */
     return r;
 }
 
@@ -227,7 +230,7 @@ int panel_out_restore(panel_out *p) {
     int r = 0;
     if (p->h) {
         r = own_again(p);
-        if (r) fprintf(stderr, "panel: KEEPS OUR TIMING: restart the goggles before playing a video\n");
+        if (r) tell_ours_stays();
         else p->h = p->v = 0;
     }
     if (p->guard >= 0) {

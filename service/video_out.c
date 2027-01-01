@@ -910,7 +910,12 @@ void fpvos_video_captured(fpvos_video_out *v, uint64_t pts_us, uint64_t capture_
 int fpvos_video_panel_reset(void) {
     void *dev = NULL, *disp = NULL;
     uint32_t zero = 0;
-    if (hal_load_once(1) < 0 || H.device_open("/dev/dji_display", &zero, &dev) != 0 || H.display_open(dev, &disp, 0) != 0) return 1;
+    if (H.loaded < 0) H.loaded = 0; /* the guard calls this again after a failure, and the library may start the next time */
+    if (hal_load_once(1) < 0 || H.device_open("/dev/dji_display", &zero, &dev) != 0) return 1;
+    if (H.display_open(dev, &disp, 0) != 0) {
+        (void)H.device_close(dev); /* left open it could keep the next try from opening it */
+        return 1;
+    }
     const int r = panel_out_reset(g_hal_lib, disp);
     (void)H.display_close(dev, &disp);
     (void)H.device_close(dev);

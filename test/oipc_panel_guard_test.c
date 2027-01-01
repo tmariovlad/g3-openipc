@@ -260,6 +260,23 @@ static void test_reset_refused(void)
     passed("test_reset_refused");
 }
 
+/* The guard's first call of the library fails, or the first opening of the display: its next try has to be a whole one */
+static void test_first_call_fails(void)
+{
+    for (int i = 0; i < 2; i++) {
+        struct run r;
+
+        begin(&r, "first", i);
+        start(&r, "hang");
+        until_changed(&r);
+        *(i == 0 ? &r.panel->refuse_init : &r.panel->refuse_display) = 2;
+        end(&r);
+        CHECK(own_within(&r, 3000));
+        CHECK(r.panel->refuse_init == 0 && r.panel->refuse_display == 0);
+    }
+    passed("test_first_call_fails");
+}
+
 /* tinkerglass stops a mod with a SIGTERM to all of its programs, the guard too, and a SIGKILL 3 s later. A viewer that hangs
  * is still alive then, so the guard must not wait for its end. */
 static void test_hangs_while_stopped(void)
@@ -323,29 +340,62 @@ static void test_no_guard(void)
     passed("test_no_guard");
 }
 
-/* oipc_view panel-guard </dev/null, for somebody at a shell */
-static void test_by_hand(void)
+/* oipc_view panel-guard </dev/null, for somebody at a shell; what it says goes to the file `says`. Returns its exit code. */
+static int by_hand(struct run *r, const char *says)
 {
-    struct run r;
     int st = 0;
 
-    begin(&r, "hand", 0);
-    r.panel->mode = 1000;
-    r.panel->v = r.panel->said[9] = ROWS;
-    r.panel->on = 0;
+    r->panel->mode = 1000;
+    r->panel->v = r->panel->said[9] = ROWS;
+    r->panel->on = 0;
     fflush(NULL);
-    r.pid = fork();
-    if (r.pid == 0) {
-        const int null = open("/dev/null", O_RDONLY);
+    r->pid = fork();
+    if (r->pid == 0) {
+        const int null = open("/dev/null", O_RDONLY), log = open(says, O_WRONLY | O_CREAT | O_TRUNC, 0600);
 
-        setenv("OIPC_FAKE_PANEL", r.file, 1);
+        setenv("OIPC_FAKE_PANEL", r->file, 1);
         (void)dup2(null, 0);
+        (void)dup2(log, 2);
         execl("/proc/self/exe", "oipc_view", "panel-guard", (char *)NULL);
         _exit(99);
     }
-    CHECK(waitpid(r.pid, &st, 0) == r.pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    CHECK(waitpid(r->pid, &st, 0) == r->pid && WIFEXITED(st));
+    return WEXITSTATUS(st);
+}
+
+static void test_by_hand(void)
+{
+    struct run r;
+    char says[320];
+
+    begin(&r, "hand", 0);
+    snprintf(says, sizeof says, "%s-says", r.file);
+    CHECK(by_hand(&r, says) == 0);
     CHECK(own(r.panel));
     passed("test_by_hand");
+}
+
+/* All of its tries fail: it says what that means, as nobody else can any more */
+static void test_all_tries_fail(void)
+{
+    struct run r;
+    char says[320], text[8192];
+    FILE *f;
+    size_t n = 0;
+
+    begin(&r, "never", 0);
+    snprintf(says, sizeof says, "%s-says", r.file);
+    r.panel->refuse_init = 100000;
+    CHECK(by_hand(&r, says) == 1);
+    CHECK(!own(r.panel));
+    f = fopen(says, "r");
+    if (f) {
+        n = fread(text, 1, sizeof text - 1u, f);
+        fclose(f);
+    }
+    text[n] = '\0';
+    CHECK(strstr(text, "panel: KEEPS OUR TIMING: restart the goggles before playing a video") != NULL);
+    passed("test_all_tries_fail");
 }
 
 int main(int argc, char **argv)
@@ -365,9 +415,11 @@ int main(int argc, char **argv)
     test_clean_end(&calls);
     test_killed_at_every_call(calls);
     test_reset_refused();
+    test_first_call_fails();
     test_hangs_while_stopped();
     test_guard_dies();
     test_no_guard();
     test_by_hand();
+    test_all_tries_fail();
     return failed;
 }
