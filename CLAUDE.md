@@ -25,7 +25,7 @@ bash tools/check_build.sh ELF...      # size budget (3 MiB) and allowed NEEDED o
 
 - `host-tests.sh` picks up any new `test/lane-*.sh` by itself. It also compiles every `build.bins` program with only
   the flags and include directories `mod.json` declares, so a new source file must be added there too.
-- The full run takes some 10 minutes. The slow lanes are `lane-o-panel-film.sh` (over 2 minutes, mostly
+- The full run takes some 15 minutes. The slow lanes are `lane-o-panel-film.sh` (over 2 minutes, mostly
   waiting), `lane-o-rx.sh` (under 2 minutes), `lane-o-panel-guard.sh`, `lane-o-onb-port.sh`,
   `lane-o-onb-wfb.sh`, `lane-o-probe.sh` and `lane-o-vectors.sh` (each about a minute or less); the others take seconds.
 - There is no separate linter: project sources compile with `-Wall -Wextra -Werror`.
