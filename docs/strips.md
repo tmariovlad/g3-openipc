@@ -57,6 +57,8 @@ As before (RFC 7798, one SSRC and one sequence for all), with these rules:
 - **If the last strip will not come, a packet without payload carries the marker in its place** ("the closing packet", below), sent as
   soon as the sender knows. Without it the block stays open, and a loss in the other strips is repaired much later. After it nothing more of that
   picture may be sent. It is not needed if another strip than the last is missing, or if nothing of the picture was sent.
+- **A strip that was coded but not sent needs a keyframe:** the strip's next picture is made from one that nobody received. The sender asks
+  the encoder for one, for that strip only, and not so often that the keyframes themselves make strips late.
 - **The extension is frozen.** Other receivers than this one, and air units, are written against it, so no byte of it may change its meaning;
   another layout needs another version number. `test/oipc_rtp_strips_test.c` pins the bytes of the example below.
 - Every packet has the header extension (RFC 3550, 5.3.1): the X bit is set, and after the 12 bytes of the header follow 20 bytes,
