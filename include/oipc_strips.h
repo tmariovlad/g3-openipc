@@ -3,8 +3,9 @@
  * Pictures that travel in strips: what everything behind the radio has to agree on.
  *
  * The camera's picture is cut into 1 to OIPC_STRIPS_MAX strips, from top to bottom; 1 is a whole picture. All strips have
- * the same coded width and height, because one decoder gets them all as pictures of one stream. Neighbours share a few
- * rows, so that the filters at a strip's edge do not show; the seam is in the middle of the shared rows.
+ * the same coded width and height, because one decoder gets them all as pictures of one stream. Neighbours share some rows,
+ * so that the filters at a strip's edge do not show, or none; how many can differ from seam to seam. The seam is in the
+ * middle of the shared rows.
  *
  * Strip k of picture n has the number count * n + k. It goes through the decoder as the picture's pts, so whoever gets a
  * decoded picture knows where it belongs, and a strip that is missing or comes late shifts nothing. Pictures count from
@@ -24,7 +25,7 @@ extern "C" {
 struct oipc_strips {
     int count;                /* 1: whole pictures */
     int width;                /* of each coded strip */
-    int height;
+    int height;               /* as shown: a coded picture can have more rows below, which its SPS cuts off */
     int rows;                 /* of the camera's picture */
     int top[OIPC_STRIPS_MAX]; /* the camera's row in each strip's first row; rising, even, top[0] is 0 */
 };

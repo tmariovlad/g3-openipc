@@ -56,6 +56,7 @@ struct fake_seen {
     unsigned starved;        /* the decoder had no free buffer */
     unsigned draws;
     unsigned raced;          /* the 2D unit wrote rows of the shown picture while the panel read them */
+    unsigned raced_in_time;  /* the same, though the writing took no longer than it should: nobody was held up */
     unsigned torn;           /* refreshes that showed rows of two pictures within one strip */
     unsigned refreshes;
     unsigned overrun;        /* the 2D unit was asked for rows that are not there */
@@ -66,6 +67,8 @@ extern struct fake_seen fake_seen;
 /* What the panel shows, as it reads it: called for the rows looked at, with the number of the decoded picture (UINT32_MAX:
  * nothing was written there yet) and the row it came from */
 extern void (*fake_on_row)(unsigned refresh, int row, uint32_t number, int from_row, double t);
+/* Rows that the 2D unit writes: from which picture (its first row's number and row, and how many it has), and where to */
+extern void (*fake_on_copy)(uint32_t number, int from_row, int from_rows, int to_row, int rows);
 /* The strips of a picture, to tell a torn strip: rows of the panel where each begins, and the end. n 0: none */
 extern int fake_strip_n, fake_strip_row[9];
 

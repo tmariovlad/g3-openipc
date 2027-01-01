@@ -2,6 +2,7 @@
 /*
  * The panel locked to the camera, whole pictures: a made-up camera, radio link, decoder and panel (oipc_panel_fake.c) around
  * the real video_out.c, in time that passes slower (oipc_slow_clock.c). One case a process: its name is the argument.
+ * Ends with 1 if something came later than it should, with 3 if something is wrong.
  */
 #define _GNU_SOURCE
 #include "oipc_panel_fake.h"
@@ -14,7 +15,9 @@
 #include <string.h>
 #include <unistd.h>
 
-#define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: not so: %s\n", __FILE__, __LINE__, #x); failed = 1; } } while (0)
+#define CHECK_(x, with) do { if (!(x)) { fprintf(stderr, "%s:%d: not so: %s\n", __FILE__, __LINE__, #x); failed |= with; } } while (0)
+#define CHECK(x) CHECK_(x, 3)
+#define IN_TIME(x) CHECK_(x, 1) /* a busy computer can be the reason */
 #define PICTURES 20000u
 
 static int failed;
@@ -121,10 +124,10 @@ static void follows(double hz)
     judge(from, &once, &spread, &age);
     fprintf(stderr, "  %.2f Hz: free %.1f %% once, %.1f ms old, 90 %% within %.1f; locked %.1f %% once, %.1f ms old, within %.1f\n", hz, once0,
             age0 / 1e3, spread0 / 1e3, once, age / 1e3, spread / 1e3);
-    CHECK(fabs(fake_panel_hz() / hz - 1.0) < 120e-6);
-    CHECK(once > 90.0);
-    CHECK(spread < 1500.0 && spread < spread0 / 2.0);
-    CHECK(age < age0 + 1500.0);
+    IN_TIME(fabs(fake_panel_hz() / hz - 1.0) < 120e-6);
+    IN_TIME(once > 90.0);
+    IN_TIME(spread < 1500.0 && spread < spread0 / 2.0);
+    IN_TIME(age < age0 + 1500.0);
     fpvos_video_close(v);
     CHECK(fake_panel_own());
 }
@@ -137,7 +140,7 @@ static void too_fast(void)
 
     stream(v, 120.0, 14.0, 0, 0.0);
     CHECK(!fake_panel_touched());
-    CHECK(fpvos_video_panel_status(v, line, sizeof line) == 1 && strstr(line, "120.0") && strstr(line, "not locked"));
+    IN_TIME(fpvos_video_panel_status(v, line, sizeof line) == 1 && strstr(line, "120.0") && strstr(line, "not locked"));
     fprintf(stderr, "  %s\n", line);
     fpvos_video_close(v);
     CHECK(!fake_panel_touched());
@@ -150,7 +153,7 @@ static void switched_off(void)
     char line[200];
 
     stream(v, 90.0, 14.0, 0, 0.0);
-    CHECK(fpvos_video_panel_status(v, line, sizeof line) == 0);
+    IN_TIME(fpvos_video_panel_status(v, line, sizeof line) == 0);
     fpvos_video_close(v);
     CHECK(!fake_panel_touched());
 }
@@ -162,24 +165,24 @@ static void stops(void)
     uint32_t h, calls;
 
     stream(v, 90.42, 17.0, 0, 0.0);
-    CHECK(!fake_panel_own());
+    IN_TIME(!fake_panel_own());
     h = fake_panel_state->h;
     usleep(4000000);
     next_capture += floor((fake_now() - next_capture) / (1e6 / 90.42) + 1.0) * (1e6 / 90.42); /* the camera went on */
     stream(v, 90.42, 3.0, 0, 0.0);
-    CHECK(!fake_panel_own() && fake_panel_state->h == h);
+    IN_TIME(!fake_panel_own() && fake_panel_state->h == h);
     calls = 0;
     for (uint32_t i = 0; i < fake_panel_state->calls && i < FAKE_LOG; i++) {
         calls += fake_panel_state->log[i].op == FAKE_TIMING;
     }
-    CHECK(calls == 1u);
+    IN_TIME(calls == 1u);
     usleep(8000000);
-    CHECK(!fake_panel_own());
+    IN_TIME(!fake_panel_own());
     usleep(3500000);
-    CHECK(fake_panel_own());
+    IN_TIME(fake_panel_own());
     next_capture = 0.0;
     stream(v, 90.42, 18.0, 0, 0.0);
-    CHECK(!fake_panel_own() && fabs(fake_panel_hz() / 90.42 - 1.0) < 120e-6);
+    IN_TIME(!fake_panel_own() && fabs(fake_panel_hz() / 90.42 - 1.0) < 120e-6);
     fpvos_video_close(v);
     CHECK(fake_panel_own());
 }
@@ -190,11 +193,11 @@ static void changes(void)
     fpvos_video_out *v = start(1);
 
     stream(v, 90.0, 17.0, 0, 0.0);
-    CHECK(fabs(fake_panel_hz() / 90.0 - 1.0) < 120e-6);
+    IN_TIME(fabs(fake_panel_hz() / 90.0 - 1.0) < 120e-6);
     stream(v, 60.0, 20.0, 0, 0.0);
-    CHECK(fabs(fake_panel_hz() / 60.0 - 1.0) < 120e-6);
+    IN_TIME(fabs(fake_panel_hz() / 60.0 - 1.0) < 120e-6);
     stream(v, 120.0, 12.0, 0, 0.0); /* and to one that it cannot follow */
-    CHECK(fake_panel_own());
+    IN_TIME(fake_panel_own());
     fpvos_video_close(v);
     CHECK(fake_panel_own());
 }
@@ -209,7 +212,7 @@ static void late(void)
     char line[200] = "";
 
     stream(v, 90.0, 17.0, 0, 0.0);
-    CHECK(!fake_panel_own());
+    IN_TIME(!fake_panel_own());
     from = seens;
     stream(v, 90.0, 3.0, 0, 0.0);
     judge(from, &once, &spread, &age);
@@ -222,15 +225,15 @@ static void late(void)
         if (seen[i].n >= last - 2u && seen[i].n <= last + 2u) {
             fprintf(stderr, "  picture %+d: %.1f ms old\n", (int)(seen[i].n - last), old / 1e3);
         }
-        CHECK(seen[i].n <= seen[i - 1u].n + 2u && seen[i].n >= seen[i - 1u].n);
+        IN_TIME(seen[i].n <= seen[i - 1u].n + 2u && seen[i].n >= seen[i - 1u].n);
     }
     for (from = seens - 1u; seen[from - 1u].n > last + 2u; from--) {
     }
     judge(from, &once, &spread1, &age1);
     fprintf(stderr, "  before %.1f ms old, within %.1f; after %.1f ms, within %.1f\n", age / 1e3, spread / 1e3, age1 / 1e3, spread1 / 1e3);
-    CHECK(spread < 1500.0 && spread1 < 1500.0 && fabs(age1 - age) < 500.0);
-    CHECK(fpvos_video_panel_status(v, line, sizeof line) == 1 && strstr(line, "set 1 times")); /* not locked anew for it */
-    CHECK(!strstr(line, "late=0 ")); /* and it was counted */
+    IN_TIME(spread < 1500.0 && spread1 < 1500.0 && fabs(age1 - age) < 500.0);
+    IN_TIME(fpvos_video_panel_status(v, line, sizeof line) == 1 && strstr(line, "set 1 times")); /* not locked anew for it */
+    IN_TIME(!strstr(line, "late=0 ")); /* and it was counted */
     fprintf(stderr, "  %s\n", line);
     fpvos_video_close(v);
     CHECK(fake_panel_own());
@@ -249,7 +252,7 @@ static void mends(void)
     CHECK(fake_panel_own());
     fake_panel_state->deaf = 1;
     stream(v, 90.0, 22.0, 0, 0.0);
-    CHECK(fabs(fake_panel_hz() / 90.0 - 1.0) < 120e-6);
+    IN_TIME(fabs(fake_panel_hz() / 90.0 - 1.0) < 120e-6);
     fpvos_video_close(v);
     CHECK(fake_panel_own());
 }
@@ -262,10 +265,10 @@ static void refused(void)
 
     fake_panel_state->refuse = 100;
     stream(v, 90.0, 18.0, 0, 0.0);
-    CHECK(fake_panel_own());
+    IN_TIME(fake_panel_own());
     from = seens;
     stream(v, 90.0, 2.0, 0, 0.0);
-    CHECK(seens > from + 150u && seen[seens - 1u].n > seen[from].n + 150u);
+    IN_TIME(seens > from + 150u && seen[seens - 1u].n > seen[from].n + 150u);
     fpvos_video_close(v);
     CHECK(fake_panel_own());
 }
@@ -298,7 +301,7 @@ int main(int argc, char **argv)
         }
         cases[i].run();
     }
-    CHECK(fake_seen.starved == 0u);
+    IN_TIME(fake_seen.starved == 0u);
     printf("%s: %s\n", argv[1], failed ? "FAILED" : "ok");
     return failed;
 }

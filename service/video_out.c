@@ -37,6 +37,7 @@
 #include "fpvos_lead.h"
 #include "fpvos_panel.h"
 #include "fpvos_sps.h"
+#include "oipc_beam.h"
 #include "oipc_cadence.h"
 #include "panel_out.h"
 #include "tg_contract.h"
@@ -81,6 +82,8 @@
 #define N_STRIP_STRM   4
 #define N_STRIP_FRAMES 8
 #define N_JOINED       7
+#define N_OWN          7  /* pictures that strips from one decoder are put into: as N_BIG_BUFS */
+#define N_WANTS        4
 #define STRIPS_DEAD    90 /* pictures sent to the strip decoders with none coming out: they do not work */
 
 #define U32(p, o) (*(uint32_t *)((uint8_t *)(p) + (o)))
@@ -174,7 +177,8 @@ struct fpvos_video_out {
     int ui_shown;       /* the lease lets the UI show over the picture */
     void *disp_dev, *disp, *ion, *vdec;
     int8_t plane;
-    int w, h, stride;
+    int w, h, stride;   /* as decoded */
+    int pic_w, pic_h;   /* the whole picture */
     vdec_pool_t pool;
     void *strm[N_STRM_BUFS], *strm_va[N_STRM_BUFS];
     int strm_busy[N_STRM_BUFS];
@@ -230,7 +234,25 @@ struct fpvos_video_out {
     uint32_t lead_period, lead_anchor, lead_seq;
     uint64_t lead_said_us;
 
-    /* pictures in strips */
+    /* pictures in strips from one decoder (oipc_strips.h); under mu, but for what only the 2D engine's thread uses */
+    struct oipc_strips q;       /* count 0: whole pictures */
+    int direct;                 /* written into the picture on the panel */
+    int panel_top;              /* the picture's first row on the panel */
+    void *own[N_OWN], *own_va[N_OWN];
+    int own_busy[N_OWN];
+    uint32_t own_freed[N_OWN], own_frees;
+    struct { void *fb; uint64_t n; } strip_in[OIPC_STRIPS_MAX]; /* decoded, not copied yet */
+    uint64_t strip_newest[OIPC_STRIPS_MAX];
+    int fill, last, front;      /* of `own`: being put together, the last one that was, the one on the panel that is written to; -1: none */
+    uint64_t fill_n;            /* which picture */
+    unsigned fill_have, fill_ever; /* its strips; those that the buffer ever got, until there is a whole picture */
+    int reseat;                 /* the panel was off: it gets the picture anew */
+    struct oipc_beam beam;
+    double copy_us;             /* what a strip costs */
+    struct { uint64_t n; double at; } wants[N_WANTS]; /* the last pictures, and how late a refresh their strips want: strip_wants() */
+    uint32_t strips_shown, strips_after, strips_replaced, strips_kept, strips_raced;
+
+    /* pictures in strips, a decoder for each */
     int codec, started;   /* the decoder for whole pictures: 0 not yet set up, 1 running, -1 failed */
     int strips_n;         /* how many, 0: whole pictures */
     atomic_int strips_failed;
@@ -404,6 +426,16 @@ static void release_shown(fpvos_video_out *v, void *fb) {
         pthread_mutex_unlock(&v->mu);
         return;
     }
+    for (int i = 0; v->q.count && i < N_OWN; i++) {
+        if (v->own[i] != fb) continue;
+        pthread_mutex_lock(&v->mu);
+        v->own_busy[i] = 0;
+        v->own_freed[i] = ++v->own_frees;
+        if (v->front == i) v->front = -1; /* the display let go of it by itself */
+        pthread_cond_broadcast(&v->big_cv);
+        pthread_mutex_unlock(&v->mu);
+        return;
+    }
     for (int i = 0; v->strips_n && i < N_JOINED; i++) {
         if (v->joined[i] != fb) continue;
         pthread_mutex_lock(&v->mu);
@@ -563,6 +595,8 @@ static void never_shown(fpvos_video_out *v, void *fb) {
 }
 
 /* ---- the panel locked to the camera (fpvos_panel.h) ---- */
+#define COPY_FIRST_US 1000.0 /* what a strip is taken to cost until it was measured, */
+#define COPY_MOST_US  2500.0 /* and the most that is believed: more was no copying but waiting */
 #define PUSH_LEAD_US 500.0 /* a picture is handed over this long before its refresh */
 
 static void sleep_until(double t) {
@@ -598,12 +632,15 @@ static void show_due(fpvos_video_out *v, double refresh) {
 /* When the picture was captured, by whatever clock the lock goes by. Under mu. 0: that is not known, and the lock does not count it */
 static int capture_of(fpvos_video_out *v, uint64_t pts, uint64_t now, double *capture) {
     if (v->lock_on) { /* its place in the camera's rhythm, by our own clock */
-        const int known = oipc_cadence_add(&v->cadence, (double)now, 0u, capture);
+        int known = v->cadence.valid;
+        if (!v->q.count) known = oipc_cadence_add(&v->cadence, (double)now, 0u, capture);
+        else if (known) *capture = oipc_cadence_of(&v->cadence, oipc_strips_picture(v->q.count, pts)); /* see strip_came() */
         if (known) v->rhythm_us = (double)now;
         if (!known || v->cadence.times != v->cadence_times) { /* another rhythm: see lock_look() */
             v->follow = v->pace.locked = v->pace.want = 0;
             return 0;
         }
+        if (v->q.count) return 0; /* strip_wants() counts them */
         return v->pace.last == 0.0 || *capture > v->pace.last + v->pace.nominal / 2.0; /* not two for one place */
     }
     for (int i = 0; i < N_TIMINGS; i++) { /* the air unit says */
@@ -652,15 +689,37 @@ static int lock_panel(fpvos_video_out *v) {
     if (!p.want) return 1;
     double refresh = 0.0;
     const double t0 = (double)mono_us();
+    pthread_mutex_lock(&v->mu);
+    v->beam.steady = 0; /* nobody knows what the panel reads meanwhile */
+    pthread_mutex_unlock(&v->mu);
     const int ok = panel_out_align(&v->panel, p.h, p.v, p.at, &refresh) == 0;
     pthread_mutex_lock(&v->mu);
-    if (ok) fpvos_panel_done(&v->pace, refresh, (double)mono_us());
+    if (ok) {
+        fpvos_panel_done(&v->pace, refresh, (double)mono_us());
+        oipc_beam_set(&v->beam, p.h, p.v, refresh);
+        v->reseat = 1;
+        pthread_cond_broadcast(&v->big_cv);
+    }
     pthread_mutex_unlock(&v->mu);
     if (ok) fprintf(stderr, "panel: locked to the camera: %.3f Hz, %d x %d, it was dark for %.0f ms", 1e6 / fpvos_panel_period(p.h, p.v), p.h, p.v,
                     ((double)mono_us() - t0) / 1e3);
     if (ok && p.locked) fprintf(stderr, "; pictures had waited %.1f ms too long", p.off / 1e3);
     if (ok) fputc('\n', stderr);
     return ok;
+}
+
+static void own_timing(fpvos_video_out *v) {
+    const int changed = v->panel.h != 0;
+    pthread_mutex_lock(&v->mu);
+    if (changed) v->beam.steady = 0;
+    pthread_mutex_unlock(&v->mu);
+    (void)panel_out_restore(&v->panel);
+    pthread_mutex_lock(&v->mu);
+    if (changed) {
+        oipc_beam_set(&v->beam, FPVOS_PANEL_H_MIN, FPVOS_PANEL_V_MIN, 0.0);
+        v->reseat = 1;
+    }
+    pthread_mutex_unlock(&v->mu);
 }
 
 /* The panel has its own timing again. `for_good`: and keeps it, else it is locked anew once the camera's rhythm is known */
@@ -674,7 +733,7 @@ static void unlock_panel(fpvos_video_out *v, const char *why, int for_good) {
     pthread_mutex_unlock(&v->mu);
     show_due(v, 0.0);
     if (why) fprintf(stderr, "panel: %s, not locked%s\n", why, for_good ? " any more" : "");
-    (void)panel_out_restore(&v->panel);
+    own_timing(v);
 }
 
 #define LOCK_LINES   7u    /* seconds that the camera's rate is measured; fpvos_panel.h looks for 5 more: then it is good to some 10 ppm */
@@ -689,8 +748,9 @@ static void lock_look(fpvos_video_out *v, double now) {
     if (v->lock_on && v->cadence.valid && v->cadence.lines >= LOCK_LINES) {
         if (v->cadence_times != v->cadence.times) {
             v->cadence_times = v->cadence.times;
-            v->follow = fpvos_panel_init_as(&v->pace, v->cadence.period, v->lead, g_prefs.slow_rows) == 0;
+            v->follow = fpvos_panel_init_as(&v->pace, v->cadence.period, v->direct ? 0.0 : v->lead, g_prefs.slow_rows) == 0;
             v->pace.pause = OIPC_CADENCE_GONE;
+            memset(v->wants, 0, sizeof v->wants);
             v->pace.part = LOCK_PART;
             hz = 1e6 / v->cadence.period;
             cannot = !v->follow;
@@ -707,7 +767,7 @@ static void lock_look(fpvos_video_out *v, double now) {
     if (cannot) fprintf(stderr, "panel: the camera makes %.2f pictures a second, the panel %s: not locked\n", hz,
                         1e6 / hz < FPVOS_PANEL_FASTEST ? "no more than 100" : "runs at 57.5 to 62.5 and 84.2 to 100 only");
     if (v->panel.h && gone) unlock_panel(v, "no pictures with a steady rate for 10 s", 0);
-    else if (v->panel.h && cannot) (void)panel_out_restore(&v->panel);
+    else if (v->panel.h && cannot) own_timing(v);
 }
 
 /* At a refresh: what the screen asks of the camera */
@@ -768,6 +828,7 @@ static void *refresh_worker(void *arg) {
         pthread_mutex_lock(&v->mu);
         note_refresh(v, now);
         if (v->follow) fpvos_panel_refresh(&v->pace, (double)now);
+        if (v->beam.period > 0.0) oipc_beam_seen(&v->beam, (double)now);
         const int locked = v->pace.locked;
         const double next = locked ? fpvos_panel_next(&v->pace, (double)now + v->lead + 100.0) : 0.0;
         pthread_mutex_unlock(&v->mu);
@@ -934,20 +995,294 @@ static void join_strips(fpvos_video_out *v) {
     pthread_mutex_lock(&v->mu);
 }
 
+/* ---- strips from one decoder, each copied to its rows by the 2D engine ---- */
+
+/* Is picture a before b? From farther before, it is an air unit that began anew: nothing holds a strip back for so long */
+static int older(uint64_t a, uint64_t b) { return a < b && b - a < 16u; }
+
+/* Of `own`, the longest free, and not the last picture: missing strips are taken from that. -1: none */
+static int own_free(const fpvos_video_out *v) {
+    int b = -1;
+    for (int i = 0; i < N_OWN; i++)
+        if (!v->own_busy[i] && i != v->last && (b < 0 || v->own_freed[i] < v->own_freed[b])) b = i;
+    return b;
+}
+
+/* mu is held, and released while the engine works. From a decoded strip, or if `from` is one of our own pictures from the same rows of that */
+static int copy_strip(fpvos_video_out *v, void *to, void *from, int k, int whole_from) {
+    const int y = oipc_strips_seam(&v->q, k), rows = oipc_strips_seam(&v->q, k + 1) - y;
+    pthread_mutex_unlock(&v->mu);
+    const int r = fpvos_enlarge_rows(&v->enlarge, to, from, v->q.width, whole_from ? y : y - v->q.top[k], rows, y);
+    pthread_mutex_lock(&v->mu);
+    return r;
+}
+
+/* So much it may cost the next time: the most of late, but not for ever what was once held up */
+static void copy_took(fpvos_video_out *v, double us) {
+    v->copy_us = us > v->copy_us ? fmin(us, COPY_MOST_US) : v->copy_us + (us - v->copy_us) * 0.02;
+}
+
+/* The engine refuses. Into the picture on the panel: then the strips are joined before they are shown */
+static void copy_failed(fpvos_video_out *v, int r, int was_direct) {
+    if (was_direct && v->direct) {
+        fprintf(stderr, "strips: the 2D engine does not write into the picture on the panel (%d): joined from now on\n", r);
+        v->direct = 0;
+        v->cadence_times = v->cadence.times - 1u; /* the lock needs other times now */
+    } else if (atomic_fetch_add(&v->errors, 1) == 0u) {
+        fprintf(stderr, "strips: the 2D engine fails (%d)\n", r);
+    }
+}
+
+/* The picture that is being put together is done as far as it will be */
+static void fill_done(fpvos_video_out *v) {
+    const unsigned all = (1u << v->q.count) - 1u;
+    if (v->last >= 0) {
+        for (int k = 0; k < v->q.count; k++)
+            if (!(v->fill_have >> k & 1u)) {
+                v->strips_kept++;
+                (void)copy_strip(v, v->own[v->fill], v->own[v->last], k, 1);
+            }
+    } else if (v->fill_ever != all) { /* there never was a whole one */
+        v->fill_have = 0u;
+        return;
+    }
+    void *const fb = v->own[v->fill];
+    U64(fb, FRM_PTS) = oipc_strips_number(v->q.count, v->fill_n, 0);
+    v->last = v->fill;
+    v->fill = -1;
+    atomic_fetch_add(&v->joins, 1u);
+    if (v->direct) {
+        v->front = v->last;
+        v->reseat = 0;
+        pthread_mutex_unlock(&v->mu);
+        show_picture(v, fb, U64(fb, FRM_PTS), mono_us(), 0.0);
+        pthread_mutex_lock(&v->mu);
+        return;
+    }
+    void *const old = v->todo;
+    v->todo = fb;
+    if (!old) return;
+    pthread_mutex_unlock(&v->mu);
+    never_shown(v, old);
+    pthread_mutex_lock(&v->mu);
+}
+
+static void strip_done(fpvos_video_out *v, void *fb) {
+    pthread_mutex_unlock(&v->mu);
+    queue_frame_return(v, fb);
+    pthread_mutex_lock(&v->mu);
+}
+
+/* When the picture that is being put together has to be done for its refresh, if the panel is locked: with what there is by then. 0: unknown */
+static double fill_until(const fpvos_video_out *v) {
+    if (v->fill < 0 || !v->fill_have || v->last < 0 || v->direct || !v->pace.locked || !v->cadence.valid) return 0.0;
+    int missing = 0;
+    for (int k = 0; k < v->q.count; k++) missing += !(v->fill_have >> k & 1u);
+    const double work = missing * v->copy_us + (v->enlarge.n ? (double)v->enlarge.us_sum / v->enlarge.n : 0.0);
+    return oipc_cadence_of(&v->cadence, v->fill_n) + v->pace.latency - v->lead - 100.0 - work;
+}
+
+/* One step of joining. 0: there is nothing to do, or not before *until, if that is not 0 */
+static int join_step(fpvos_video_out *v, double *until) {
+    int k = -1;
+    for (int i = 0; i < v->q.count; i++) /* the oldest first */
+        if (v->strip_in[i].fb && (k < 0 || v->strip_in[i].n < v->strip_in[k].n)) k = i;
+    if (k < 0) {
+        *until = fill_until(v);
+        if (*until <= 0.0 || (double)mono_us() < *until) return 0;
+        fill_done(v); /* a strip that is lost must not cost the picture its refresh */
+        *until = 0.0;
+        return 1;
+    }
+    const uint64_t n = v->strip_in[k].n;
+    if (v->fill >= 0 && n != v->fill_n && !older(n, v->fill_n)) { /* a newer one begins */
+        if (v->fill_have) fill_done(v);
+        if (v->fill >= 0) v->fill_n = n;
+        return 1;
+    }
+    if (v->fill < 0 && (v->last < 0 || (n != v->fill_n && !older(n, v->fill_n)))) {
+        const int b = own_free(v);
+        if (b < 0) return 0;
+        v->own_busy[b] = 1;
+        v->fill = b;
+        v->fill_n = n;
+        v->fill_have = v->fill_ever = 0u;
+    }
+    void *const fb = v->strip_in[k].fb;
+    v->strip_in[k].fb = NULL;
+    if (v->fill < 0 || n != v->fill_n) { /* its picture is gone */
+        v->strips_replaced++;
+        strip_done(v, fb);
+        return 1;
+    }
+    const double t0 = (double)mono_us();
+    const int r = copy_strip(v, v->own[v->fill], fb, k, 0);
+    copy_took(v, (double)mono_us() - t0);
+    strip_done(v, fb);
+    if (r) {
+        copy_failed(v, r, 0);
+        return 1;
+    }
+    v->strips_shown++;
+    v->fill_have |= 1u << k;
+    v->fill_ever |= 1u << k;
+    if (v->fill_have == (1u << v->q.count) - 1u) fill_done(v);
+    return 1;
+}
+
+/* One step of writing into the picture on the panel. 0: nothing to do, or not before *until */
+static int direct_step(fpvos_video_out *v, double *until) {
+    const double now = (double)mono_us();
+    if (!oipc_beam_known(&v->beam)) { /* the panel is being set, for some 90 ms */
+        *until = now + 2000.0;
+        return 0;
+    }
+    if (v->reseat) { /* whether it still reads the old one after it was off nobody knows: it is handed the other one */
+        const int b = own_free(v), old = v->front;
+        v->reseat = 0;
+        if (b >= 0) {
+            v->own_busy[b] = 1;
+            for (int k = 0; k < v->q.count; k++) (void)copy_strip(v, v->own[b], v->own[old], k, 1);
+            U64(v->own[b], FRM_PTS) = U64(v->own[old], FRM_PTS);
+            v->front = v->last = b;
+            pthread_mutex_unlock(&v->mu);
+            show_picture(v, v->own[b], U64(v->own[b], FRM_PTS), mono_us(), 0.0);
+            pthread_mutex_lock(&v->mu);
+            return 1;
+        }
+    }
+    int k = -1;
+    double at = 0.0, soonest = 0.0;
+    for (int i = 0; i < v->q.count; i++) {
+        if (!v->strip_in[i].fb) continue;
+        const int from = v->panel_top + oipc_strips_seam(&v->q, i), to = v->panel_top + oipc_strips_seam(&v->q, i + 1);
+        const double t = oipc_beam_write(&v->beam, from, to, v->copy_us, now);
+        if (t < 0.0) {
+            fprintf(stderr, "strips: no time to write one between two refreshes: joined from now on\n");
+            v->direct = 0;
+            v->cadence_times = v->cadence.times - 1u;
+            return 1;
+        }
+        /* of those that can be written now, the one that the panel reads first; else the one that can be written first */
+        const double reads = oipc_beam_next(&v->beam, from, now);
+        if (k < 0 || t < at || (t == at && reads < soonest)) k = i, at = t, soonest = reads;
+    }
+    if (k < 0) return 0;
+    if (at > now) {
+        *until = at;
+        return 0;
+    }
+    void *const fb = v->strip_in[k].fb;
+    const uint64_t n = v->strip_in[k].n;
+    const int from = v->panel_top + oipc_strips_seam(&v->q, k), to = v->panel_top + oipc_strips_seam(&v->q, k + 1);
+    v->strip_in[k].fb = NULL;
+    const double t0 = (double)mono_us();
+    const int r = copy_strip(v, v->own[v->front >= 0 ? v->front : v->last], fb, k, 0);
+    const double t1 = (double)mono_us();
+    strip_done(v, fb);
+    if (r) {
+        copy_failed(v, r, 1);
+        return 1;
+    }
+    copy_took(v, t1 - t0);
+    v->strips_shown++;
+    if (oipc_beam_read_between(&v->beam, from, to, t0, t1)) v->strips_raced++;
+    if (v->pace.locked && v->cadence.valid) { /* does the panel read it in the refresh that this picture should have? */
+        const double reads = oipc_beam_reads(&v->beam, from);
+        const double sync = v->beam.sync + ceil((t1 - v->beam.sync - reads) / v->beam.period) * v->beam.period;
+        v->strips_after += sync > oipc_cadence_of(&v->cadence, n) + v->pace.latency + v->pace.period / 2.0;
+    }
+    return 1;
+}
+
+/* For the lock: how late the picture's refresh has to be, which is as late as the strip with the least time wants it. Known for good
+ * a few pictures later, as a strip can come after the next picture's first ones. */
+static void strip_wants(fpvos_video_out *v, int k, uint64_t n, double now) {
+    if (!v->follow || !v->cadence.valid) return;
+    const int i = (int)(n % N_WANTS);
+    double at = now + v->copy_us;
+    if (v->direct) { /* written before the panel, with the timing that it will have, gets to its rows */
+        at += OIPC_BEAM_BEFORE - (OIPC_BEAM_BLANK + v->panel_top + oipc_strips_seam(&v->q, k)) * (v->pace.h / OIPC_BEAM_CLOCK);
+    } else if (v->enlarge.n) at += (double)v->enlarge.us_sum / v->enlarge.n;
+    if (v->wants[i].n != n) {
+        if (older(n, v->wants[i].n)) return;
+        const double capture = oipc_cadence_of(&v->cadence, v->wants[i].n);
+        if (v->wants[i].n && (v->pace.last == 0.0 || capture > v->pace.last + v->pace.nominal / 2.0)) fpvos_panel_picture(&v->pace, capture, v->wants[i].at);
+        v->wants[i].n = n;
+        v->wants[i].at = at;
+    } else if (at > v->wants[i].at) v->wants[i].at = at;
+}
+
+/* A strip comes out of the decoder */
+static void strip_came(fpvos_video_out *v, void *desc, uint64_t number, uint64_t now) {
+    const int k = oipc_strips_strip(v->q.count, number);
+    const uint64_t n = oipc_strips_picture(v->q.count, number);
+    void *back = NULL;
+    pthread_mutex_lock(&v->mu);
+    if (k == 0 && v->lock_on) { /* the rhythm by the first strips: each strip has its own delay */
+        double grid;
+        if (oipc_cadence_add(&v->cadence, (double)now, n, &grid)) v->rhythm_us = (double)now;
+        if (!v->cadence.valid || v->cadence.times != v->cadence_times) v->follow = v->pace.locked = v->pace.want = 0;
+    }
+    if (n == v->strip_newest[k] || older(n, v->strip_newest[k])) {
+        back = desc; /* later than a newer one of the same rows */
+    } else {
+        back = v->strip_in[k].fb;
+        v->strip_in[k].fb = desc;
+        v->strip_in[k].n = v->strip_newest[k] = n;
+        strip_wants(v, k, n, (double)now);
+    }
+    v->strips_replaced += back != NULL;
+    pthread_cond_broadcast(&v->big_cv);
+    pthread_mutex_unlock(&v->mu);
+    if (back) queue_frame_return(v, back);
+}
+
+int fpvos_video_strip_status(fpvos_video_out *v, char *line, size_t cap) {
+    if (!v || !v->q.count) return 0;
+    pthread_mutex_lock(&v->mu);
+    snprintf(line, cap, "strips: %d, %s, copied=%u a_refresh_late=%u replaced=%u missing=%u raced=%u copy_ms=%.2f", v->q.count,
+             v->direct ? "written into the shown picture" : "joined", v->strips_shown, v->strips_after, v->strips_replaced, v->strips_kept,
+             v->strips_raced, v->copy_us / 1e3);
+    pthread_mutex_unlock(&v->mu);
+    return 1;
+}
+
+/* mu is held: works on strips as long as there is anything to do. Returns when there is something to do again, 0: with a new strip */
+static double strip_steps(fpvos_video_out *v) {
+    double until = 0.0;
+    while (v->q.count && !v->todo && !atomic_load(&v->stop)) {
+        until = 0.0;
+        if (!(v->direct && v->front >= 0 ? direct_step(v, &until) : join_step(v, &until))) break;
+    }
+    return until;
+}
+
 /* Puts strips together and enlarges, whichever of the two is wanted */
 static void *enlarge_worker(void *arg) {
     fpvos_video_out *v = arg;
     int failed = 0;
+#if defined(__linux__)
+    if (v->q.count) { /* a strip has its moment */
+        (void)prctl(PR_SET_TIMERSLACK, 1000ul);
+        (void)setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), -15);
+    }
+#endif
     pthread_mutex_lock(&v->mu);
     while (!atomic_load(&v->stop)) {
         join_strips(v);
+        const double until = strip_steps(v);
         const int big = v->big && !failed;
         int b = -1;
         /* The longest free: one that only just came back may still be on the panel, and writing into it tears the picture */
         for (int i = 0; v->todo && big && i < N_BIG_BUFS; i++)
             if (!v->big_busy[i] && (b < 0 || v->big_freed[i] < v->big_freed[b])) b = i;
         if (!v->todo || (big && b < 0)) {
-            pthread_cond_wait(&v->big_cv, &v->mu);
+            if (atomic_load(&v->stop)) break;
+            if (until > 0.0) {
+                const struct timespec ts = { .tv_sec = (time_t)(until / 1e6), .tv_nsec = (long)(fmod(until, 1e6) * 1e3) };
+                (void)pthread_cond_timedwait(&v->big_cv, &v->mu, &ts);
+            } else pthread_cond_wait(&v->big_cv, &v->mu);
             continue;
         }
         void *from = v->todo;
@@ -966,7 +1301,7 @@ static void *enlarge_worker(void *arg) {
         } else { /* as it is, in the middle */
             if (big) {
                 fprintf(stderr, "video_out: the 2D engine fails (%d), the picture stays small\n", failed);
-                (void)place(v, v->w, v->h);
+                (void)place(v, v->pic_w, v->pic_h);
                 release_shown(v, v->big_frame[b]);
             }
             picture_ready(v, from, pts, mono_us());
@@ -996,6 +1331,10 @@ static int cb_frame_full(void *user, void *desc) {
         U32(desc, FRM_VALID_B) = (uint32_t)(v->stride * v->h / 2);
     }
 
+    if (v->q.count) {
+        strip_came(v, desc, U64(desc, FRM_PTS), now);
+        return 0;
+    }
     if (!v->big) {
         picture_ready(v, desc, U64(desc, FRM_PTS), now);
         return 0;
@@ -1307,7 +1646,8 @@ int fpvos_video_submit_strip(fpvos_video_out *v, unsigned k, unsigned overlap, c
     return r;
 }
 
-fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui, int strips) {
+/* `q`: the strips, from one decoder; NULL: no such */
+static fpvos_video_out *open_video(int codec, int width, int height, int hide_gui, int strips, const struct oipc_strips *q) {
     if (strips < 2 || strips > FPVOS_STRIPS_MAX) strips = 0;
     if (width <= 0 || height <= 0 || hal_load_once(1 + strips) < 0) return NULL;
     fpvos_video_out *v = calloc(1, sizeof *v);
@@ -1318,6 +1658,17 @@ fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui
     v->plane = PLANE_VIDEO0;
     v->w = width;
     v->h = height;
+    v->pic_w = width;
+    v->pic_h = height;
+    v->fill = v->last = v->front = -1;
+    v->copy_us = COPY_FIRST_US;
+    if (q) {
+        v->q = *q;
+        v->direct = g_prefs.direct;
+        v->pic_w = width = q->width; /* from here on: as shown */
+        v->pic_h = height = q->rows;
+        v->panel_top = height < PANEL_H ? ((PANEL_H - height) / 2) & ~1 : 0; /* as place() */
+    }
     v->codec = codec;
     v->strips_n = strips;
     v->started = !strips;
@@ -1325,14 +1676,22 @@ fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui
     pthread_mutex_init(&v->mu, NULL);
     pthread_cond_init(&v->strm_cv, NULL);
     pthread_cond_init(&v->ret_cv, NULL);
-    pthread_cond_init(&v->big_cv, NULL);
+    pthread_condattr_t mono;
+    pthread_condattr_init(&mono);
+    (void)pthread_condattr_setclock(&mono, CLOCK_MONOTONIC);
+    pthread_cond_init(&v->big_cv, &mono);
+    pthread_condattr_destroy(&mono);
     atomic_init(&v->stop, 0);
     const char *limit = getenv("FPVOS_ENLARGE"); /* bench: so many pictures, then as if the engine failed; 0: none */
     v->big_limit = limit ? (uint32_t)strtoul(limit, NULL, 0) : UINT32_MAX;
-    const int big_w = fpvos_enlarge_width(width, height);
-    const int engine = (big_w || strips) && v->big_limit && fpvos_enlarge_open(&v->enlarge, g_hal_lib, big_w) == 0;
+    const int big_w = v->direct ? 0 : fpvos_enlarge_width(width, height);
+    const int engine = (big_w || strips || q) && v->big_limit && fpvos_enlarge_open(&v->enlarge, g_hal_lib, big_w) == 0;
     v->big = big_w && engine;
     if (strips && !engine) strips_fail(v, "there is no 2D engine to put them together");
+    if (q && !engine) {
+        fprintf(stderr, "video_out: there is no 2D engine to put strips together\n");
+        goto fail;
+    }
     const int show_w = v->big ? big_w : width, show_h = v->big ? FPVOS_ENLARGE_TO_H : height;
 
     if (hide_gui) {
@@ -1366,6 +1725,12 @@ fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui
     v->lock_on = g_prefs.lock && v->panel_known && H.wait_sync;
     if (g_prefs.lock && !v->lock_on) fprintf(stderr, "panel: not the one we know at 100 Hz: not locked\n");
 
+    if (v->panel_known) oipc_beam_set(&v->beam, FPVOS_PANEL_H_MIN, FPVOS_PANEL_V_MIN, 0.0);
+    if (v->direct && (!v->panel_known || !H.wait_sync)) {
+        fprintf(stderr, "strips: where the panel reads cannot be told: joined\n");
+        v->direct = 0;
+    }
+
     if (H.device_open("/dev/ion0", &zero, &v->ion) != 0 ||
         H.device_start(v->ion, &zero) != 0) {
         fprintf(stderr, "video_out: /dev/ion0 open/start failed\n");
@@ -1383,6 +1748,14 @@ fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui
         }
     }
 
+    for (int i = 0; q && i < N_OWN; i++) {
+        const int stride = align_up(width, STRIDE_ALIGN), size = stride * height * 3 / 2;
+        void *f = v->own[i] = make_frame(v, width, height, stride, (uint32_t)align_up(size, (int)sysconf(_SC_PAGESIZE)), &v->own_va[i]);
+        if (!f) goto fail;
+        U32(f, FRM_VALID_A) = (uint32_t)(stride * height);
+        U32(f, FRM_VALID_B) = (uint32_t)(stride * height / 2);
+    }
+
     if (v->strips_n) {
         const int stride = align_up(width, STRIDE_ALIGN), size = stride * height * 3 / 2;
         for (int i = 0; i < N_JOINED; i++) {
@@ -1394,13 +1767,24 @@ fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui
     }
     if (pthread_create(&v->ret_thread, NULL, return_worker, v) != 0) goto fail;
     v->ret_started = 1;
-    if ((v->big || strips) && start_helper(v, enlarge_worker) != 0) goto fail;
+    if ((v->big || strips || q) && start_helper(v, enlarge_worker) != 0) goto fail;
     if (H.wait_sync) (void)start_helper(v, refresh_worker);
     return v;
 
 fail:
     fpvos_video_close(v);
     return NULL;
+}
+
+fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui, int strips) {
+    return open_video(codec, width, height, hide_gui, strips, NULL);
+}
+
+fpvos_video_out *fpvos_video_open_strips(int codec, const struct oipc_strips *strips, int coded_width, int coded_height, int hide_gui) {
+    if (!strips || !oipc_strips_valid(strips)) return NULL;
+    if (coded_width < strips->width) coded_width = strips->width;
+    if (coded_height < strips->height) coded_height = strips->height;
+    return open_video(codec, coded_width, coded_height, hide_gui, 0, strips->count > 1 ? strips : NULL);
 }
 
 int fpvos_video_submit_au(fpvos_video_out *v, const uint8_t *au, size_t len, uint64_t pts_us) {
@@ -1452,7 +1836,7 @@ void fpvos_video_close(fpvos_video_out *v) {
     pthread_cond_broadcast(&v->strm_cv);
     pthread_cond_broadcast(&v->big_cv);
     struct timespec dl;
-    clock_gettime(CLOCK_REALTIME, &dl);
+    clock_gettime(CLOCK_MONOTONIC, &dl); /* big_cv's */
     dl.tv_sec += 1; /* should the 2D engine or the panel hang: the session kills us 2.5 s after asking us to stop */
     while (v->helpers && pthread_cond_timedwait(&v->big_cv, &v->mu, &dl) == 0) { }
     const int hangs = v->helpers;

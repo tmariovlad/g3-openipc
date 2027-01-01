@@ -11,6 +11,8 @@
 #ifndef FPVOS_VIDEO_OUT_H
 #define FPVOS_VIDEO_OUT_H
 
+#include "oipc_strips.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -36,9 +38,18 @@ fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui
 /* What is not done by itself, as none of it has run on goggles. For the next fpvos_video_open() */
 struct fpvos_video_prefs {
     int lock;      /* the panel runs at the camera's rate, measured from when the pictures come (oipc_cadence.h) */
+    int direct;    /* strips are written into the picture that the panel shows, each between two readings of its rows; 0: a picture is
+                    * handed over once all of its strips are in it */
     int slow_rows; /* then with rows as slow as a camera's at 85 to 99 pictures a second too; never tried by anybody */
 };
 void fpvos_video_prefer(const struct fpvos_video_prefs *prefs);
+/* Pictures that come in strips through one decoder (oipc_strips.h). fpvos_video_submit_au() gets each strip, with its number
+ * (oipc_strips_number(), counted from picture 1 on) as pts_us. A strip that never comes leaves its rows as they were. With
+ * count 1 it is fpvos_video_open(). `coded_width`, `coded_height`: what the decoder writes, if that is more than the strips'
+ * size (whole coding blocks); 0: the same. Strips written directly are shown 1:1, joined ones are enlarged like whole pictures. */
+fpvos_video_out *fpvos_video_open_strips(int codec, const struct oipc_strips *strips, int coded_width, int coded_height, int hide_gui);
+/* One line about the strips for the log. 0: whole pictures */
+int fpvos_video_strip_status(fpvos_video_out *v, char *line, size_t cap);
 /* One line about the panel for the log. 0: there is nothing to say, as it is not to be locked */
 int fpvos_video_panel_status(fpvos_video_out *v, char *line, size_t cap);
 

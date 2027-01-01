@@ -45,6 +45,7 @@ struct fake_panel *fake_panel_state;
 struct fake_conf fake_conf = { .decode_us = 1400, .decode_more_us = 400, .decode_late_us = 1000, .copy_us = 150, .copy_row_us = 1.5, .wake_us = 60, .latch_us = 300 };
 struct fake_seen fake_seen;
 void (*fake_on_row)(unsigned, int, uint32_t, int, double);
+void (*fake_on_copy)(uint32_t number, int from_row, int from_rows, int to_row, int rows);
 int fake_strip_n, fake_strip_row[9];
 
 #define P fake_panel_state
@@ -331,7 +332,7 @@ static void refresh(double at, double row_us)
 {
     void *back[64];
     void *fb;
-    int n = 0, take = -1, strip = -1, torn = 0;
+    int n = 0, take = -1, strip = -1, torn = 0, before_late = 0;
     uint32_t in_strip = NOTHING;
     const unsigned k = fake_seen.refreshes++;
 
@@ -361,19 +362,22 @@ static void refresh(double at, double row_us)
     }
     for (int y = D.y; fb && fake_conf.scan_rows > 0 && y < D.y + (int)U32(fb, FRM_H) && y < 1080 && !D.stop; y += fake_conf.scan_rows) {
         uint32_t stamp[2];
+        int looked_late;
 
         fake_sleep_to(at + (BLANK + y) * row_us);
         if (!P->on) {
             break;
         }
         memcpy(stamp, row_at(fb, y - D.y, 0), sizeof stamp);
+        looked_late = fake_now() > at + (BLANK + y) * row_us + 150.0; /* this thread was held up: the real panel never is */
         for (int s = 0; s < fake_strip_n; s++) {
             if (y >= fake_strip_row[s] && y < fake_strip_row[s + 1]) {
-                if (s == strip && stamp[0] != in_strip) {
+                if (s == strip && stamp[0] != in_strip && !looked_late && !before_late) {
                     torn = 1;
                 }
                 strip = s;
                 in_strip = stamp[0];
+                before_late = looked_late;
             }
         }
         if (fake_on_row) {
@@ -625,6 +629,12 @@ static int fake_draw(void *inst, void *param)
         return answered(dies, -5);
     }
     fake_seen.draws++;
+    if (fake_on_copy) {
+        uint32_t stamp[2];
+
+        memcpy(stamp, row_at(from, (int)src.y, 0), sizeof stamp);
+        fake_on_copy(stamp[0], (int)stamp[1], (int)U32(from, FRM_H), (int)dst.y, (int)dst.h);
+    }
     usleep(fake_conf.copy_us);
     for (uint32_t r = 0; r < dst.h; r++) {
         const int y = (int)(src.y + (crop ? r : r * src.h / dst.h)), d = (int)(dst.y + r);
@@ -641,6 +651,7 @@ static int fake_draw(void *inst, void *param)
     }
     if (read_within(to, (int)dst.y, (int)dst.h, t0, fake_now())) {
         fake_seen.raced++;
+        fake_seen.raced_in_time += fake_now() - t0 < fake_conf.copy_us + dst.h * fake_conf.copy_row_us + 400.0;
     }
     p->result = 0;
     busy--;

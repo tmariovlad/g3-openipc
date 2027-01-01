@@ -20,18 +20,9 @@ cc -std=c11 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 
 # They mostly wait, so all at once. The display's memory is never freed on purpose: leaks are not looked for
 export ASAN_OPTIONS=detect_leaks=0
-pids=()
+# shellcheck source=test/panel_cases.sh
+. test/panel_cases.sh
 cases=(90.42 60.0 98.9 too_fast switched_off stops changes late mends refused)
 [ $# = 0 ] || cases=("$@")
-for c in "${cases[@]}"; do
-  OIPC_FAKE_PANEL="$work/panel-$c" "$work/test" "$c" >"$work/log-$c" 2>&1 &
-  pids+=($!)
-done
-bad=0
-for i in "${!cases[@]}"; do
-  wait "${pids[$i]}" || bad=1
-  echo "-- ${cases[$i]}"
-  cat "$work/log-${cases[$i]}"
-done
-[ "$bad" = 0 ]
+panel_cases "$work/test" "$work" "${cases[@]}"
 echo "lane-o-panel-lock: ok"
