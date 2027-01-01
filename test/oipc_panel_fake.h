@@ -49,6 +49,7 @@ struct fake_conf {
     unsigned latch_us;       /* a picture handed over later than this before the sync waits for the next */
     int scan_rows;           /* look at every n-th row as the panel reads it; 0: not at all */
     int no_sync;             /* the library has no call to wait for the sync */
+    unsigned sync_lasts;     /* that call works so many times, then it fails for good */
     int no_2d;
     int no_2d_shown;         /* the 2D unit refuses to write into the picture that is on the panel */
 };

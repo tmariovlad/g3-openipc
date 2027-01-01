@@ -18,6 +18,7 @@ cases=(
   "1600/2 direct lock nothing" "1600/2 joined free nothing" "1600+ direct lock nothing" "1600+ joined lock loss"
   "1280 direct lock nothing" "1280 joined lock nothing" "640 direct lock nothing" "640/3 direct lock nothing"
   "640/3 joined free nothing" "1920/2 direct lock nothing"
+  "1600 direct free blind" "1600 direct free blinded" "1600 joined free blind"
 )
 [ $# = 0 ] || cases=("$@")
 panel_cases "$work/strips" "$work" "${cases[@]}"

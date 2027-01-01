@@ -804,6 +804,20 @@ static void lead_step(fpvos_video_out *v, uint64_t vb) {
     if (r->running != was_running || held != was_held) fflush(stdout);
 }
 
+/* The driver does not say any more when the panel refreshes. What the clock of before would give cannot be checked, so nothing is written
+ * into the shown picture by it. */
+static void direct_ends(fpvos_video_out *v) {
+    pthread_mutex_lock(&v->mu);
+    const int was = v->direct;
+    if (was) {
+        v->direct = 0;
+        v->cadence_times = v->cadence.times - 1u;
+        pthread_cond_broadcast(&v->big_cv);
+    }
+    pthread_mutex_unlock(&v->mu);
+    if (was) fprintf(stderr, "strips: the panel does not say when it refreshes: joined from now on\n");
+}
+
 /* Waits for each refresh: notes which picture it shows, and hands over the next one in time if the panel is locked */
 static void *refresh_worker(void *arg) {
     fpvos_video_out *v = arg;
@@ -820,7 +834,10 @@ static void *refresh_worker(void *arg) {
         pthread_mutex_unlock(&v->mu);
         if (follow && !lock_panel(v)) unlock_panel(v, "it cannot be set", 1);
         if (H.wait_sync(v->disp) != 0) {
-            if (++bad == 20 && follow) unlock_panel(v, "it does not say when it refreshes", 1);
+            if (++bad == 20) {
+                direct_ends(v);
+                if (follow) unlock_panel(v, "it does not say when it refreshes", 1);
+            }
             usleep(10000);
             continue;
         }

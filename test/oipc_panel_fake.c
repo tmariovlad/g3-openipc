@@ -42,7 +42,8 @@ enum { T_KHZ, T_W, T_HSYNC, T_HSYNC_END, T_H, T_SKEW, T_ROWS, T_VSYNC, T_VSYNC_E
 #define NOTHING UINT32_MAX
 
 struct fake_panel *fake_panel_state;
-struct fake_conf fake_conf = { .decode_us = 1400, .decode_more_us = 400, .decode_late_us = 1000, .copy_us = 150, .copy_row_us = 1.5, .wake_us = 60, .latch_us = 300 };
+struct fake_conf fake_conf = { .decode_us = 1400, .decode_more_us = 400, .decode_late_us = 1000, .copy_us = 150, .copy_row_us = 1.5, .wake_us = 60, .latch_us = 300,
+                               .sync_lasts = ~0u };
 struct fake_seen fake_seen;
 void (*fake_on_row)(unsigned, int, uint32_t, int, double);
 void (*fake_on_copy)(uint32_t number, int from_row, int from_rows, int to_row, int rows);
@@ -258,9 +259,13 @@ static int fake_output(void *disp, unsigned char on)
 static int fake_wait_sync(void *disp)
 {
     const int dies = asked(FAKE_SYNC);
+    static _Atomic unsigned times;
     double T = 0.0, at;
 
     (void)disp;
+    if (times++ >= fake_conf.sync_lasts) {
+        return answered(dies, -1);
+    }
     at = fake_sync_before(fake_now(), &T) + T;
     if (T <= 0.0) {
         usleep(100000);

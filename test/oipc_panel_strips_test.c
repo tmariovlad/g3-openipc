@@ -4,7 +4,8 @@
  * looked at. Is it the right row, of the right strip, whole, and how old is it?
  *
  * Arguments: a size (1600x896 in four, in two, in four that share rows; 1280x720 in four; 640x480 in four, in three; 1920x1080 in two), direct or joined, lock or free, and what
- * happens: nothing, loss, late, refuse, busy (a copy now and then takes much longer).
+ * happens: nothing, loss, late, refuse, busy (a copy now and then takes much longer), blind or blinded (the driver does not say, or not any
+ * more, when the panel refreshes).
  */
 #define _GNU_SOURCE
 #include "oipc_panel_fake.h"
@@ -187,7 +188,7 @@ int main(int argc, char **argv)
     struct result r;
     fpvos_video_out *v;
     unsigned from, kept = 0, changed = 0;
-    int direct, lock, loss, refuse, late, busy, reported;
+    int direct, lock, loss, refuse, late, busy, blind, blinded, reported;
     char line[200];
     const char *at;
 
@@ -208,6 +209,11 @@ int main(int argc, char **argv)
     late = !strcmp(argv[4], "late");
     refuse = !strcmp(argv[4], "refuse");
     busy = !strcmp(argv[4], "busy");
+    blind = !strcmp(argv[4], "blind");
+    blinded = !strcmp(argv[4], "blinded");
+    if (blind || blinded) {
+        fake_conf.sync_lasts = blind ? 0u : 300u; /* 3 s */
+    }
     fake_conf.copy_late_us = busy ? 4000 : 0;
     if (!q.count) {
         return 2;
@@ -266,7 +272,7 @@ int main(int argc, char **argv)
         whole_ones += (unsigned)all;
     }
     CHECK(odd_ones == 0u);
-    CHECK(whole_ones * 100u > next_picture * (loss ? 90u : 97u));
+    CHECK(whole_ones * 100u > next_picture * (loss || blind ? 90u : 97u));
     CHECK(fake_seen.overrun == 0u);
     CHECK(fake_seen.starved == 0u);
     /* Only a copy that takes longer than any before it can be read while it is written, and the program knows of it */
@@ -314,7 +320,11 @@ int main(int argc, char **argv)
         }
         CHECK(changed == 1u);
     }
-    if (refuse) {
+    if (blind || blinded) { /* then nobody knows when the rows of the shown picture may be written: whole pictures go on */
+        CHECK(!blind || r.mixed == 0.0);
+        CHECK(seen[seens - 1u].n[0] + 10u > next_picture);
+    }
+    if (refuse || blind || blinded) {
         (void)fpvos_video_strip_status(v, line, sizeof line);
         CHECK(strstr(line, "joined") != NULL);
     }

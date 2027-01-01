@@ -93,6 +93,7 @@ With `direct` the second line has `pictures=0`: no picture is handed over, and t
 | `panel: not the one we know at 100 Hz: not locked` | Another firmware, or something has changed the panel before: nothing is changed. Run the command "by hand" and try once more |
 | `panel: it cannot be set, not locked any more` | The driver refuses: the panel has its own timing, the picture goes on |
 | `strips: no time to write one between two refreshes` | The 2D unit is too slow for `direct`: see `copy_ms`. Joined goes on by itself |
+| `strips: the panel does not say when it refreshes` | The driver's call for it fails, so `direct` cannot know which rows are being read: joined goes on by itself |
 | `strips: the 2D engine fails` | It copies nothing, so nothing is shown: strips are not possible at all |
 | `strips: the 2D engine does not write into the picture on the panel` | The answer to steps 6 and 7: `direct` is not possible, joined goes on by itself |
 
