@@ -238,6 +238,28 @@ def test_ending():
         assert p.returncode == (-sig if sig == signal.SIGKILL else 0), (sig, p.returncode, log)
 
 
+def test_last_picture():
+    """oipc_view reads nothing more once it is told to end, so it gets time for the last picture, however fast the film."""
+    seen = os.path.join(WORK, "seen")
+    viewer = write("viewer", f"""#!{sys.executable}
+import signal, socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", int(sys.argv[2])))
+def end(*_):
+    with open({seen!r}, "w") as f:
+        f.write(str(time.monotonic() - last))
+    sys.exit(0)
+signal.signal(signal.SIGTERM, end)
+while True:
+    s.recv(2000)
+    last = time.monotonic()
+""".encode())
+    os.chmod(viewer, 0o755)
+    rc, log = run(["-l", "2", "-r", "400", "-p", str(free_port()), write("good", annexb(film(True)))], OIPC_PLAY_VIEW=viewer)
+    assert rc == 0, log
+    assert float(read(seen)) > 0.1, read(seen)
+
+
 def own_film(path, pictures):
     rc, log = run(["-p", str(free_port()), "-l", "1", path], timeout=300)
     print(log)

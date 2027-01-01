@@ -39,6 +39,7 @@
 #define PLAY_HDR_MAX (PLAY_RTP_HDR + OIPC_STRIP_EXT_SIZE)
 #define PLAY_MAX_FILE (256L << 20)
 #define PLAY_REFUSED_MS 3000 /* oipc_view needs a moment until it listens */
+#define PLAY_LAST_MS 200     /* until oipc_view has read the last picture: it reads nothing more once it is told to end */
 #define PLAY_NS 1000000000LL
 
 struct nal {
@@ -689,6 +690,7 @@ int main(int argc, char **argv)
 
     rc = play(&s, &film, rate, (long)times, view);
     if (view > 0 && rc >= 0) {
+        sleep_until(mono_ns() + PLAY_LAST_MS * (PLAY_NS / 1000));
         stop_view(view);
     }
     close(s.fd);
