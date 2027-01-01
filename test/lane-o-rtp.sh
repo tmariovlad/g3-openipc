@@ -26,6 +26,10 @@ cc "${CFLAGS[@]}" \
 cc "${CFLAGS[@]}" -g -fsanitize=address,undefined service/oipc_rtp.c test/oipc_rtp_loss_test.c -o "$work/oipc_rtp_loss_test"
 "$work/oipc_rtp_loss_test"
 
+cc "${CFLAGS[@]}" -g -fsanitize=address,undefined -fno-sanitize-recover=undefined service/oipc_rtp.c test/oipc_rtp_strips_test.c \
+  -o "$work/oipc_rtp_strips_test"
+"$work/oipc_rtp_strips_test"
+
 python3 test/oipc_rtp_vectors.py "$work/vectors.bin"
 "$work/oipc_rtp_test" --vectors "$work/vectors.bin"
 

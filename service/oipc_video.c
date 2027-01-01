@@ -7,6 +7,7 @@
 
 #include "fpvos_sps.h"
 #include "oipc_h264_sps.h"
+#include "oipc_join.h"
 #include "video_out.h"
 
 #include <stdio.h>
@@ -35,6 +36,15 @@ struct oipc_video {
     unsigned refused;
     unsigned refused_run;
     unsigned pictures;
+
+    /* pictures in strips */
+    struct oipc_join *join; /* NULL: none came */
+    int hold;
+    int rate;
+    int told_unusable;
+    struct oipc_strips form;
+    uint64_t newest[OIPC_STRIPS_MAX];
+    struct oipc_video_strip_counts count;
 };
 
 static uint64_t mono_us(void)
@@ -48,9 +58,10 @@ static uint64_t mono_us(void)
 
 static int open_decoder(struct oipc_video *v, int width, int height)
 {
-    /* Strip submit path is not connected to oipc_rtp access units yet. */
-    v->vout = fpvos_video_open(v->codec == OIPC_RTP_H265 ? FPVOS_CODEC_HEVC : FPVOS_CODEC_H264, width, height,
-                               v->hide_gui, 0);
+    /* Always one decoder: strips come as the pictures of one stream. */
+    v->vout = v->join ? fpvos_video_open_strips(FPVOS_CODEC_HEVC, &v->form, width, height, v->hide_gui)
+                      : fpvos_video_open(v->codec == OIPC_RTP_H265 ? FPVOS_CODEC_HEVC : FPVOS_CODEC_H264, width, height,
+                                         v->hide_gui, 0);
     if (!v->vout) {
         v->state = OIPC_VIDEO_NO_DECODER;
         return -1;
@@ -62,15 +73,37 @@ static int open_decoder(struct oipc_video *v, int width, int height)
     return 0;
 }
 
+/* Not 0: it was not taken */
+static int submit(struct oipc_video *v, const uint8_t *data, size_t len, uint64_t pts)
+{
+    int rc;
+
+    v->pictures++;
+    rc = fpvos_video_submit_au(v->vout, data, len, pts);
+    if (rc == 0) {
+        v->refused_run = 0;
+        return 0;
+    }
+    v->refused++;
+    v->refused_run++;
+    if (v->refused_run >= (rc == -2 ? OIPC_VIDEO_STALLED_FULL : OIPC_VIDEO_STALLED_REFUSED)) {
+        v->state = OIPC_VIDEO_STALLED;
+    }
+    return rc;
+}
+
 static void on_access_unit(void *ctx, const uint8_t *data, size_t len, int keyframe)
 {
     struct oipc_video *v = ctx;
     int width = 0;
     int height = 0;
     int known;
-    int rc;
 
     if (!v || !data || len == 0u || v->state != OIPC_VIDEO_RUNNING) {
+        return;
+    }
+    if (v->vout && v->join) {
+        v->state = OIPC_VIDEO_SIZE_CHANGED; /* whole pictures after strips */
         return;
     }
     known = v->codec == OIPC_RTP_H265 ? fpvos_hevc_size(data, len, &width, &height)
@@ -82,6 +115,8 @@ static void on_access_unit(void *ctx, const uint8_t *data, size_t len, int keyfr
         return;
     }
     if (!v->vout) {
+        oipc_join_destroy(v->join); /* strips that came before are not what is shown */
+        v->join = NULL;
         if (!known) {
             if (!keyframe) {
                 return;
@@ -97,19 +132,115 @@ static void on_access_unit(void *ctx, const uint8_t *data, size_t len, int keyfr
         v->state = OIPC_VIDEO_SIZE_CHANGED;
         return;
     }
-    v->pictures++;
-    rc = fpvos_video_submit_au(v->vout, data, len, mono_us());
-    if (rc == 0) {
-        v->refused_run = 0;
+    if (submit(v, data, len, mono_us()) != 0 && v->state == OIPC_VIDEO_RUNNING) {
+        oipc_rtp_picture_lost(v->rtp);
+    }
+}
+
+static void unusable(struct oipc_video *v, const char *why)
+{
+    v->count.unusable++;
+    if (!v->told_unusable) {
+        fprintf(stderr, "oipc_video: a strip cannot be used: %s\n", why);
+        v->told_unusable = 1;
+    }
+}
+
+static int same_form(const struct oipc_strips *a, const struct oipc_strips *b)
+{
+    return a->count == b->count && a->rows == b->rows && memcmp(a->top, b->top, sizeof a->top) == 0;
+}
+
+/*
+ * The first picture for the decoder says how large a strip is. Returns 0 if they fit together and the decoder is open: for
+ * the coded size, as it may write the rows that the conformance window cuts off.
+ */
+static int open_for_strips(struct oipc_video *v, int known, int width, int height)
+{
+    v->form.width = width;
+    v->form.height = height;
+    if (!known || !oipc_strips_valid(&v->form)) {
+        char why[160];
+
+        (void)snprintf(why, sizeof why, "%d strips of %dx%d from %d,%d,%d,%d do not make up %d rows: all strips need the same size", v->form.count,
+                       width, height, v->form.top[0], v->form.top[1], v->form.top[2], v->form.top[3], v->form.rows);
+        unusable(v, why);
+        return -1;
+    }
+    (void)oipc_join_coded_size(v->join, &width, &height);
+    return open_decoder(v, width, height);
+}
+
+static void on_strip(void *ctx, const struct oipc_rtp_strip *s, const uint8_t *data, size_t len)
+{
+    struct oipc_video *v = ctx;
+    const uint8_t *au = NULL;
+    size_t au_len = 0;
+    int width = 0;
+    int height = 0;
+    int known;
+
+    if (v->state != OIPC_VIDEO_RUNNING) {
         return;
     }
-    v->refused++;
-    v->refused_run++;
-    if (v->refused_run >= (rc == -2 ? OIPC_VIDEO_STALLED_FULL : OIPC_VIDEO_STALLED_REFUSED)) {
-        v->state = OIPC_VIDEO_STALLED;
+    if (v->vout && (!v->join || !same_form(&v->form, &s->form))) {
+        v->state = OIPC_VIDEO_SIZE_CHANGED;
         return;
     }
-    oipc_rtp_picture_lost(v->rtp);
+    if (!v->join || v->form.count != s->form.count) {
+        oipc_join_destroy(v->join);
+        v->join = oipc_join_create(s->form.count, v->hold);
+        if (!v->join) {
+            return;
+        }
+        oipc_join_rate(v->join, v->rate);
+    }
+    if (!v->vout) {
+        v->form = s->form;
+    }
+    if (s->begins) {
+        oipc_join_reset(v->join);
+        memset(v->newest, 0, sizeof v->newest);
+    }
+    if (v->newest[s->strip] != 0u) {
+        v->count.lost += (unsigned)(s->picture - v->newest[s->strip] - 1u);
+    }
+    v->newest[s->strip] = s->picture;
+
+    switch (oipc_join_feed(v->join, s->strip, s->picture, data, len, &au, &au_len)) {
+    case OIPC_JOIN_GIVE:
+        break;
+    case OIPC_JOIN_WAIT:
+        v->count.waited++;
+        return;
+    case OIPC_JOIN_LATE:
+        v->count.late++;
+        return;
+    default:
+        unusable(v, oipc_join_why(v->join));
+        return;
+    }
+    known = fpvos_hevc_size(au, au_len, &width, &height);
+    if (known < 0) {
+        v->width = width;
+        v->height = height;
+        v->state = OIPC_VIDEO_TOO_LARGE;
+        return;
+    }
+    if (!v->vout) {
+        if (open_for_strips(v, known, width, height) != 0) {
+            oipc_join_not_taken(v->join);
+            return;
+        }
+    } else if (known && (width != v->form.width || height != v->form.height)) {
+        v->state = OIPC_VIDEO_SIZE_CHANGED;
+        return;
+    }
+    if (submit(v, au, au_len, oipc_strips_number(s->form.count, s->picture, s->strip)) != 0) {
+        oipc_join_not_taken(v->join);
+        return;
+    }
+    v->count.given++;
 }
 
 struct oipc_video *oipc_video_create(enum oipc_rtp_codec codec, int width, int height, int hide_gui,
@@ -121,6 +252,7 @@ struct oipc_video *oipc_video_create(enum oipc_rtp_codec codec, int width, int h
     }
     v->codec = codec;
     v->hide_gui = hide_gui;
+    v->rate = OIPC_JOIN_RATE;
     struct oipc_rtp_cfg cfg = {
         .codec = codec,
         .on_access_unit = on_access_unit,
@@ -128,6 +260,7 @@ struct oipc_video *oipc_video_create(enum oipc_rtp_codec codec, int width, int h
         .reorder_depth = reorder_depth,
         .damaged_run_max = OIPC_VIDEO_DAMAGED_RUN,
         .keyframe_wait_max = OIPC_VIDEO_KEYFRAME_WAIT,
+        .on_strip = on_strip,
     };
     v->rtp = oipc_rtp_create(&cfg);
     if (!v->rtp || (width > 0 && open_decoder(v, width, height) != 0)) {
@@ -143,8 +276,39 @@ void oipc_video_destroy(struct oipc_video *v)
         return;
     }
     oipc_rtp_destroy(v->rtp);
+    oipc_join_destroy(v->join);
     fpvos_video_close(v->vout);
     free(v);
+}
+
+void oipc_video_hold(struct oipc_video *v, int hold)
+{
+    if (v) {
+        v->hold = hold;
+    }
+}
+
+void oipc_video_rate(struct oipc_video *v, int pictures_per_second)
+{
+    if (v) {
+        v->rate = pictures_per_second;
+    }
+}
+
+int oipc_video_strips(const struct oipc_video *v, struct oipc_strips *form)
+{
+    if (!v || !v->vout || !v->join) {
+        return 0;
+    }
+    *form = v->form;
+    return 1;
+}
+
+struct oipc_video_strip_counts oipc_video_strip_counts(const struct oipc_video *v)
+{
+    const struct oipc_video_strip_counts none = {0, 0, 0, 0, 0};
+
+    return v ? v->count : none;
 }
 
 struct fpvos_video_out *oipc_video_decoder(struct oipc_video *v) { return v ? v->vout : NULL; }

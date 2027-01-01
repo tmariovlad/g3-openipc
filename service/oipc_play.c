@@ -5,11 +5,15 @@
  * It starts the oipc_view beside it, sends the film to its port on loopback as an air unit would (RTP, RFC 6184 and
  * RFC 7798), and stops it afterwards. The film is a bare H.264 or H.265 stream (Annex B) without B-frames: pictures are
  * sent, and shown, in the order of the file.
+ *
+ * With -s the film's pictures are the strips of larger ones (docs/strips.md): strip 0, 1, ... of the first, then of the next.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 
+#include "fpvos_sps.h"
+#include "oipc_strip_ext.h"
 #include "oipc_stream.h"
 
 #include <arpa/inet.h>
@@ -32,6 +36,7 @@
 #define PLAY_PORT 5600
 #define PLAY_PAYLOAD 1400u /* bytes after the RTP header */
 #define PLAY_RTP_HDR 12u
+#define PLAY_HDR_MAX (PLAY_RTP_HDR + OIPC_STRIP_EXT_SIZE)
 #define PLAY_MAX_FILE (256L << 20)
 #define PLAY_REFUSED_MS 3000 /* oipc_view needs a moment until it listens */
 #define PLAY_NS 1000000000LL
@@ -54,6 +59,9 @@ struct stream {
     int fd;
     uint16_t seq;
     uint32_t stamp;
+    size_t hdr;  /* bytes before the payload */
+    size_t room; /* and of the payload: a packet with the extension is not longer than one without */
+    struct oipc_strip_ext strip; /* of the next packet; count 0: whole pictures */
     unsigned long long packets;
 };
 
@@ -190,18 +198,19 @@ static int parse_film(struct film *f)
 
 /* ---- RTP ---- */
 
-static size_t nal_packets(size_t len, size_t hdr)
+static size_t nal_packets(size_t len, size_t hdr, size_t room)
 {
-    return len <= PLAY_PAYLOAD ? 1u : (len - hdr + PLAY_PAYLOAD - hdr - 2u) / (PLAY_PAYLOAD - hdr - 1u);
+    return len <= room ? 1u : (len - hdr + room - hdr - 2u) / (room - hdr - 1u);
 }
 
-/* 0: taken; 1: nobody listens; -1: another error */
-static int put(struct stream *s, uint8_t *pkt, size_t len, int marker)
+/* `last`: of its picture. 0: taken; 1: nobody listens; -1: another error */
+static int put(struct stream *s, uint8_t *pkt, size_t len, int last)
 {
     int err = 0;
     socklen_t err_len = sizeof err;
+    const int marker = last && s->strip.strip + 1 >= s->strip.count;
 
-    pkt[0] = 0x80;
+    pkt[0] = s->strip.count != 0 ? 0x90 : 0x80;
     pkt[1] = (uint8_t)((marker ? 0x80u : 0u) | 96u);
     pkt[2] = (uint8_t)(s->seq >> 8);
     pkt[3] = (uint8_t)s->seq;
@@ -210,8 +219,13 @@ static int put(struct stream *s, uint8_t *pkt, size_t len, int marker)
     pkt[6] = (uint8_t)(s->stamp >> 8);
     pkt[7] = (uint8_t)s->stamp;
     memcpy(pkt + 8, "play", 4); /* SSRC */
+    if (s->strip.count != 0) {
+        s->strip.last = last;
+        oipc_strip_ext_write(pkt + PLAY_RTP_HDR, &s->strip);
+        s->strip.packet++;
+    }
     s->seq++;
-    if (send(s->fd, pkt, PLAY_RTP_HDR + len, 0) < 0) {
+    if (send(s->fd, pkt, s->hdr + len, 0) < 0) {
         err = errno;
     } else {
         /* on loopback the refusal is there at once */
@@ -233,11 +247,11 @@ static int put_nal(struct stream *s, const struct film *f, const struct nal *n, 
 {
     const uint8_t *nal = f->data + n->at;
     const size_t hdr = f->codec == OIPC_RTP_H265 ? 2u : 1u;
-    const size_t part = PLAY_PAYLOAD - hdr - 1u;
-    uint8_t pkt[PLAY_RTP_HDR + PLAY_PAYLOAD];
-    uint8_t *pay = pkt + PLAY_RTP_HDR;
+    const size_t part = s->room - hdr - 1u;
+    uint8_t pkt[PLAY_HDR_MAX + PLAY_PAYLOAD];
+    uint8_t *pay = pkt + s->hdr;
 
-    if (n->len <= PLAY_PAYLOAD) {
+    if (n->len <= s->room) {
         memcpy(pay, nal, n->len);
         sleep_until(*due);
         *due += gap;
@@ -276,7 +290,7 @@ static int put_picture(struct stream *s, const struct film *f, size_t i, int64_t
     size_t end = i;
 
     do {
-        packets += nal_packets(f->nal[end].len, hdr);
+        packets += nal_packets(f->nal[end].len, hdr, s->room);
     } while (!f->nal[end++].ends_picture);
     *next = end;
     for (; i < end && !g_stop; i++) {
@@ -413,11 +427,12 @@ static void stop_view(pid_t pid)
 static int usage(void)
 {
     fprintf(stderr,
-            "Usage: oipc_play [-r pictures per second] [-l times] [-p port] [-n] [-f] FILM\n"
+            "Usage: oipc_play [-r pictures per second] [-l times] [-p port] [-s rows] [-n] [-f] FILM\n"
             "  FILM  a bare H.264 or H.265 stream without B-frames, at most 1920x1088\n"
-            "  -r    default 60\n"
+            "  -r    default 60, at most 400\n"
             "  -l    how many times, default 3; 0: until it is stopped\n"
             "  -p    default %d\n"
+            "  -s    the film's pictures are strips of larger ones: the row at which each begins, as 0,224,448,672\n"
             "  -n    only send: oipc_view runs already\n"
             "  -f    start even if another program has the video decoder open\n",
             PLAY_PORT);
@@ -432,6 +447,86 @@ static int number(const char *s, double min, double max, double *out)
     return end != s && *end == '\0' && *out >= min && *out <= max;
 }
 
+/* One decoder takes them all, so every strip must have the first one's size. */
+static int same_sizes(const struct film *f, int strips, int width, int height)
+{
+    size_t small = 0;
+
+    for (size_t i = 0; i < f->nals; i++) {
+        const struct nal *n = &f->nal[i];
+        int w = width;
+        int h = height;
+
+        /* with its start code, which is in front of it in the file */
+        if ((f->data[n->at] >> 1 & 0x3f) == 33 && fpvos_hevc_size(f->data + n->at - 3, n->len + 3u, &w, &h) != 0 && (w != width || h != height)) {
+            fprintf(stderr, "oipc_play: strip %d is %dx%d, strip 0 %dx%d: all strips need the same size\n", (int)(small % (size_t)strips), w, h,
+                    width, height);
+            return 0;
+        }
+        small += n->ends_picture != 0;
+    }
+    return 1;
+}
+
+/* The strips that `-s` names, as the film's own size completes them. 0: they make up a picture */
+static int read_strips(const char *tops, const struct film *f, struct oipc_strip_ext *e, int *width, int *height)
+{
+    struct oipc_strips s;
+
+    memset(&s, 0, sizeof s);
+    for (const char *p = tops;; p++) {
+        char *end = NULL;
+        const long row = strtol(p, &end, 10);
+
+        if (end == p || row < 0 || row > 4096 || s.count == OIPC_STRIPS_MAX || (*end != ',' && *end != '\0')) {
+            return -1;
+        }
+        s.top[s.count++] = (int)row;
+        p = end;
+        if (*p == '\0') {
+            break;
+        }
+    }
+    if (s.count < 2 || f->codec != OIPC_RTP_H265 || fpvos_hevc_size(f->data, f->len, &s.width, &s.height) != 1) {
+        return -1;
+    }
+    s.rows = s.top[s.count - 1] + s.height;
+    if (!oipc_strips_valid(&s)) {
+        return -1;
+    }
+    memset(e, 0, sizeof *e);
+    e->count = s.count;
+    e->rows = s.rows;
+    memcpy(e->top, s.top, sizeof e->top);
+    *width = s.width;
+    *height = s.height;
+    return 0;
+}
+
+/* oipc_view cannot see how many pictures a second come, and needs it for the level of the stream that it makes of the strips. */
+static void tell_rate(double pictures)
+{
+    char s[16];
+
+    (void)snprintf(s, sizeof s, "%d", (int)pictures + (pictures > (int)pictures));
+    (void)setenv("OIPC_VIEW_RATE", s, 0);
+}
+
+/* Leaves off the strips of a last picture that is not whole. */
+static void whole_pictures(struct film *f, int strips)
+{
+    size_t small = 0;
+    size_t left;
+
+    for (size_t i = 0; i < f->nals; i++) {
+        small += f->nal[i].ends_picture != 0;
+    }
+    for (left = small % (size_t)strips; left != 0u && f->nals != 0u;) {
+        f->nals--;
+        left -= f->nals == 0u || f->nal[f->nals - 1u].ends_picture;
+    }
+}
+
 /* 0: played to its end or stopped by a signal */
 static int play(struct stream *s, const struct film *f, double rate, long times, pid_t view)
 {
@@ -439,7 +534,9 @@ static int play(struct stream *s, const struct film *f, double rate, long times,
     const int64_t began = mono_ns();
     int64_t due = began;
     int64_t refused_since = 0;
+    const unsigned strips = s->strip.count != 0 ? (unsigned)s->strip.count : 1u;
     unsigned long long pictures = 0;
+    unsigned long long number = 0; /* goes on at a whole picture when the film begins again */
     size_t i = 0;
     int rc = 0;
 
@@ -452,7 +549,10 @@ static int play(struct stream *s, const struct film *f, double rate, long times,
                     WIFSIGNALED(status) ? "signal" : "code", WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status), pictures);
             return -1;
         }
-        s->stamp = (uint32_t)(uint64_t)((double)pictures * 90000.0 / rate + 0.5);
+        s->stamp = (uint32_t)(uint64_t)((double)(number - number % strips) * 90000.0 / rate + 0.5);
+        s->strip.strip = (int)(number % strips);
+        s->strip.picture = (uint16_t)(number / strips);
+        s->strip.packet = 0;
         sent = put_picture(s, f, i, due, period, &i);
         if (sent < 0) {
             rc = 1;
@@ -466,11 +566,13 @@ static int play(struct stream *s, const struct film *f, double rate, long times,
                 rc = 1;
             }
             i = 0;
+            number += strips - number % strips;
             due = now + PLAY_NS / 20;
             sleep_until(due);
         } else if (!g_stop) {
             refused_since = 0;
             pictures++;
+            number++;
             due += period;
             if (i == f->nals) {
                 i = 0;
@@ -496,17 +598,19 @@ int main(int argc, char **argv)
     double times = 3.0;
     int only_send = 0;
     int force = 0;
+    const char *tops = NULL;
     pid_t view = 0;
     int opt;
     int rc;
 
-    while ((opt = getopt(argc, argv, "p:r:l:nfh")) != -1) {
+    while ((opt = getopt(argc, argv, "p:r:l:s:nfh")) != -1) {
         int ok = 1;
 
         switch (opt) {
         case 'p': ok = number(optarg, 1, 65535, &port); break;
-        case 'r': ok = number(optarg, 1, 240, &rate); break;
+        case 'r': ok = number(optarg, 1, 400, &rate); break;
         case 'l': ok = number(optarg, 0, 1e6, &times); break;
+        case 's': tops = optarg; break;
         case 'n': only_send = 1; break;
         case 'f': force = 1; break;
         default: ok = 0; break;
@@ -526,6 +630,26 @@ int main(int argc, char **argv)
     if (parse_film(&film) != 0) {
         fprintf(stderr, "oipc_play: no H.264 or H.265 stream in %s (a bare one is needed, not .mp4 or .mkv)\n", argv[optind]);
         return 2;
+    }
+
+    memset(&s, 0, sizeof s);
+    s.hdr = PLAY_RTP_HDR;
+    s.room = PLAY_PAYLOAD;
+    if (tops != NULL) {
+        int width = 0;
+        int height = 0;
+
+        if (read_strips(tops, &film, &s.strip, &width, &height) != 0) {
+            fprintf(stderr, "oipc_play: the strips of %s do not make up a picture with -s %s\n", argv[optind], tops);
+            return 2;
+        }
+        if (!same_sizes(&film, s.strip.count, width, height)) {
+            return 2;
+        }
+        tell_rate(rate / s.strip.count);
+        whole_pictures(&film, s.strip.count);
+        s.hdr = PLAY_HDR_MAX;
+        s.room = PLAY_PAYLOAD - OIPC_STRIP_EXT_SIZE;
     }
 
     memset(&to, 0, sizeof to);
@@ -550,7 +674,6 @@ int main(int argc, char **argv)
     (void)sigaction(SIGHUP, &act, NULL);
     (void)signal(SIGPIPE, SIG_IGN); /* the shell went away: go on to the end and stop oipc_view */
 
-    memset(&s, 0, sizeof s);
     s.fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (s.fd < 0 || connect(s.fd, (struct sockaddr *)&to, sizeof to) != 0) {
         fprintf(stderr, "oipc_play: socket: %s\n", strerror(errno));

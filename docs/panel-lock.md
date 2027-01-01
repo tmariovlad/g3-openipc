@@ -54,8 +54,10 @@ holds here too, and its film has to play well with both settings off first. The 
    Album afterwards: that is what fails if the timing stayed.
 4. **90 pictures a second**, with a film made with `r=90`, and `-r 90`.
 5. **The camera**, with the setting `panel_lock` on. Look for how often it goes dark: see "set N times" below.
-6. **Strips**, if the air unit sends them: first `strip_form` `joined`, then `direct`, each without and then with `panel_lock`.
-   With `oipc_play` the second setting is `OIPC_VIEW_STRIPS_DIRECT=1`.
+6. **Strips**, with the film of [picture-test.md](picture-test.md), "A film of pictures in strips", which has to play well first as its joined
+   file without `-s`: `$B/oipc_play -l 6 -s 0,224,448,672 -r 360 strips.h265`. First as it is, then with `OIPC_VIEW_PANEL_LOCK=1`, then with
+   `OIPC_VIEW_STRIPS_DIRECT=1`, then with both in front.
+7. **Strips from the air unit** ([strips.md](strips.md)), if it sends them, with the settings in the same order.
 
 ## What the log says
 
@@ -90,7 +92,7 @@ With `direct` the second line has `pictures=0`: no picture is handed over, and t
 | `panel: it cannot be set, not locked any more` | The driver refuses: the panel has its own timing, the picture goes on |
 | `strips: no time to write one between two refreshes` | The 2D unit is too slow for `direct`: see `copy_ms`. Joined goes on by itself |
 | `strips: the 2D engine fails` | It copies nothing, so nothing is shown: strips are not possible at all |
-| `strips: the 2D engine does not write into the picture on the panel` | The answer to step 6: `direct` is not possible, joined goes on by itself |
+| `strips: the 2D engine does not write into the picture on the panel` | The answer to steps 6 and 7: `direct` is not possible, joined goes on by itself |
 
 **Stop, and run the command "by hand"**, if one of these appears:
 

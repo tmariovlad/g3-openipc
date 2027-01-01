@@ -326,6 +326,18 @@ static struct {
     pthread_t thread;
 } D = { .mu = PTHREAD_MUTEX_INITIALIZER };
 
+/* A program that is not a test of its own has the rows that the panel reads, every 16th, written to the file OIPC_FAKE_ROWS */
+static FILE *rows_file;
+static void rows_open(void)
+{
+    const char *path = getenv("OIPC_FAKE_ROWS");
+
+    if (path && !rows_file) {
+        rows_file = fopen(path, "wb");
+        fake_conf.scan_rows = 16;
+    }
+}
+
 /* One refresh: the newest picture that was handed over in time is taken, the others go back; then it is read from top to
  * bottom */
 static void refresh(double at, double row_us)
@@ -380,6 +392,11 @@ static void refresh(double at, double row_us)
                 before_late = looked_late;
             }
         }
+        if (rows_file) {
+            const struct { uint32_t refresh, row, number, from; double t; } r = { k, (uint32_t)y, stamp[0], stamp[1], at + (BLANK + y) * row_us };
+
+            (void)fwrite(&r, sizeof r, 1, rows_file);
+        }
         if (fake_on_row) {
             fake_on_row(k, y, stamp[0], (int)stamp[1], at + (BLANK + y) * row_us);
         }
@@ -412,6 +429,7 @@ static int fake_reg_pop(void *disp, int8_t plane, pop_fn cb, void *user)
     D.pop = cb;
     D.user = user;
     D.stop = 0;
+    rows_open();
     if (!D.running && pthread_create(&D.thread, NULL, scan_thread, NULL) == 0) {
         D.running = 1;
     }
@@ -461,6 +479,9 @@ static int fake_release(void *disp, int8_t plane)
     if (D.running) {
         D.stop = 1;
         pthread_join(D.thread, NULL);
+        if (rows_file) {
+            (void)fflush(rows_file);
+        }
         D.running = 0;
     }
     D.shown = NULL;

@@ -432,6 +432,11 @@ void *__wrap_dlopen(const char *name, int flags)
 
 char *__wrap_dlerror(void) { return __real_dlerror(); }
 
+/* A 2D unit that only says that it has copied */
+static int fake_2d_draw(void *inst, void *param) { (void)inst; (void)param; return 0; }
+static int fake_2d_open(void *zero, void **dev) { *dev = zero; return 0; }
+static int fake_2d_create(void *dev, const uint8_t *cfg, void **inst) { (void)cfg; *inst = dev; return 0; }
+
 void *__wrap_dlsym(void *handle, const char *name)
 {
     if (hal_handle(handle)) {
@@ -459,9 +464,11 @@ void *__wrap_dlsym(void *handle, const char *name)
         if (strcmp(name, "duss_hal_detach_disp") == 0) return (void *)(intptr_t)fake_detach_disp;
         if (strcmp(name, "duss_hal_vdec_decstrm") == 0) return (void *)(intptr_t)fake_decstrm;
         if (strcmp(name, "duss_hal_display_wait_sync_signal") == 0) return NULL;
-        if (strcmp(name, "duss_hal_2d_draw") == 0) return NULL;
-        if (strcmp(name, "duss_hal_2d_device_open") == 0) return NULL;
-        if (strcmp(name, "duss_hal_2d_create_instance") == 0) return NULL;
+        if (getenv("OIPC_FAKE_2D") != NULL) { /* else there is none */
+            if (strcmp(name, "duss_hal_2d_draw") == 0) return (void *)(intptr_t)fake_2d_draw;
+            if (strcmp(name, "duss_hal_2d_device_open") == 0) return (void *)(intptr_t)fake_2d_open;
+            if (strcmp(name, "duss_hal_2d_create_instance") == 0) return (void *)(intptr_t)fake_2d_create;
+        }
         return NULL;
     }
     return __real_dlsym(handle, name);

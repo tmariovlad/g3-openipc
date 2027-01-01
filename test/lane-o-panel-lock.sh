@@ -11,7 +11,7 @@ trap 'rm -rf "$work"' EXIT
 
 cc -std=c11 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -DOIPC_VIEW_TEST -Iinclude -Itest \
-  service/oipc_rtp.c service/oipc_video.c service/oipc_view.c service/video_out.c service/panel_out.c \
+  service/oipc_{rtp,join,video,view}.c service/{video_out,panel_out}.c \
   service/fpvos_enlarge.c test/oipc_panel_fake.c test/oipc_slow_clock.c test/oipc_panel_lock_test.c \
   -o "$work/test" \
   -Wl,--wrap=dlopen -Wl,--wrap=dlsym -Wl,--wrap=dlerror -Wl,--wrap=clock_gettime -Wl,--wrap=clock_nanosleep \

@@ -25,8 +25,8 @@ bash tools/check_build.sh ELF...      # size budget (3 MiB) and allowed NEEDED o
 
 - `host-tests.sh` picks up any new `test/lane-*.sh` by itself. It also compiles every `build.bins` program with only
   the flags and include directories `mod.json` declares, so a new source file must be added there too.
-- The full run takes some 15 minutes. The slow lanes are `lane-o-panel-lock.sh` and `lane-o-panel-strips.sh` (3 to 4 minutes each, mostly
-  waiting; cases can be named as arguments), `lane-o-rx.sh` (under 2 minutes), `lane-o-onb-port.sh`,
+- The full run takes some 15 minutes. The slow lanes are `lane-o-panel-lock.sh`, `lane-o-panel-strips.sh` and `lane-o-panel-film.sh` (2 to 4 minutes each, mostly
+  waiting; the first two take cases as arguments), `lane-o-rx.sh` (under 2 minutes), `lane-o-onb-port.sh`,
   `lane-o-onb-wfb.sh`, `lane-o-probe.sh` and `lane-o-vectors.sh` (each about a minute or less); the others take seconds.
 - There is no separate linter: project sources compile with `-Wall -Wextra -Werror`.
 - Tests need Linux (ELF, `/proc`, `prctl`, GNU `ld --wrap`). On Windows use WSL and a checkout with LF line endings
@@ -63,6 +63,10 @@ oipc_onboard  (service/onboard/)    --+    wrxfwd_t     decrypt,    RTP         
   libsodium. `lane-o-rx.sh` compares its output with the real `wfb_rx`.
 - **`oipc_view`** goes `oipc_rtp` (RTP to Annex-B) -> `oipc_video` -> `video_out`, which `dlopen`s the DJI vendor
   libraries at run time. Host tests replace them through `test/oipc_video_hal_fake.c`, so the vendor ABI is untested.
+  Pictures that come in strips (RTP header extension of `include/oipc_strip_ext.h`) go `oipc_rtp` -> `oipc_join`, which rewrites the
+  headers of up to four H.265 streams into one for one decoder; strip k of picture n has the number count * n + k (`include/oipc_strips.h`),
+  which is its pts. The joined VPS and SPS state the level of all strips together (`oipc_join_rate()`).
+  `oipc_rx -E` hands packets on as they arrive, for strips; it is off and `oipc_session` does not set it.
 - **The panel's timing** (`service/panel_out.c`, setting `panel_lock`, off by default): `video_out.c` measures the camera's rate
   (`include/oipc_cadence.h`) and has the panel refresh with it (`include/fpvos_panel.h`). Before the first change it starts
   `oipc_view panel-guard`, which puts DJI's timing back however the viewer ends. Never change the timing without it, and never
@@ -72,7 +76,7 @@ oipc_onboard  (service/onboard/)    --+    wrxfwd_t     decrypt,    RTP         
   written into the picture on the panel while it reads other rows (`include/oipc_beam.h`). Nothing may assume four strips or that
   neighbours share equally many rows. `fpvos_video_submit_strip()` is fpvOS's older way with a decoder for each strip, which
   has stopped goggles: do not use it.
-- **`oipc_play`** is started by hand only: it plays a film from a file through `oipc_view`, without key or radio.
+- **`oipc_play`** is started by hand only: it plays a film from a file through `oipc_view`, without key or radio; `-s` a film of strips.
 - **`service/onboard/`** is an OFDM receiver for 10 and 20 MHz, copied from Tinkerglass-Mod-Falcon. Its capture code has safety
   guards (armed check, locks, temperature watchdog, a guardian process that restores the stock radio), decided in
   `radio_guard.c` and tested by `lane-o-onb-guard.sh`. Do not remove or bypass them. The radio is restored by the
@@ -122,6 +126,8 @@ mode behind `tools/run_wfb_tx_guard.sh`, and `tools/make_ofdm_vectors.py` turns 
   make one with ffmpeg, what has to be off, what each message means.
 - [docs/panel-lock.md](docs/panel-lock.md): first run of the locked panel and of strips (quarters) written into the shown picture:
   order of steps, what each count in the log means, when to stop, how DJI's timing is put back by hand (`panel-guard`).
+- [docs/strips.md](docs/strips.md): pictures in strips (quarters, slices, low latency): what the air unit has to send (rows, encoder
+  settings, RTP header extension, marker bit; the extension is frozen, other receivers rely on it), and what the receiver does with a loss. `tools/make_strip_film.py` makes a test film.
 - [docs/usb-probe.md](docs/usb-probe.md): `tools/usb_probe.sh`, which checks on the goggles whether the USB-C port can
   be a host (OTG) for the RTL8812EU adapter.
 - [docs/onboard-radio.md](docs/onboard-radio.md): what an OpenIPC air unit transmits and what the onboard decoder

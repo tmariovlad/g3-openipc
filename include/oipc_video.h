@@ -3,6 +3,7 @@
 #define OIPC_VIDEO_H
 
 #include "oipc_rtp.h"
+#include "oipc_strips.h"
 #include "video_out.h"
 
 #ifdef __cplusplus
@@ -30,8 +31,11 @@ enum oipc_video_state {
  * second time in one process: when the size changes or the decoder stops taking
  * pictures, the state says so and the caller has to end.
  *
- * Strip mode is not wired through this glue: it never calls
- * fpvos_video_submit_strip(), and always opens video_out in whole-picture mode.
+ * Pictures that come in strips (docs/strips.md) are joined to one stream (oipc_join.h) for the same single decoder, which is
+ * opened with the coded size of a strip: that can be more rows than the strip has (oipc_join_coded_size()). Each goes to fpvos_video_submit_au() with its number (oipc_strips.h) as pts_us, which
+ * video_out gives back with the decoded picture; oipc_video_strips() says where it belongs. Until video_out puts them in
+ * their place, it shows them one after the other, as small pictures. fpvos_video_submit_strip(), which opens a decoder for
+ * each strip, is not used.
  *
  * Not verified in this repository (no NDK or goggles in host tests):
  * Android/NDK packaging build; real libduml_hal / libduml_vcodec ABI (struct
@@ -39,9 +43,28 @@ enum oipc_video_state {
  * engine draw, strip decoders, panel scan-out and lead timing. lane-o-video.sh
  * exercises submit_au -> fake duss_hal_vdec_decstrm stream bytes only.
  */
+/* How many strips of pictures came, and what became of them */
+struct oipc_video_strip_counts {
+    unsigned given;    /* to the decoder */
+    unsigned lost;     /* never came whole */
+    unsigned late;     /* came behind what the decoder already had of the same strip */
+    unsigned waited;   /* could not be used before the strip's next keyframe */
+    unsigned unusable; /* damaged, or coded in a way that cannot be joined */
+};
+
 struct oipc_video *oipc_video_create(enum oipc_rtp_codec codec, int width, int height, int hide_gui,
                                    unsigned reorder_depth);
 void oipc_video_destroy(struct oipc_video *v);
+
+/* After a lost strip: 0 (the default) goes on from the strip's last picture, 1 stands still until its next keyframe. */
+void oipc_video_hold(struct oipc_video *v, int hold);
+
+/* See oipc_join_rate(); without it, OIPC_JOIN_RATE. Before the first strip, as oipc_video_hold(). */
+void oipc_video_rate(struct oipc_video *v, int pictures_per_second);
+
+/* 1: the decoder is open for pictures in strips, as `form` says. 0: whole pictures, or no decoder yet */
+int oipc_video_strips(const struct oipc_video *v, struct oipc_strips *form);
+struct oipc_video_strip_counts oipc_video_strip_counts(const struct oipc_video *v);
 
 /* NULL until the decoder is open. */
 struct fpvos_video_out *oipc_video_decoder(struct oipc_video *v);

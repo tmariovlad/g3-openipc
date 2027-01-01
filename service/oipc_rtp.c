@@ -2,10 +2,11 @@
 /*
  * RTP depacketiser for H.264 (RFC 6184) and H.265 (RFC 7798): in-order RTP
  * after a small reorder window, frame assembly by timestamp and marker bit,
- * Annex-B access units for the hardware decoder.
+ * Annex-B access units for the hardware decoder. Pictures that come in strips have an assembly of their own, at the end.
  */
 #include "oipc_rtp.h"
 #include "oipc_fuzz.h"
+#include "oipc_strip_ext.h"
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -27,9 +28,35 @@ static const uint8_t oipc_annexb[OIPC_ANNEXB_LEN] = {0, 0, 0, 1};
 #define RTP_HIT(F) ((void)0)
 #endif
 
+/* Packets kept for the strips: a few pictures, a keyframe's strip among them. A power of two */
+#define OIPC_RTP_STRIP_WINDOW 512u
+/* A strip so many pictures behind is no late one: the sender began to count anew. */
+#define OIPC_RTP_STRIP_LATE 32
+
 struct oipc_rtp_pkt {
     uint8_t data[OIPC_RTP_MAX_PKT];
     size_t len;
+};
+
+struct strip_pkt {
+    int used;
+    uint64_t seq;     /* not wrapped */
+    uint64_t picture; /* the same */
+    struct oipc_strip_ext ext;
+    size_t pay_off;
+    size_t pay_len;
+    uint8_t data[OIPC_RTP_MAX_PKT];
+};
+
+struct strip_rx {
+    struct strip_pkt *pkt; /* OIPC_RTP_STRIP_WINDOW, by sequence number; NULL until strips come */
+    int have_seq;
+    int begins;
+    uint64_t seq;          /* the newest */
+    uint64_t picture;
+    uint64_t done[OIPC_STRIPS_MAX]; /* the newest picture of each strip that came out */
+    struct oipc_rtp_pkt stray; /* much too old; len 0: none */
+    struct oipc_rtp *work; /* puts a strip's packets together; a second one, so that whole pictures have theirs for themselves */
 };
 
 struct oipc_rtp {
@@ -81,6 +108,9 @@ struct oipc_rtp {
     int restart_probe_valid;
     uint16_t restart_probe_seq;
     struct oipc_rtp_pkt restart_probe_pkt;
+
+    void (*on_strip)(void *, const struct oipc_rtp_strip *, const uint8_t *, size_t);
+    struct strip_rx strips;
 };
 
 static uint16_t seq_after(uint16_t s) { return (uint16_t)(s + 1u); }
@@ -979,6 +1009,166 @@ static int reorder_take_or_process(struct oipc_rtp *r, const uint8_t *pkt, size_
     return 0;
 }
 
+/* ---- pictures in strips ---- */
+
+/* Forgets all packets. Picture numbers go on above those before, which whoever shows them may still compare with. */
+static void strips_begin(struct oipc_rtp *r)
+{
+    struct strip_rx *s = &r->strips;
+
+    for (unsigned i = 0; s->pkt != NULL && i < OIPC_RTP_STRIP_WINDOW; i++) {
+        if (s->pkt[i].used) {
+            s->pkt[i].used = 0;
+        }
+    }
+    s->have_seq = 0;
+    s->stray.len = 0;
+    s->begins = 1;
+}
+
+static struct strip_pkt *strips_at(struct strip_rx *s, uint64_t seq)
+{
+    struct strip_pkt *p = &s->pkt[seq % OIPC_RTP_STRIP_WINDOW];
+
+    return p->used && p->seq == seq ? p : NULL;
+}
+
+/* The strip that this packet belongs to, if all of it is there: its first packet, and how many there are in *count */
+static struct strip_pkt *strips_whole(struct strip_rx *s, const struct strip_pkt *any, unsigned *count)
+{
+    const uint64_t first = any->seq - any->ext.packet;
+
+    for (unsigned i = 0; i < OIPC_RTP_STRIP_WINDOW; i++) {
+        const struct strip_pkt *p = strips_at(s, first + i);
+
+        if (p == NULL || p->picture != any->picture || p->ext.strip != any->ext.strip || p->ext.packet != i) {
+            return NULL;
+        }
+        if (p->ext.last) {
+            *count = i + 1u;
+            return i >= any->ext.packet ? strips_at(s, first) : NULL;
+        }
+    }
+    return NULL;
+}
+
+static void strips_emit(struct oipc_rtp *r, const struct strip_pkt *first, unsigned count)
+{
+    struct strip_rx *s = &r->strips;
+    struct oipc_rtp *w = s->work;
+    struct oipc_rtp_strip out;
+
+    s->done[first->ext.strip] = first->picture;
+    clear_frame(w);
+    for (unsigned i = 0; i < count; i++) {
+        const struct strip_pkt *p = &s->pkt[(first->seq + i) % OIPC_RTP_STRIP_WINDOW];
+        int key = 0;
+
+        if (depayload_h265(w, p->data + p->pay_off, p->pay_len, &key) != 0) {
+            RTP_HIT(emit_damaged);
+            return;
+        }
+    }
+    if (w->fu_active || w->au_len == 0u) {
+        RTP_HIT(emit_damaged);
+        return;
+    }
+    memset(&out, 0, sizeof out);
+    out.picture = first->picture;
+    out.strip = first->ext.strip;
+    out.begins = s->begins;
+    out.form.count = first->ext.count;
+    out.form.rows = first->ext.rows;
+    memcpy(out.form.top, first->ext.top, sizeof out.form.top);
+    s->begins = 0;
+    RTP_HIT(emit_au);
+    r->on_strip(r->on_ctx, &out, w->au, w->au_len);
+}
+
+static int strips_open(struct oipc_rtp *r)
+{
+    struct strip_rx *s = &r->strips;
+
+    if (s->pkt == NULL) {
+        s->pkt = calloc(OIPC_RTP_STRIP_WINDOW, sizeof *s->pkt);
+    }
+    if (s->work == NULL) {
+        s->work = calloc(1, sizeof *s->work);
+        if (s->work != NULL) {
+            s->work->codec = OIPC_RTP_H265;
+        }
+    }
+    return s->pkt != NULL && s->work != NULL ? 0 : -1;
+}
+
+static int strips_input(struct oipc_rtp *r, const uint8_t *pkt, size_t len, const struct oipc_strip_ext *ext)
+{
+    struct strip_rx *s = &r->strips;
+    const uint16_t seq16 = rtp_seq(pkt);
+    struct strip_pkt *p;
+    struct strip_pkt *first;
+    unsigned count = 0;
+    int ahead;
+    int newer;
+    uint64_t seq;
+    uint64_t picture;
+
+    if (r->on_strip == NULL || r->codec != OIPC_RTP_H265 || strips_open(r) != 0) {
+        return 0;
+    }
+    if (!s->have_seq) {
+        /* Multiples of 65536 keep the low bits; the first number is above all before, and never 0. */
+        s->seq = (s->seq / 65536u + 2u) * 65536u + seq16;
+        s->picture = (s->picture / 65536u + 2u) * 65536u + ext->picture;
+        memset(s->done, 0, sizeof s->done);
+        s->have_seq = 1;
+    }
+    ahead = (int16_t)(uint16_t)(seq16 - (uint16_t)s->seq);
+    newer = (int16_t)(uint16_t)(ext->picture - (uint16_t)s->picture);
+    if (ahead <= -(int)OIPC_RTP_STRIP_WINDOW || newer < -OIPC_RTP_STRIP_LATE) {
+        /* Much too old. Two such in a row are another beginning, with the first of them. */
+        struct oipc_rtp_pkt before;
+        struct oipc_strip_ext before_ext;
+
+        if (s->stray.len == 0u || seq16 != seq_after(rtp_seq(s->stray.data))) {
+            memcpy(s->stray.data, pkt, len);
+            s->stray.len = len;
+            RTP_HIT(restart_probe);
+            return 0;
+        }
+        RTP_HIT(restart_resync);
+        before = s->stray;
+        strips_begin(r);
+        if (oipc_strip_ext_read(before.data, before.len, &before_ext) > 0) {
+            (void)strips_input(r, before.data, before.len, &before_ext);
+        }
+        if (s->have_seq && (int16_t)(uint16_t)(ext->picture - (uint16_t)s->picture) < -OIPC_RTP_STRIP_LATE) {
+            return 0; /* the two do not belong together */
+        }
+        return strips_input(r, pkt, len, ext);
+    }
+    s->stray.len = 0;
+    seq = s->seq + (uint64_t)(int64_t)ahead;
+    picture = s->picture + (uint64_t)(int64_t)newer;
+    s->seq = ahead > 0 ? seq : s->seq;
+    s->picture = newer > 0 ? picture : s->picture;
+    if (picture <= s->done[ext->strip] || strips_at(s, seq) != NULL) {
+        return 0; /* came already, or too late */
+    }
+    p = &s->pkt[seq % OIPC_RTP_STRIP_WINDOW];
+    p->used = 1;
+    p->seq = seq;
+    p->picture = picture;
+    p->ext = *ext;
+    memcpy(p->data, pkt, len);
+    p->pay_off = rtp_payload_off(pkt, len, &p->pay_len);
+    first = strips_whole(s, p, &count);
+    if (first != NULL) {
+        strips_emit(r, first, count);
+    }
+    return 0;
+}
+
 struct oipc_rtp *oipc_rtp_create(const struct oipc_rtp_cfg *cfg)
 {
     if (!cfg || !cfg->on_access_unit) {
@@ -999,6 +1189,8 @@ struct oipc_rtp *oipc_rtp_create(const struct oipc_rtp_cfg *cfg)
     r->codec = cfg->codec;
     r->on_access_unit = cfg->on_access_unit;
     r->on_ctx = cfg->on_ctx;
+    r->on_strip = cfg->on_strip;
+    r->strips.begins = 1;
     r->reorder_depth = depth;
     r->damaged_run_max = cfg->damaged_run_max;
     r->keyframe_wait_max = cfg->keyframe_wait_max;
@@ -1017,6 +1209,8 @@ void oipc_rtp_destroy(struct oipc_rtp *rtp)
     if (!rtp) {
         return;
     }
+    oipc_rtp_destroy(rtp->strips.work);
+    free(rtp->strips.pkt);
     free(rtp->au);
     free(rtp->reorder);
     free(rtp);
@@ -1046,6 +1240,7 @@ void oipc_rtp_reset(struct oipc_rtp *rtp)
     rtp->pending_gap = 0;
     rtp->ts_span_gap = 0;
     restart_probe_clear(rtp);
+    strips_begin(rtp);
 }
 
 static void reorder_flush(struct oipc_rtp *r)
@@ -1106,6 +1301,19 @@ int oipc_rtp_input(struct oipc_rtp *r, const uint8_t *pkt, size_t len)
     if (rtp_payload_off(pkt, len, &pay_len) == 0u || pay_len == 0u) {
         RTP_HIT(input_malformed);
         return -1;
+    }
+
+    {
+        struct oipc_strip_ext ext;
+        const int strips = oipc_strip_ext_read(pkt, len, &ext);
+
+        if (strips < 0) {
+            RTP_HIT(input_malformed);
+            return -1;
+        }
+        if (strips > 0 && ext.count > 1) {
+            return strips_input(r, pkt, len, &ext);
+        }
     }
 
     uint16_t seq = rtp_seq(pkt);
