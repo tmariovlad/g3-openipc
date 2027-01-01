@@ -15,10 +15,11 @@ A stream without the extension below is taken as whole pictures, exactly as befo
 ## The strips
 
 - H.265 only, 2 to 4 strips, each an encoder channel (a stream) of its own. All have the same width, height and encoder
-  settings: their sequence parameter sets must be equal byte for byte.
-- Neighbours share some rows, so that the seam, in the middle of them, is away from the edge of both. How many can differ from
-  seam to seam, and can be none. The first row of every strip is even. The first strip begins at row 0, the last ends with
-  the picture.
+  settings: their sequence parameter sets must be equal byte for byte. Strips of unequal height are refused, with a message: one decoder
+  takes one size.
+- Neighbours need not share rows. They can, and how many can differ from seam to seam; the seam is then in the middle of the shared rows,
+  away from the edge of both. Shared rows are coded twice, so the main form has none. The first row of every strip is even. The first
+  strip begins at row 0, the last ends with the picture.
 - An air unit with an SSC338Q is stricter: its encoder's driver takes strips of at least 128 rows, of even height, that begin
   at a multiple of 16 (read in the driver, **not tried**). The sizes below keep to that.
 - The encoder may code more rows than a strip has, up to whole coding blocks: 240 rows are 256 if its smallest blocks are 32 high. Its
@@ -26,10 +27,19 @@ A stream without the extension below is taken as whole pictures, exactly as befo
 
 | Picture | Strip height | First rows | Shared rows | Seams (`oipc_strips_seam()`) |
 |---|---|---|---|---|
+| **1600x896** | 224 | 0, 224, 448, 672 | none | 224, 448, 672 |
+| 1600x896, two strips | 448 | 0, 448 | none | 448 |
 | 1600x896 | 240 | 0, 208, 432, 656 | 32, 16, 16 | 224, 440, 664 |
+| 1280x704 | 176 | 0, 176, 352, 528 | none | 176, 352, 528 |
+| 1280x704, two strips | 352 | 0, 352 | none | 352 |
+| 672 rows, two strips | 336 | 0, 336 | none | 336 |
+| 640 rows | 160 | 0, 160, 320, 480 | none | 160, 320, 480 |
 | 1280x720 | 192 | 0, 176, 352, 528 | 16, 16, 16 | 184, 360, 536 |
 | 640x480 | 128 | 0, 112, 224, 352 | 16, 16, 0 | 120, 232, 352 |
-| 640x480 | 160 | 0, 160, 320 | 0, 0 | 160, 320 |
+| 640x480 | 160 | 0, 160, 320 | none | 160, 320 |
+
+  A quarter of 720 rows is 180, which is no multiple of 16: four equal strips only make up this picture if they share rows. That is the
+  costlier form: in the films measured, shared rows cost more bit rate than they save. 704 rows need none.
 
 - One reference, the picture before. No B pictures, weighted prediction, long-term references, tiles, or entry points in the
   slice header (wavefront). Several slices per strip are allowed. A stream that breaks this is refused, not shown wrongly.
@@ -44,6 +54,8 @@ As before (RFC 7798, one SSRC and one sequence for all), with these rules:
 - The strips of a picture go out one after the other, from the top, with the same time stamp. A strip begins with a new packet.
 - **The marker bit is only on the last packet of the last strip.** `wfb_tx` closes its repair block there; a block for each
   strip would cost a repair packet for each.
+- **The extension is frozen.** Other receivers than this one, and air units, are written against it, so no byte of it may change its meaning;
+  another layout needs another version number. `test/oipc_rtp_strips_test.c` pins the bytes of the example below.
 - Every packet has the header extension (RFC 3550, 5.3.1): the X bit is set, and after the 12 bytes of the header follow 20 bytes,
   numbers with the high byte first:
 
@@ -68,7 +80,7 @@ Example: picture 7, strip 2 of four, its first and only packet, 1600x896:
 ```text
 90 60 12 34  00 01 5f 90  aa bb cc dd    RTP header with the X bit, no marker
 51 53 00 04  14 22 00 00  00 07 03 80    version 1, 4 strips; strip 2, last; packet 0; picture 7, 896 rows
-00 00 00 d0  01 b0 02 90                 first rows 0, 208, 432, 656
+00 00 00 e0  01 c0 02 a0                 first rows 0, 224, 448, 672
 02 01 ...                                the payload, as in RFC 7798
 ```
 
@@ -80,9 +92,9 @@ Example: picture 7, strip 2 of four, its first and only packet, 1600x896:
   strip of a newer picture is whole, the older one is given up.
 - Strip k of picture n becomes picture 4n + k of one stream (with four strips). Only headers change.
 - The joined stream has as many times the pictures of a strip's as there are strips, so its VPS and SPS state a higher level: the lowest one
-  for that many samples a second, if the strip's own is not higher, and a buffer of five pictures. Four strips of 1600x240 at 90 pictures a second
-  are 138.2 million samples: level 5, as level 4.1 ends at 133.7 million. The receiver is not told the camera's rate and assumes 120; `OIPC_VIEW_RATE=90`
-  says another, and `OIPC_VIEW_RATE=0` leaves the level as it came. The level's limit on the bit rate is not looked at.
+  for that many samples a second, if the strip's own is not higher, and a buffer of five pictures. Four strips of 1600x224 at 90 pictures a second
+  are 129.0 million samples: level 4.1, which ends at 133.7 million. Of 240 rows they are 138.2 million: level 5. The receiver is not told the camera's rate and assumes 120, which is
+  level 5 in both cases; `OIPC_VIEW_RATE=90` says another (`oipc_play` sets it from `-r`), and `OIPC_VIEW_RATE=0` leaves the level as it came. The level's limit on the bit rate is not looked at.
 - A strip that comes behind later ones keeps its number, so the decoder gets a picture with a lower order count than the one
   before. It has to give pictures back in the order it gets them, although the stream says that none is out of order. FFmpeg does, every
   picture right; `oipc_view` starts DJI's decoder in that mode, but what it does then is **unverified**.

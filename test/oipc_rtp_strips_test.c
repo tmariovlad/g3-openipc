@@ -329,8 +329,39 @@ static void test_garbage(void)
     oipc_rtp_destroy(r);
 }
 
+/* Others are written against these bytes. The first is the example of docs/strips.md; if this fails, the code is wrong, not the test. */
+static void test_frozen(void)
+{
+    static const struct {
+        uint8_t packet[34];
+        struct oipc_strip_ext e;
+    } known[] = {
+        {{0x90, 0x60, 0x12, 0x34, 0x00, 0x01, 0x5f, 0x90, 0xaa, 0xbb, 0xcc, 0xdd, 0x51, 0x53, 0x00, 0x04, 0x14,
+          0x22, 0x00, 0x00, 0x00, 0x07, 0x03, 0x80, 0x00, 0x00, 0x00, 0xe0, 0x01, 0xc0, 0x02, 0xa0, 0x02, 0x01},
+         {4, 2, 1, 0, 7, 896, {0, 224, 448, 672}}},
+        {{0x90, 0xe0, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x51, 0x53, 0x00, 0x04, 0x12,
+          0x10, 0x01, 0x02, 0xfe, 0xdc, 0x02, 0xc0, 0x00, 0x00, 0x01, 0x60, 0x00, 0x00, 0x00, 0x00, 0x02, 0x01},
+         {2, 1, 0, 0x0102, 0xfedc, 704, {0, 352, 0, 0}}},
+    };
+
+    for (size_t i = 0; i < sizeof known / sizeof known[0]; i++) {
+        const struct oipc_strip_ext *e = &known[i].e;
+        struct oipc_strip_ext got;
+        uint8_t out[OIPC_STRIP_EXT_SIZE];
+
+        memset(&got, 0, sizeof got);
+        oipc_strip_ext_write(out, e);
+        expect(sizeof out == 20u && memcmp(out, known[i].packet + 12, sizeof out) == 0, "the extension's bytes, as others know them");
+        expect(oipc_strip_ext_read(known[i].packet, sizeof known[i].packet, &got) == 1 && got.count == e->count && got.strip == e->strip &&
+                   got.last == e->last && got.packet == e->packet && got.picture == e->picture && got.rows == e->rows &&
+                   memcmp(got.top, e->top, sizeof got.top) == 0,
+               "and what they mean");
+    }
+}
+
 int main(void)
 {
+    test_frozen();
     test_in_order();
     test_late();
     test_holes();

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /*
- * The RTP header extension of pictures that come in strips. docs/strips.md describes it for the sender:
+ * The RTP header extension of pictures that come in strips. docs/strips.md describes it for the sender. It is frozen: other
+ * receivers and senders are written against it, so another layout needs another version.
  *
  *    0                   1                   2                   3
  *    0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1

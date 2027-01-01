@@ -112,7 +112,7 @@ mode behind `tools/run_wfb_tx_guard.sh`, and `tools/make_ofdm_vectors.py` turns 
 - [docs/picture-test.md](docs/picture-test.md): `oipc_play`, a test film on the goggles before any start of the radio: how to
   make one with ffmpeg, what has to be off, what each message means.
 - [docs/strips.md](docs/strips.md): pictures in strips (quarters, slices, low latency): what the air unit has to send (rows, encoder
-  settings, RTP header extension, marker bit), and what the receiver does with a loss. `tools/make_strip_film.py` makes a test film.
+  settings, RTP header extension, marker bit; the extension is frozen, other receivers rely on it), and what the receiver does with a loss. `tools/make_strip_film.py` makes a test film.
 - [docs/usb-probe.md](docs/usb-probe.md): `tools/usb_probe.sh`, which checks on the goggles whether the USB-C port can
   be a host (OTG) for the RTL8812EU adapter.
 - [docs/onboard-radio.md](docs/onboard-radio.md): what an OpenIPC air unit transmits and what the onboard decoder
