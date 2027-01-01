@@ -249,6 +249,7 @@ struct fpvos_video_out {
     int reseat;                 /* the panel was off: it gets the picture anew */
     struct oipc_beam beam;
     double copy_us, copy_mean_us; /* what a strip costs: at most, and mostly */
+    double enlarge_us;            /* and a whole picture to enlarge, on average; 0: nothing is enlarged. `enlarge` has its own count, outside of mu */
     struct { uint64_t n; double at; } wants[N_WANTS]; /* the last pictures, and how late a refresh their strips want: strip_wants() */
     uint32_t strips_shown, strips_after, strips_replaced, strips_kept, strips_raced;
 
@@ -1085,7 +1086,7 @@ static double fill_until(const fpvos_video_out *v) {
     if (v->fill < 0 || !v->fill_have || v->last < 0 || v->direct || !v->pace.locked || !v->cadence.valid) return 0.0;
     int missing = 0;
     for (int k = 0; k < v->q.count; k++) missing += !(v->fill_have >> k & 1u);
-    const double work = missing * v->copy_mean_us + (v->enlarge.n ? (double)v->enlarge.us_sum / v->enlarge.n : 0.0);
+    const double work = missing * v->copy_mean_us + v->enlarge_us;
     return oipc_cadence_of(&v->cadence, v->fill_n) + v->pace.latency - v->lead - 100.0 - work;
 }
 
@@ -1210,7 +1211,7 @@ static void strip_wants(fpvos_video_out *v, int k, uint64_t n, double now) {
     double at = now + (v->direct ? v->copy_us : v->copy_mean_us);
     if (v->direct) { /* written before the panel, with the timing that it will have, gets to its rows */
         at += OIPC_BEAM_BEFORE - (OIPC_BEAM_BLANK + v->panel_top + oipc_strips_seam(&v->q, k)) * (v->pace.h / OIPC_BEAM_CLOCK);
-    } else if (v->enlarge.n) at += (double)v->enlarge.us_sum / v->enlarge.n;
+    } else at += v->enlarge_us;
     if (v->wants[i].n != n) {
         if (older(n, v->wants[i].n)) return;
         const double capture = oipc_cadence_of(&v->cadence, v->wants[i].n);
@@ -1313,7 +1314,9 @@ static void *enlarge_worker(void *arg) {
             }
             picture_ready(v, from, pts, mono_us());
         }
+        const double mean_us = v->enlarge.n ? (double)v->enlarge.us_sum / v->enlarge.n : 0.0;
         pthread_mutex_lock(&v->mu);
+        v->enlarge_us = mean_us;
     }
     v->helpers--;
     pthread_cond_broadcast(&v->big_cv);
@@ -1724,9 +1727,10 @@ static fpvos_video_out *open_video(int codec, int width, int height, int hide_gu
     }
 
     v->panel_known = panel_out_open(&v->panel, g_hal_lib, v->disp) == 0;
-    if (g_prefs.lock && !v->panel_known && panel_out_leftover(&v->panel)) {
-        fprintf(stderr, "panel: it still had the timing of a viewer that was killed\n");
-        v->panel_known = panel_out_reset(g_hal_lib, v->disp) == 0 && panel_out_open(&v->panel, g_hal_lib, v->disp) == 0;
+    if (!v->panel_known && panel_out_leftover(&v->panel)) { /* also without the lock: DJI's own video would stop on it */
+        const int mended = panel_out_reset(g_hal_lib, v->disp) == 0;
+        fprintf(stderr, "panel: it still had the timing of a viewer that was killed%s\n", mended ? "" : ", and KEEPS IT: restart the goggles before playing a video");
+        v->panel_known = mended && panel_out_open(&v->panel, g_hal_lib, v->disp) == 0;
     }
     v->lead = panel_lead();
     v->lock_on = g_prefs.lock && v->panel_known && H.wait_sync;

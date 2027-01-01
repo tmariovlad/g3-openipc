@@ -60,6 +60,21 @@ def test_same_bytes_as_the_reference():
     assert seen[GIVE] > 10000, seen
 
 
+def test_first_bit_of_a_slice():
+    """It is always 0 and says nothing. Turned over, the slice still counts as one everywhere: never a picture with nothing in it."""
+    s = four(3)
+    order = in_order(24)
+    want = join([feed(k, FIRST + n, s[k][n]) for n, k in order])
+    for gone in ((0, 0), (5, 1), (23, 3)):
+        records = []
+        for n, k in order:
+            units = ref.nals(s[k][n])
+            if (n, k) == gone:
+                units = [bytes([x[0] | 0x80]) + x[1:] if ref.nal_type(x) < 32 else x for x in units]
+            records.append(feed(k, FIRST + n, ref.annexb(units)))
+        assert join(records) == want, gone
+
+
 def levels(au):
     """The first two parameter sets of an access unit -> what each says about level and buffers"""
     vps, sps = (ref.unescape(x) for x in ref.nals(au)[:2])

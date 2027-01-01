@@ -31,4 +31,20 @@ if OIPC_FAKE_PANEL="$work/panel-wrong" "$work/wrong" 1600 direct lock nothing >"
 fi
 cat "$work/wrong.log"
 grep -q 'not so: busy || fake_seen.raced == 0u' "$work/wrong.log"
+
+# In real time, as virtual time puts the threads in order: does one of the viewer's threads use what another one writes? Only what the
+# viewer does itself counts, the made-up panel is not so careful. What is too late on a busy computer does not matter here.
+cc -std=c11 -g -Wall -Wextra -Werror -fsanitize=thread -DOIPC_VIEW_TEST -Iinclude -Itest \
+  service/oipc_{rtp,join,video,view}.c service/{video_out,panel_out,fpvos_enlarge}.c test/oipc_panel_fake.c test/oipc_panel_strips_test.c \
+  -o "$work/threads" -Wl,--wrap=dlopen -Wl,--wrap=dlsym -Wl,--wrap=dlerror -lpthread -ldl -lm
+echo "== threads"
+start=(env) # some kernels put programs where the sanitizer cannot be, unless they are told not to choose
+if setarch -R true 2>/dev/null; then start=(setarch -R); fi
+if "${start[@]}" "$work/threads" >/dev/null 2>&1 || [ $? = 2 ]; then # without arguments it ends with 2
+  OIPC_FAKE_PANEL="$work/panel-threads" TSAN_OPTIONS="exitcode=0 history_size=7" "${start[@]}" "$work/threads" 1280 joined lock nothing \
+    >"$work/threads.log" 2>&1 || true
+  python3 -B test/tsan_ours.py "$work/threads.log"
+else
+  echo "SKIPPED: the thread sanitizer does not run on this kernel"
+fi
 echo "lane-o-panel-strips: ok"

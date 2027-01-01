@@ -24,7 +24,8 @@ gives the panel its own timing back if the first one ends in any way without hav
 What the guard cannot prevent:
 
 - **Both are killed at once.** tinkerglass stops a mod with a signal and kills what is left 3 s later. The guard uses
-  that time. A `kill -9` to both by hand does leave the timing. The next start of `oipc_view` with the lock mends it.
+  that time. A `kill -9` to both by hand does leave the timing. The next start of `oipc_view` mends it, with the setting
+  on or off.
 - **DJI's own video while the panel is locked.** Do not open the Album or a recording, do not link an aircraft.
 - **A fault in DJI's driver.** Then the goggles restart by themselves. Nothing is written that lasts: after a restart the panel has
   its own timing.
@@ -86,6 +87,7 @@ With `direct` the second line has `pictures=0`: no picture is handed over, and t
 |---|---|
 | `panel: the camera makes ... not locked` | Above 100, between 62.5 and 84.2, or below 57.5: nothing is changed, the picture goes on |
 | `panel: no pictures with a steady rate for 10 s, not locked` | As it should be after the air unit is switched off |
+| `panel: it still had the timing of a viewer that was killed` | At the start, whatever the setting: it has its own timing again |
 | `panel: no guard process, left alone` | The guard did not start: nothing is changed |
 | `panel: it does not refresh at the rate it was set to` | The driver said yes and the panel did not. It is set again, four times at most |
 | `panel: not the one we know at 100 Hz: not locked` | Another firmware, or something has changed the panel before: nothing is changed. Run the command "by hand" and try once more |
@@ -96,7 +98,7 @@ With `direct` the second line has `pictures=0`: no picture is handed over, and t
 
 **Stop, and run the command "by hand"**, if one of these appears:
 
-- `panel: KEEPS OUR TIMING: restart the goggles before playing a video`;
+- `panel: KEEPS OUR TIMING: restart the goggles before playing a video`, or `... and KEEPS IT: ...`;
 - `panel: another program has set it, not locked any more`: something else uses the panel, find out what;
 - the picture goes dark again and again, or stays dark;
 - with `direct`, `raced=0` and yet torn lines at a strip's edge: the program is wrong about where the panel reads, so its counts

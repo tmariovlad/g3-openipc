@@ -254,6 +254,34 @@ static void mends(void)
     CHECK(fake_panel_own());
 }
 
+/* Viewer and guard were both killed, and then the setting was switched off: the timing that was left does not stay for it. One that this
+ * program never sets is not touched. */
+static void left(uint32_t khz)
+{
+    fpvos_video_out *v;
+
+    fake_panel_state->mode = 1000;
+    fake_panel_state->said[0] = khz;
+    fake_panel_state->v = fake_panel_state->said[9] = 1236;
+    fake_panel_state->said[7] = 1220;
+    fake_panel_state->said[8] = 1222;
+    v = start(0);
+    stream(v, 90.0, 1.0, 0, 0.0);
+    fpvos_video_close(v);
+}
+
+static void left_switched_off(void)
+{
+    left(237600);
+    CHECK(fake_panel_own());
+}
+
+static void not_ours(void)
+{
+    left(148500);
+    CHECK(!fake_panel_touched());
+}
+
 /* The driver refuses: it stays at its own, and the pictures go on */
 static void refused(void)
 {
@@ -274,7 +302,7 @@ int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } cases[] = {
         { "too_fast", too_fast }, { "switched_off", switched_off }, { "stops", stops }, { "changes", changes }, { "late", late },
-        { "mends", mends }, { "refused", refused },
+        { "mends", mends }, { "refused", refused }, { "left_switched_off", left_switched_off }, { "not_ours", not_ours },
     };
 
     if (argc != 2) {

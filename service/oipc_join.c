@@ -1032,7 +1032,7 @@ enum oipc_join_result oipc_join_feed(struct oipc_join *j, int strip, uint64_t pi
     }
     at = 0;
     while (next_nal(au, len, &at, &nal, &nal_len)) {
-        if (nal_len < 3u || nal[0] >> 1 >= NAL_VPS) {
+        if (nal_len < 3u || (nal[0] >> 1 & 63u) >= NAL_VPS) { /* as above: the first bit says nothing */
             continue;
         }
         if (read_slice(&s, nal, nal_len, &t->sps, &t->pps, header) != NULL ||

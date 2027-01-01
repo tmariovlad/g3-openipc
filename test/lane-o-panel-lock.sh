@@ -11,7 +11,7 @@ trap 'rm -rf "$work"' EXIT
 . test/panel_cases.sh
 
 panel_build "$work/lock" test/oipc_panel_lock_test.c
-cases=(90.42 60.0 98.9 too_fast switched_off stops changes late mends refused)
+cases=(90.42 60.0 98.9 too_fast switched_off stops changes late mends refused left_switched_off not_ours)
 [ $# = 0 ] || cases=("$@")
 panel_cases "$work/lock" "$work" "${cases[@]}"
 echo "lane-o-panel-lock: ok"
