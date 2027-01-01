@@ -230,8 +230,9 @@ def nothing_unread(log, **sent):
     assert (read, unread) == (n, 0), f"sent {n}, read {read}, left unread {unread}:\n{log}"
 
 
-def view_gets(packets, held=(), **more):
-    """Packets straight into oipc_view -> what it says. `held`: more of them, which come while it is held up, until it is told to end"""
+def view_gets(packets, held=(), then=(), **more):
+    """Packets straight into oipc_view -> what it says. It reads them without a gap, however busy the computer is. `then`: more of them
+    after a pause. `held`: more of them, which come while it is held up, until it is told to end"""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
@@ -244,9 +245,15 @@ def view_gets(packets, held=(), **more):
             time.sleep(0.02)
         assert listens(port), "oipc_view does not listen"
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            view.send_signal(signal.SIGSTOP)
             for p in packets:
                 s.sendto(p, ("127.0.0.1", port))
+            view.send_signal(signal.SIGCONT)
             time.sleep(1.0)
+            if then:
+                for p in then:
+                    s.sendto(p, ("127.0.0.1", port))
+                time.sleep(0.5)
             if held:
                 view.send_signal(signal.SIGSTOP)
                 for p in held:
@@ -277,6 +284,88 @@ def test_gap_at_a_beginning():
     far = [p[:20] + struct.pack(">H", ext(p).picture + 300) + p[22:] for p in after]
     assert decoder_gets(before + [b"R"] + far).counts.lost == 0
     assert decoder_gets(after + [b"R"] + before).counts.lost == 0
+
+
+def test_repair_behind_the_next_picture():
+    """With few packets a picture, a repaired one comes when the same strip of the next picture is already there. That one waits for it,
+    but no longer than the repair can take, and not for ever when the packets stop."""
+    _, groups = packets_for(THREE)
+    late, after = (9, 1), (10, 1)
+    order = list(groups)
+    until, rest = order[:order.index(after) + 1], order[order.index(after) + 1:]
+    sent = [p for x in until for p in (groups[x][:-1] if x == late else groups[x])]
+    behind = sum(len(groups[x]) for x in until[until.index(late) + 1:])
+    assert behind < 64, behind
+    repaired, rest = groups[late][-1:], flat(groups[x] for x in rest)
+    total = len(groups)
+    for k, pause, lost in ((str(behind + 1), False, 0), ("0", False, 1), (str(behind), False, 1), (str(behind + 1), True, 1)):
+        # After a pause longer than any block takes, the next strip has gone, and the repaired one is too late.
+        log = view_gets(sent, then=repaired + rest, OIPC_VIEW_FEC_K=k) if pause else view_gets(sent + repaired + rest, OIPC_VIEW_FEC_K=k)
+        assert f"given={total - lost} lost={lost} late=0 waited=0 unusable=0\n" in log, (k, pause, log)
+    # As it is without the variable: 8, which is what OpenIPC sends
+    assert behind < 8, behind
+    assert f"given={total} lost=0 " in view_gets(sent + repaired + rest)
+    # It ends while a strip waits: that one counts, too.
+    assert f"given={len(until) - 1} lost=1 " in view_gets(sent, OIPC_VIEW_FEC_K="64")
+
+
+def test_held_up_while_a_strip_waits():
+    """The viewer is held up (its decoder can do that) for longer than a strip waits. The repair is among what it reads then: not too late."""
+    _, groups = packets_for(THREE)
+    late, after = (9, 1), (10, 1)
+    order = list(groups)
+    cut = order.index(after) + 1
+    sent = [p for x in order[:cut] for p in (groups[x][:-1] if x == late else groups[x])]
+    rest = flat(groups[x] for x in order[cut:])
+    for _ in range(50):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s, tempfile.TemporaryFile("w+") as log:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+            s.close()
+            view = subprocess.Popen([VIEW, "-p", str(port), "-c", "h265"], stdout=log, stderr=subprocess.STDOUT,
+                                    env=dict(os.environ, OIPC_VIEW_HIDE_GUI="0", OIPC_FAKE_2D="1", OIPC_VIEW_FEC_K="16"))
+            try:
+                while not listens(port) and view.poll() is None:
+                    time.sleep(0.02)
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as out:
+                    view.send_signal(signal.SIGSTOP)
+                    for p in sent:
+                        out.sendto(p, ("127.0.0.1", port))
+                    began = time.monotonic()
+                    view.send_signal(signal.SIGCONT)
+                    time.sleep(0.02)
+                    view.send_signal(signal.SIGSTOP)
+                    in_time = time.monotonic() - began < 0.045  # else the strip may have waited long enough before
+                    time.sleep(0.1)
+                    for p in rest[:1] + groups[late][-1:] + rest[1:]:
+                        out.sendto(p, ("127.0.0.1", port))
+                    view.send_signal(signal.SIGCONT)
+                    time.sleep(0.5)
+            finally:
+                view.terminate()
+                view.send_signal(signal.SIGCONT)
+                view.wait(timeout=10)
+            log.seek(0)
+            said = log.read()
+        if in_time:
+            assert f"given={len(groups)} lost=0 " in said, said
+            return
+    print("SKIPPED: the computer is too busy to hold a program up in time")
+
+
+def test_closing_packet():
+    """A packet without payload in the place of the last strip is the video's, although nothing is in it."""
+    _, groups = packets_for(THREE)
+    gone = groups.pop((9, 2))
+    closing = bytearray(gone[0][:32])
+    closing[17] &= 0xF0
+    closing[1] |= 0x80
+    sent = []
+    for (n, k), g in groups.items():
+        sent += g + [bytes(closing)] * ((n, k) == (9, 1))
+    sent = [p[:2] + struct.pack(">H", (i + 1000) & 0xFFFF) + p[4:] for i, p in enumerate(sent)]
+    log = view_gets(sent)
+    assert f"packets={len(sent)} other_streams=0 " in log and f"given={len(groups)} lost=1 late=0 " in log, log
 
 
 def test_hold():

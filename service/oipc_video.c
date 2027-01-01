@@ -333,6 +333,15 @@ void oipc_video_rate(struct oipc_video *v, int pictures_per_second)
     }
 }
 
+void oipc_video_fec_k(struct oipc_video *v, unsigned fec_k)
+{
+    if (v) {
+        oipc_rtp_strips_repaired(v->rtp, fec_k);
+    }
+}
+
+uint64_t oipc_video_strips_due(struct oipc_video *v, uint64_t now_us) { return v ? oipc_rtp_strips_due(v->rtp, now_us) : 0u; }
+
 int oipc_video_strips(const struct oipc_video *v, struct oipc_strips *form)
 {
     if (!v || !v->vout || !v->join) {

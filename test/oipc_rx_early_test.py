@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""oipc_rx -E: every packet as soon as it comes, what the repair brings back later, and none twice.
+"""Packets handed on as soon as they come, what the repair brings back later, and none twice: with oipc_rx -E all of them, without
+it those of pictures in strips.
 
 usage: oipc_rx_early_test.py VECTORS_DIR OIPC_RX WFB_TX
 """
@@ -81,3 +82,46 @@ sock.close()
 got = [payloads.index(x) for x in parity.run_feed(early_rx, case / "gs.key", [], port, block_timeout_ms=40, send_plan=plan)]
 assert got == [0, 2, 3, 4], got
 print("ok early/given up", flush=True)
+
+# Without -E: packets of pictures in strips come as soon as they can, and all others in order, as from wfb_rx.
+# The header extension is that of the example in docs/strips.md.
+STRIPS = bytes.fromhex("5153000414220000000703800000" "00e001c002a0")
+
+
+def rtp(i, extension=b"", csrc=b"", first=0x80):
+    return bytes([first | (0x10 if extension else 0) | len(csrc) // 4, 96, 0, i]) + bytes(8) + csrc + extension + b"\x02\x01" + bytes([i]) * (9 * i + 1)
+
+
+def through(make):
+    """-> the order in which the packets of make() come, with the second one of block 1 lost; each must be as it was sent"""
+    global payloads, session
+    payloads = [make(i) for i in range(2 * K)]
+    session, sent = parity.capture_wfb_tx_feed(wfb_tx, case / "drone.key", payloads, K, N)
+    first, second = parity.split_blocks(sent, N)[:2]
+    return run(oipc_rx, [*first[:1], *first[2:], *second])
+
+
+def changed(at, value):
+    return STRIPS[:at] + bytes([value]) + STRIPS[at + 1:]
+
+
+in_order, early = list(range(2 * K)), [0, 2, 3, 1] + list(range(K, 2 * K))
+cases = {
+    "strips": (lambda i: rtp(i, STRIPS), early),
+    "two strips, and sources in the header": (lambda i: rtp(i, changed(4, 0x12), b"abcdefgh"), early),
+    "the closing packet": (lambda i: rtp(i, STRIPS)[:32] if i == 2 else rtp(i, STRIPS), early),
+    "whole pictures": (rtp, in_order),
+    "whole pictures, which say so": (lambda i: rtp(i, changed(4, 0x11)), in_order),
+    "five strips, which there cannot be": (lambda i: rtp(i, changed(4, 0x15)), in_order),
+    "another version": (lambda i: rtp(i, changed(4, 0x24)), in_order),
+    "another extension": (lambda i: rtp(i, changed(1, 0x54)), in_order),
+    "another length of it": (lambda i: rtp(i, changed(3, 5) + bytes(4)), in_order),
+    "the extension's bytes without the bit for it": (lambda i: rtp(i) [:12] + STRIPS + bytes([i]), in_order),
+    "no RTP": (lambda i: rtp(i, STRIPS, first=0x40), in_order),
+    "cut off": (lambda i: rtp(i, STRIPS)[:31 - i], in_order),
+    "only some of them strips": (lambda i: rtp(i, STRIPS if i == 3 else b""), [0, 3, 1, 2] + list(range(K, 2 * K))),
+}
+for name, (make, want) in cases.items():
+    got = through(make)
+    assert got == want, f"{name}: got {got}, expected {want}"
+    print(f"ok strips/{name}", flush=True)

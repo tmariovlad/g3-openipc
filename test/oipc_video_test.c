@@ -353,6 +353,10 @@ static void test_stream_choice(void)
     expect(oipc_stream_look(&s, p, n, 3000) == OIPC_STREAM_VIDEO, "once");
     n = make_rtp(p, 3, 1, 0, slice, sizeof slice);
     expect(oipc_stream_look(&s, p, n, 4000) == OIPC_STREAM_VIDEO, "its slices");
+    n = make_rtp(p, 4, 1, 0, slice, 0);
+    expect(oipc_stream_look(&s, p, n, 4500) == OIPC_STREAM_VIDEO, "a packet without payload, whose number counts");
+    p[1] ^= 1u;
+    expect(oipc_stream_look(&s, p, n, 4600) == OIPC_STREAM_OTHER, "but not one of another stream");
     n = make_rtp(p, 900, 1, 0, sound, sizeof sound);
     p[1] = 98;
     p[8] = 0x77;

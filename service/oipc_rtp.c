@@ -48,13 +48,28 @@ struct strip_pkt {
     uint8_t data[OIPC_RTP_MAX_PKT];
 };
 
+/* A strip that is whole, but has to wait */
+struct strip_wait {
+    uint64_t seq; /* its first packet */
+    uint64_t picture;
+    uint64_t since;
+    int strip;
+    int timed; /* `since` is known */
+};
+
 struct strip_rx {
     struct strip_pkt *pkt; /* OIPC_RTP_STRIP_WINDOW, by sequence number; NULL until strips come */
+    uint64_t came[OIPC_RTP_STRIP_WINDOW]; /* the sequence numbers that came, also of packets that were of no use */
     int have_seq;
     int begins;
     uint64_t seq;          /* the newest */
     uint64_t picture;
+    uint64_t began;        /* the picture that the stream began with */
     uint64_t done[OIPC_STRIPS_MAX]; /* the newest picture of each strip that came out */
+    uint64_t done_seq[OIPC_STRIPS_MAX]; /* and its last packet; before the first strip what was before the stream */
+    unsigned fec_k;                     /* see oipc_rtp_strips_repaired() */
+    struct strip_wait wait[OIPC_RTP_STRIP_FEC_K]; /* by picture, then by strip */
+    unsigned waiting;
     struct oipc_rtp_pkt stray; /* much too old; len 0: none */
     struct oipc_rtp *work; /* puts a strip's packets together; a second one, so that whole pictures have theirs for themselves */
 };
@@ -1011,11 +1026,22 @@ static int reorder_take_or_process(struct oipc_rtp *r, const uint8_t *pkt, size_
 
 /* ---- pictures in strips ---- */
 
+static void strips_release(struct oipc_rtp *r, const uint64_t *upto);
+
+/* Whatever waits comes out. */
+static void strips_release_all(struct oipc_rtp *r)
+{
+    static const uint64_t all[OIPC_STRIPS_MAX] = {UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX};
+
+    strips_release(r, all);
+}
+
 /* Forgets all packets. Picture numbers go on above those before, which whoever shows them may still compare with. */
 static void strips_begin(struct oipc_rtp *r)
 {
     struct strip_rx *s = &r->strips;
 
+    strips_release_all(r);
     for (unsigned i = 0; s->pkt != NULL && i < OIPC_RTP_STRIP_WINDOW; i++) {
         if (s->pkt[i].used) {
             s->pkt[i].used = 0;
@@ -1059,6 +1085,7 @@ static void strips_emit(struct oipc_rtp *r, const struct strip_pkt *first, unsig
     struct oipc_rtp_strip out;
 
     s->done[first->ext.strip] = first->picture;
+    s->done_seq[first->ext.strip] = first->seq + count - 1u;
     clear_frame(w);
     for (unsigned i = 0; i < count; i++) {
         const struct strip_pkt *p = &s->pkt[(first->seq + i) % OIPC_RTP_STRIP_WINDOW];
@@ -1083,6 +1110,97 @@ static void strips_emit(struct oipc_rtp *r, const struct strip_pkt *first, unsig
     s->begins = 0;
     RTP_HIT(emit_au);
     r->on_strip(r->on_ctx, &out, w->au, w->au_len);
+}
+
+/* A strip between the last one that came out in this place and this one is missing, and its packets can still be repaired. */
+static int strips_hoped(const struct strip_rx *s, const struct strip_wait *w)
+{
+    if (w->picture <= s->began || w->picture == s->done[w->strip] + 1u) {
+        return 0;
+    }
+    for (uint64_t m = w->seq - 1u; m > s->done_seq[w->strip] && s->seq - m < s->fec_k; m--) {
+        if (s->came[m % OIPC_RTP_STRIP_WINDOW] != m) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Gives out the strips that need not wait any longer, and, if `upto` is not NULL, those up to this picture in each place. */
+static void strips_release(struct oipc_rtp *r, const uint64_t *upto)
+{
+    struct strip_rx *s = &r->strips;
+    unsigned held = 0; /* the places in which one still waits, and with it those after it */
+    unsigned i = 0;
+
+    while (i < s->waiting) {
+        const struct strip_wait w = s->wait[i];
+        const struct strip_pkt *first;
+        unsigned count = 0;
+
+        if ((upto == NULL || w.picture > upto[w.strip]) && ((held >> w.strip & 1u) != 0u || strips_hoped(s, &w))) {
+            held |= 1u << w.strip;
+            i++;
+            continue;
+        }
+        s->waiting--;
+        memmove(&s->wait[i], &s->wait[i + 1u], (s->waiting - i) * sizeof s->wait[0]);
+        first = strips_at(s, w.seq);
+        first = first != NULL ? strips_whole(s, first, &count) : NULL;
+        if (first != NULL && first->picture > s->done[w.strip]) {
+            strips_emit(r, first, count);
+        }
+    }
+}
+
+static void strips_queue(struct oipc_rtp *r, const struct strip_pkt *first)
+{
+    struct strip_rx *s = &r->strips;
+    const struct strip_wait w = {.seq = first->seq, .picture = first->picture, .strip = first->ext.strip};
+    unsigned at;
+
+    /* All that wait begin less than fec_k packets behind the newest, so only a stream with wrong numbers gets here. */
+    if (s->waiting == OIPC_RTP_STRIP_FEC_K) {
+        strips_release_all(r);
+    }
+    at = s->waiting++;
+    while (at > 0u && (s->wait[at - 1u].picture > w.picture || (s->wait[at - 1u].picture == w.picture && s->wait[at - 1u].strip > w.strip))) {
+        s->wait[at] = s->wait[at - 1u];
+        at--;
+    }
+    s->wait[at] = w;
+}
+
+/* If this is the newest sequence number, others are lost by that. What waited for them goes out, before new packets take the place of its own. */
+static void strips_advance(struct oipc_rtp *r, uint64_t seq)
+{
+    struct strip_rx *s = &r->strips;
+
+    if (seq > s->seq) {
+        s->seq = seq;
+        strips_release(r, NULL);
+    }
+}
+
+/* This one is not missing, nor is the strip that it makes whole, which the caller has put in the queue. */
+static void strips_came(struct oipc_rtp *r, uint64_t seq)
+{
+    r->strips.came[seq % OIPC_RTP_STRIP_WINDOW] = seq;
+    strips_release(r, NULL);
+}
+
+/* A packet without payload says nothing about a strip, but its number is not missing. */
+static void strips_empty(struct oipc_rtp *r, const uint8_t *pkt)
+{
+    struct strip_rx *s = &r->strips;
+    const int ahead = (int16_t)(uint16_t)(rtp_seq(pkt) - (uint16_t)s->seq);
+
+    if (s->have_seq && ahead > -(int)OIPC_RTP_STRIP_WINDOW && ahead < (int)OIPC_RTP_STRIP_WINDOW) {
+        const uint64_t seq = s->seq + (uint64_t)(int64_t)ahead;
+
+        strips_advance(r, seq);
+        strips_came(r, seq);
+    }
 }
 
 static int strips_open(struct oipc_rtp *r)
@@ -1120,7 +1238,11 @@ static int strips_input(struct oipc_rtp *r, const uint8_t *pkt, size_t len, cons
         /* Multiples of 65536 keep the low bits; the first number is above all before, and never 0. */
         s->seq = (s->seq / 65536u + 2u) * 65536u + seq16;
         s->picture = (s->picture / 65536u + 2u) * 65536u + ext->picture;
+        s->began = s->picture;
         memset(s->done, 0, sizeof s->done);
+        for (int k = 0; k < OIPC_STRIPS_MAX; k++) {
+            s->done_seq[k] = s->seq - 1u;
+        }
         s->have_seq = 1;
     }
     ahead = (int16_t)(uint16_t)(seq16 - (uint16_t)s->seq);
@@ -1150,9 +1272,10 @@ static int strips_input(struct oipc_rtp *r, const uint8_t *pkt, size_t len, cons
     s->stray.len = 0;
     seq = s->seq + (uint64_t)(int64_t)ahead;
     picture = s->picture + (uint64_t)(int64_t)newer;
-    s->seq = ahead > 0 ? seq : s->seq;
     s->picture = newer > 0 ? picture : s->picture;
+    strips_advance(r, seq);
     if (picture <= s->done[ext->strip] || strips_at(s, seq) != NULL) {
+        strips_came(r, seq);
         return 0; /* came already, or too late */
     }
     p = &s->pkt[seq % OIPC_RTP_STRIP_WINDOW];
@@ -1164,9 +1287,47 @@ static int strips_input(struct oipc_rtp *r, const uint8_t *pkt, size_t len, cons
     p->pay_off = rtp_payload_off(pkt, len, &p->pay_len);
     first = strips_whole(s, p, &count);
     if (first != NULL) {
-        strips_emit(r, first, count);
+        strips_queue(r, first);
     }
+    strips_came(r, seq);
     return 0;
+}
+
+void oipc_rtp_strips_repaired(struct oipc_rtp *r, unsigned fec_k)
+{
+    if (r) {
+        r->strips.fec_k = fec_k < OIPC_RTP_STRIP_FEC_K ? fec_k : OIPC_RTP_STRIP_FEC_K;
+    }
+}
+
+uint64_t oipc_rtp_strips_due(struct oipc_rtp *r, uint64_t now_us)
+{
+    uint64_t upto[OIPC_STRIPS_MAX] = {0, 0, 0, 0};
+    uint64_t next = 0u;
+    struct strip_rx *s;
+
+    if (!r) {
+        return 0u;
+    }
+    s = &r->strips;
+    for (unsigned i = 0; i < s->waiting; i++) {
+        struct strip_wait *w = &s->wait[i];
+
+        if (!w->timed) {
+            w->timed = 1;
+            w->since = now_us;
+        }
+        if (now_us - w->since >= OIPC_RTP_STRIP_WAIT_US) {
+            upto[w->strip] = w->picture; /* they are in the order of the pictures */
+        }
+    }
+    strips_release(r, upto);
+    for (unsigned i = 0; i < s->waiting; i++) {
+        const uint64_t due = s->wait[i].since + OIPC_RTP_STRIP_WAIT_US;
+
+        next = next == 0u || due < next ? due : next;
+    }
+    return next;
 }
 
 struct oipc_rtp *oipc_rtp_create(const struct oipc_rtp_cfg *cfg)
@@ -1281,6 +1442,7 @@ void oipc_rtp_flush(struct oipc_rtp *rtp)
         }
         finish_frame(rtp);
     }
+    strips_release_all(rtp);
 }
 
 int oipc_rtp_input(struct oipc_rtp *r, const uint8_t *pkt, size_t len)
@@ -1298,7 +1460,7 @@ int oipc_rtp_input(struct oipc_rtp *r, const uint8_t *pkt, size_t len)
         return -1;
     }
     size_t pay_len;
-    if (rtp_payload_off(pkt, len, &pay_len) == 0u || pay_len == 0u) {
+    if (rtp_payload_off(pkt, len, &pay_len) == 0u) {
         RTP_HIT(input_malformed);
         return -1;
     }
@@ -1307,6 +1469,13 @@ int oipc_rtp_input(struct oipc_rtp *r, const uint8_t *pkt, size_t len)
         struct oipc_strip_ext ext;
         const int strips = oipc_strip_ext_read(pkt, len, &ext);
 
+        if (pay_len == 0u) {
+            if (strips > 0 && ext.count > 1) {
+                strips_empty(r, pkt);
+            }
+            RTP_HIT(input_malformed);
+            return -1;
+        }
         if (strips < 0) {
             RTP_HIT(input_malformed);
             return -1;

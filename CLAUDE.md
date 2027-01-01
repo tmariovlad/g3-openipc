@@ -26,7 +26,7 @@ bash tools/check_build.sh ELF...      # size budget (3 MiB) and allowed NEEDED o
 - `host-tests.sh` picks up any new `test/lane-*.sh` by itself. It also compiles every `build.bins` program with only
   the flags and include directories `mod.json` declares, so a new source file must be added there too.
 - The full run takes some 15 minutes. The slow lanes are `lane-o-panel-film.sh` (over 2 minutes, mostly
-  waiting), `lane-o-rx.sh` (under 2 minutes), `lane-o-panel-guard.sh`, `lane-o-onb-port.sh`,
+  waiting), `lane-o-rx.sh` (under 2 minutes), `lane-o-panel-guard.sh`, `lane-o-panel-strips.sh`, `lane-o-onb-port.sh`,
   `lane-o-onb-wfb.sh`, `lane-o-probe.sh` and `lane-o-vectors.sh` (each about a minute or less); the others take seconds.
 - There is no separate linter: project sources compile with `-Wall -Wextra -Werror`.
 - Tests need Linux (ELF, `/proc`, `prctl`, GNU `ld --wrap`). On Windows use WSL and a checkout with LF line endings
@@ -66,7 +66,9 @@ oipc_onboard  (service/onboard/)    --+    wrxfwd_t     decrypt,    RTP         
   Pictures that come in strips (RTP header extension of `include/oipc_strip_ext.h`) go `oipc_rtp` -> `oipc_join`, which rewrites the
   headers of up to four H.265 streams into one for one decoder; strip k of picture n has the number count * n + k (`include/oipc_strips.h`),
   which is its pts. The joined VPS and SPS state the level of all strips together (`oipc_join_rate()`).
-  `oipc_rx -E` hands packets on as they arrive, for strips; it is off and `oipc_session` does not set it.
+  `oipc_rx` hands packets with that extension on as they arrive, and all others in order, byte for byte as `wfb_rx`. `-E` does it for all
+  packets and is not for whole pictures: `oipc_view` loses each repaired one. `oipc_session` does not set it. In `oipc_rtp` a strip waits for
+  the one before it in its place while that can still be repaired: `OIPC_VIEW_FEC_K`, 8 by default, has to be the air unit's k.
 - **The panel's timing** (`service/panel_out.c`, setting `panel_lock`, off by default): `video_out.c` measures the camera's rate
   (`include/oipc_cadence.h`) and has the panel refresh with it (`include/fpvos_panel.h`). Before the first change it starts
   `oipc_view panel-guard`, which puts DJI's timing back however the viewer ends. Never change the timing without it, and never

@@ -103,10 +103,18 @@ as received.
 
 ## What the receiver does
 
-- `oipc_rx -E` hands packets on as they arrive. Without it a hole holds back everything after it until the repair, so a loss in
-  strip 0 delays the other three. A repaired packet then comes late, and once.
-- A strip goes to the decoder when its last missing packet is there, also after later strips of the same picture. Once the same
-  strip of a newer picture is whole, the older one is given up.
+- `oipc_rx` hands packets with this extension, if it says 2 to 4 strips, on as they arrive. All others it gives in order, as `wfb_rx` does: there a
+  hole holds back everything after it until the repair, so a loss in strip 0 would delay the other three. A repaired packet comes late, and once.
+  (`oipc_rx -E` does this with every packet. It is not for whole pictures: `oipc_view` does not sort those, and loses each that was repaired.)
+- A strip goes to the decoder when its last missing packet is there, also after later strips of the same picture.
+- With few packets a picture, the repair comes when the same strip of the next picture is already whole. That one waits for it, since
+  it is decoded from the one that is missing; the other strips go on. It waits while the repair can still come: until the packet with the number 8 above the missing
+  one, because a repair block has 8 data packets (`-k 8` of `wfb_tx`, as OpenIPC sets it) and its repair comes before the next block. If the packets stop it
+  waits 50 ms. `OIPC_VIEW_FEC_K` tells `oipc_view` another k, up to 64, and 0 is no wait. With a larger k on the air unit than here, strips whose repair
+  comes late are lost; with a smaller one, a strip after a real loss waits longer than it has to.
+- So a real loss costs its strip, and can delay the next one in the same place by up to 8 packets. Once a newer strip of that place went to the decoder, an older one is given up.
+- The joined stream begins with a keyframe of strip 0. If a packet of the very first one has to be repaired, keyframes of other strips can come before it:
+  those strips are not shown until their next keyframe.
 - Strip k of picture n becomes picture 4n + k of one stream (with four strips). Only headers change.
 - The joined stream has as many times the pictures of a strip's as there are strips, so its VPS and SPS state a higher level: the lowest one
   for that many samples a second, if the strip's own is not higher, and a buffer of five pictures. Four strips of 1600x224 at 90 pictures a second

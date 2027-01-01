@@ -94,7 +94,7 @@ typedef struct oipc_rx {
     int rx_ring_alloc;
     uint64_t last_known_block;
     int block_timeout_ms;
-    bool early; /* hand packets on as they come, also those behind a hole */
+    bool early; /* hand all packets on as they come, also those behind a hole, not only those of strips */
 
     uint64_t epoch;
     uint32_t channel_id;
@@ -158,6 +158,27 @@ static void emit_fec_fragment(oipc_rx *rx, int ring_idx, int fragment_idx)
         rx->seen.sent++;
         RX_HIT(data_emit);
     }
+}
+
+/*
+ * An RTP packet of a picture in strips: it has the header extension of docs/strips.md, and that says that there are more strips than one.
+ * The receiver puts each strip together by itself, and decodes it while others are still missing packets. Whole pictures gain nothing.
+ */
+static bool carries_strip(const oipc_rx *rx, int ring_idx, int fragment_idx)
+{
+    const oipc_rx_ring_item *ring = &rx->rx_ring[ring_idx];
+    const uint8_t *p = ring->fragments[fragment_idx] + oipc_wpacket_hdr_wire_size();
+    oipc_wpacket_hdr phdr;
+    size_t at;
+
+    if (oipc_wpacket_hdr_decode(ring->fragments[fragment_idx], ring->fragment_map[fragment_idx], &phdr) != OIPC_WIRE_OK ||
+        phdr.packet_size < 12u || (p[0] & 0xd0u) != 0x90u) { /* version 2, with an extension */
+        return false;
+    }
+    at = 12u + 4u * (size_t)(p[0] & 15u);
+    /* "QS", four words; version 1 in the high bits, and how many strips */
+    return phdr.packet_size >= at + 20u && p[at] == 0x51u && p[at + 1u] == 0x53u && p[at + 2u] == 0u && p[at + 3u] == 4u &&
+           p[at + 4u] >= 0x12u && p[at + 4u] <= 0x14u;
 }
 
 static void emit_once(oipc_rx *rx, int ring_idx, int fragment_idx)
@@ -508,7 +529,7 @@ static void process_data_packet(oipc_rx *rx, const uint8_t *buf, size_t size, co
     p->fragment_map[fragment_idx] = (size_t)decrypted_len;
     p->has_fragments++;
 
-    if (rx->early && fragment_idx < (uint8_t)rx->fec_k) {
+    if (fragment_idx < (uint8_t)rx->fec_k && (rx->early || carries_strip(rx, ring_idx, fragment_idx))) {
         emit_once(rx, ring_idx, fragment_idx);
     }
 
@@ -911,7 +932,8 @@ static void usage(const char *prog)
     fprintf(stderr,
             "Usage: %s -a listen_port [-K keypair] [-c client_host] [-u client_port]\n"
             "       [-e epoch] [-i link_id] [-p radio_port] [-T block_timeout_ms] [-E]\n"
-            "  -E  hand packets on as they arrive: what the repair brings back comes late, and once\n",
+            "  -E  hand all packets on as they arrive: what the repair brings back comes late, and once.\n"
+            "      Packets of pictures in strips always are; whole pictures need their packets in order.\n",
             prog);
 }
 

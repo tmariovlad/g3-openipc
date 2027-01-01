@@ -10,6 +10,7 @@
 #define PACKETS 5u /* of each strip */
 #define PART 20u   /* bytes of the slice in each */
 #define GOT_MAX 4096
+#define FEC_K 8u /* data packets of a block, as OpenIPC sends them */
 
 static int failures;
 
@@ -33,6 +34,11 @@ static struct got g_got[GOT_MAX];
 static int g_n;
 static int g_whole; /* pictures that came the usual way */
 
+/* A strip has PACKETS packets, or as many as this says */
+static unsigned (*g_parts)(unsigned picture, int strip);
+
+static unsigned parts(unsigned picture, int strip) { return g_parts != NULL ? g_parts(picture, strip) : PACKETS; }
+
 static uint8_t part_byte(unsigned picture, int strip, unsigned packet) { return (uint8_t)(1u + picture * 31u + (unsigned)strip * 7u + packet); }
 
 static void on_strip(void *ctx, const struct oipc_rtp_strip *s, const uint8_t *data, size_t len)
@@ -44,8 +50,10 @@ static void on_strip(void *ctx, const struct oipc_rtp_strip *s, const uint8_t *d
     g->strip = s->strip;
     g->begins = s->begins;
     g->form = s->form;
-    g->right = len == 4u + 2u + PACKETS * PART && data[3] == 1 && data[4] == 0x02;
-    for (unsigned i = 0; g->right && i < PACKETS * PART; i++) {
+    const unsigned n = parts((unsigned)(s->picture & 0xffffu), s->strip);
+
+    g->right = len == 4u + 2u + n * PART && data[3] == 1 && data[4] == 0x02;
+    for (unsigned i = 0; g->right && i < n * PART; i++) {
         g->right = data[6u + i] == part_byte((unsigned)(s->picture & 0xffffu), s->strip, i / PART);
     }
 }
@@ -344,12 +352,271 @@ static void test_usual_way(void)
     oipc_rtp_destroy(r);
 }
 
+/* ---- with a repair that brings packets back behind their neighbours ---- */
+
+static uint16_t g_next; /* sequence number of the next packet that the air unit sends */
+
+static unsigned one_part(unsigned picture, int strip)
+{
+    (void)picture;
+    (void)strip;
+    return 1u;
+}
+
+/* 5, 5, 5 and 4 packets in the three strips of a picture: about 4 Mbit/s at 100 pictures a second */
+static unsigned few_parts(unsigned picture, int strip)
+{
+    static const unsigned char n[4][3] = {{2, 2, 1}, {1, 2, 2}, {2, 1, 2}, {1, 2, 1}};
+
+    return n[picture % 4u][strip % 3];
+}
+
+/* As make(), with `count` strips of parts() packets, and the sequence numbers one after the other */
+static struct packet next(unsigned picture, int count, int strip, unsigned i)
+{
+    const unsigned n = parts(picture, strip);
+    struct oipc_strip_ext e = {count, strip, i == n - 1u, (uint16_t)i, (uint16_t)picture, 224 * count, {0, 0, 0, 0}};
+    struct packet p = make(picture, strip, 0);
+    const uint16_t seq = g_next++;
+
+    for (int k = 0; k < count; k++) {
+        e.top[k] = 224 * k;
+    }
+    p.b[2] = (uint8_t)(seq >> 8);
+    p.b[3] = (uint8_t)seq;
+    oipc_strip_ext_write(p.b + 12, &e);
+    p.b[12 + OIPC_STRIP_EXT_SIZE + 2] = (uint8_t)((i == 0u ? 0x80 : 0) | (e.last ? 0x40 : 0) | 1);
+    memset(p.b + 12 + OIPC_STRIP_EXT_SIZE + 3, part_byte(picture & 0xffffu, strip, i), PART);
+    return p;
+}
+
+static void take(struct oipc_rtp *r, struct packet p) { expect(oipc_rtp_input(r, p.b, p.len) == 0, "a good packet is taken"); }
+
+/* As begin(), and strips of one packet each */
+static struct oipc_rtp *begin_small(unsigned fec_k)
+{
+    struct oipc_rtp *r = begin(OIPC_RTP_H265, 1);
+
+    oipc_rtp_strips_repaired(r, fec_k);
+    g_parts = one_part;
+    g_next = 65530;
+    return r;
+}
+
+/* A picture of four small strips without `gone` (-1: all there), which is returned */
+static struct packet small_picture(struct oipc_rtp *r, unsigned picture, int gone)
+{
+    struct packet lost = {{0}, 0};
+
+    for (int k = 0; k < 4; k++) {
+        const struct packet p = next(picture, 4, k, 0);
+
+        if (k == gone) {
+            lost = p;
+        } else {
+            take(r, p);
+        }
+    }
+    return lost;
+}
+
+/* A packet of every `each`th block, the one at `place`, comes with the repair, behind the block. -> strips that did not come */
+static int lost_of_film(unsigned fec_k, unsigned place, unsigned offset, unsigned each)
+{
+    struct oipc_rtp *r = begin(OIPC_RTP_H265, 1);
+    struct packet repaired = {{0}, 0};
+    unsigned at = offset; /* in the blocks: the film begins anywhere in one */
+    uint64_t newest[3] = {0, 0, 0};
+    int came_out;
+
+    oipc_rtp_strips_repaired(r, fec_k);
+    g_parts = few_parts;
+    g_next = (uint16_t)(65500u + offset);
+    for (unsigned n = 1; n <= 24; n++) {
+        for (int k = 0; k < 3; k++) {
+            for (unsigned i = 0; i < parts(n, k); i++, at++) {
+                const struct packet p = next(n, 3, k, i);
+
+                if (at % FEC_K == place && at / FEC_K % each == 0u && at != offset) {
+                    repaired = p;
+                } else {
+                    take(r, p);
+                }
+                if (at % FEC_K == FEC_K - 1u && repaired.len != 0u) {
+                    take(r, repaired);
+                    repaired.len = 0;
+                }
+            }
+        }
+    }
+    if (repaired.len != 0u) {
+        take(r, repaired);
+    }
+    oipc_rtp_flush(r);
+    came_out = g_n;
+    for (int i = 0; i < g_n; i++) {
+        expect(g_got[i].right && g_got[i].picture > newest[g_got[i].strip], "whole, and never behind a newer one of its place");
+        newest[g_got[i].strip] = g_got[i].picture;
+    }
+    oipc_rtp_destroy(r);
+    g_parts = NULL;
+    return 24 * 3 - came_out;
+}
+
+static void test_repair_in_time(void)
+{
+    for (unsigned each = 1; each <= 4; each += 3) {
+        int without = 0;
+        int with = 0;
+
+        for (unsigned place = 0; place < FEC_K; place++) {
+            for (unsigned offset = 0; offset < 5; offset++) {
+                without += lost_of_film(0, place, offset, each);
+                with += lost_of_film(FEC_K, place, offset, each);
+            }
+        }
+        printf("one packet repaired in every %u. block: of 2880 strips %d are lost without a wait, %d with it\n", each, without, with);
+        expect(without > 0, "the film shows what the wait is for");
+        expect(with == 0, "no strip is lost that the repair brought back");
+    }
+}
+
+static void test_wait_for_repair(void)
+{
+    struct oipc_rtp *r = begin_small(FEC_K);
+    struct packet p;
+
+    (void)small_picture(r, 1, -1);
+    p = small_picture(r, 2, 1);
+    expect(g_n == 7 && came(4, 2, 0) && came(5, 2, 2) && came(6, 2, 3), "the other places do not wait");
+    take(r, next(3, 4, 0, 0));
+    take(r, next(3, 4, 1, 0));
+    expect(g_n == 8 && came(7, 3, 0), "the next one of that place does");
+    take(r, next(3, 4, 2, 0));
+    expect(g_n == 9 && came(8, 3, 2), "and nobody waits for it");
+    take(r, p);
+    expect(g_n == 11 && came(9, 2, 1) && came(10, 3, 1), "the repaired one, and the one that waited for it");
+    take(r, next(3, 4, 3, 0));
+    expect(g_n == 12 && came(11, 3, 3), "and on");
+
+    /* lost for good: known when a packet of the next block is there */
+    (void)small_picture(r, 4, 1);
+    (void)small_picture(r, 5, -1);
+    expect(g_n == 18 && came(17, 5, 3), "it still may come");
+    take(r, next(6, 4, 0, 0));
+    expect(g_n == 19 && came(18, 6, 0), "still");
+    take(r, next(6, 4, 1, 0));
+    expect(g_n == 21 && came(19, 5, 1) && came(20, 6, 1), "now it cannot, and both go, in order");
+    oipc_rtp_destroy(r);
+
+    /* two places, and two pictures of one of them, wait for the same block */
+    r = begin_small(16);
+    (void)small_picture(r, 1, -1);
+    take(r, next(2, 4, 0, 0));
+    p = next(2, 4, 1, 0);
+    (void)next(2, 4, 2, 0);
+    take(r, next(2, 4, 3, 0));
+    (void)small_picture(r, 3, -1);
+    (void)small_picture(r, 4, -1);
+    expect(g_n == 10, "places 1 and 2 wait");
+    take(r, p);
+    expect(g_n == 13 && came(10, 2, 1) && came(11, 3, 1) && came(12, 4, 1), "one place comes, and does not take the other with it");
+    oipc_rtp_flush(r);
+    expect(g_n == 15 && came(13, 3, 2) && came(14, 4, 2), "at the end the rest comes out");
+    oipc_rtp_flush(r);
+    expect(g_n == 15, "once");
+    oipc_rtp_destroy(r);
+    g_parts = NULL;
+}
+
+/* Where every number came, or nothing says that one is missing, there is nothing to wait for. */
+static void test_no_wait_without_a_hole(void)
+{
+    struct oipc_rtp *r = begin_small(FEC_K);
+    struct packet p;
+
+    /* begins in the middle of a picture: what was before it will not come */
+    g_next++;
+    take(r, next(1, 4, 2, 0));
+    take(r, next(1, 4, 3, 0));
+    (void)small_picture(r, 2, -1);
+    expect(g_n == 6, "nobody waits for what was before the first packet");
+
+    /* not sent, and nothing in its place */
+    take(r, next(3, 4, 0, 0));
+    take(r, next(3, 4, 2, 0));
+    take(r, next(3, 4, 3, 0));
+    (void)small_picture(r, 4, -1);
+    expect(g_n == 13, "nobody waits for a strip that was not sent");
+
+    /* nor for one in whose place the closing packet came */
+    for (int k = 0; k < 3; k++) {
+        take(r, next(5, 4, k, 0));
+    }
+    p = closing(5, 3, g_next++, 0);
+    expect(oipc_rtp_input(r, p.b, p.len) == -1, "the closing packet is none of a strip");
+    (void)small_picture(r, 6, -1);
+    expect(g_n == 20 && came(19, 6, 3), "nor for one that the closing packet says will not come");
+
+    /* the closing packet can itself be what shows that a missing one is lost */
+    (void)small_picture(r, 7, 3);
+    (void)small_picture(r, 8, -1);
+    expect(g_n == 26, "strip 3 waits");
+    for (int k = 0; k < 3; k++) {
+        take(r, next(9, 4, k, 0));
+    }
+    expect(g_n == 29, "still");
+    p = closing(9, 3, g_next++, 0);
+    (void)oipc_rtp_input(r, p.b, p.len);
+    expect(g_n == 30 && came(29, 8, 3), "its number counts as received");
+    oipc_rtp_destroy(r);
+    g_parts = NULL;
+}
+
+/* The packets stop while a strip waits: it does not wait for ever. */
+static void test_wait_ends(void)
+{
+    struct oipc_rtp *r = begin_small(FEC_K);
+    struct packet p;
+
+    expect(oipc_rtp_strips_due(r, 5) == 0u, "nothing came, nothing waits");
+    (void)small_picture(r, 1, -1);
+    expect(oipc_rtp_strips_due(r, 1000) == 0u, "nothing waits");
+    p = small_picture(r, 2, 1);
+    (void)small_picture(r, 3, -1);
+    expect(g_n == 10 && oipc_rtp_strips_due(r, 2000) == 2000u + OIPC_RTP_STRIP_WAIT_US, "one waits, and says until when");
+    expect(oipc_rtp_strips_due(r, 1999u + OIPC_RTP_STRIP_WAIT_US) != 0u && g_n == 10, "not yet");
+    expect(oipc_rtp_strips_due(r, 2000u + OIPC_RTP_STRIP_WAIT_US) == 0u && g_n == 11 && came(10, 3, 1), "now it goes");
+    take(r, p);
+    expect(g_n == 11, "after that the repair comes too late");
+
+    /* the stream ends, or begins anew */
+    for (int i = 0; i < 2; i++) {
+        const int n = g_n;
+
+        (void)small_picture(r, 4u + 2u * (unsigned)i, 2);
+        (void)small_picture(r, 5u + 2u * (unsigned)i, -1);
+        expect(g_n == n + 6, "one waits, also right after a beginning");
+        if (i == 0) {
+            oipc_rtp_reset(r);
+        } else {
+            g_next = (uint16_t)(g_next - 30000u); /* another beginning, with older numbers, that nobody told */
+            (void)small_picture(r, 2000, -1);
+        }
+        expect(g_n >= n + 7 && came(n + 6, 5u + 2u * (unsigned)i, 2) && !g_got[n + 6].begins, "it belongs to what was before");
+    }
+    expect(came(g_n - 4, 2000, 0) && g_got[g_n - 4].begins, "then the new one");
+    oipc_rtp_destroy(r);
+    g_parts = NULL;
+}
+
 /* Any bytes in the header and the extension: nothing but the sanitizers to say that it went well, and then it works again */
-static void test_garbage(void)
+static void test_garbage(unsigned fec_k)
 {
     struct oipc_rtp *r = begin(OIPC_RTP_H265, 1);
     int n;
 
+    oipc_rtp_strips_repaired(r, fec_k);
     srand(1);
     g_seq0 = 0;
     for (unsigned i = 0; i < 60000u; i++) {
@@ -369,6 +636,9 @@ static void test_garbage(void)
         memcpy(exact + 1, p.b, p.len);
         (void)oipc_rtp_input(r, exact + 1, p.len);
         free(exact);
+        if (fec_k != 0u) {
+            (void)oipc_rtp_strips_due(r, i * 1000u);
+        }
         if (rand() % 2000 == 0) {
             rand() % 2 ? oipc_rtp_reset(r) : oipc_rtp_flush(r);
         }
@@ -377,6 +647,7 @@ static void test_garbage(void)
     g_seq0 = 9;
     for (unsigned p = 100; p < 110; p++) {
         give_strip(r, p, 0);
+        (void)oipc_rtp_strips_due(r, 100000000u + p * 100000u);
     }
     n = g_n;
     give_strip(r, 110, 0);
@@ -423,7 +694,12 @@ int main(void)
     test_closing_packet();
     test_beginning();
     test_usual_way();
-    test_garbage();
+    test_repair_in_time();
+    test_wait_for_repair();
+    test_no_wait_without_a_hole();
+    test_wait_ends();
+    test_garbage(0);
+    test_garbage(FEC_K);
     if (failures == 0) {
         puts("oipc_rtp_strips_test: OK");
     }

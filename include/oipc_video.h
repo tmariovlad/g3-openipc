@@ -62,6 +62,10 @@ void oipc_video_hold(struct oipc_video *v, int hold);
 /* See oipc_join_rate(); without it, OIPC_JOIN_RATE. Before the first strip, as oipc_video_hold(). */
 void oipc_video_rate(struct oipc_video *v, int pictures_per_second);
 
+/* See oipc_rtp_strips_repaired(), for which this is, and oipc_rtp_strips_due(). */
+void oipc_video_fec_k(struct oipc_video *v, unsigned fec_k);
+uint64_t oipc_video_strips_due(struct oipc_video *v, uint64_t now_us);
+
 /* 1: the decoder is open for pictures in strips, as `form` says. 0: whole pictures, or no decoder yet */
 int oipc_video_strips(const struct oipc_video *v, struct oipc_strips *form);
 struct oipc_video_strip_counts oipc_video_strip_counts(const struct oipc_video *v);

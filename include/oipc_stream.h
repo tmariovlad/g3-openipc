@@ -121,11 +121,14 @@ static inline enum oipc_stream_verdict oipc_stream_look(struct oipc_stream *s, c
     uint8_t type;
     int codec;
 
-    if (at == 0u) {
+    if (len < 12u || (pkt[0] >> 6) != 2u) {
         return OIPC_STREAM_OTHER;
     }
     ssrc = ((uint32_t)pkt[8] << 24) | ((uint32_t)pkt[9] << 16) | ((uint32_t)pkt[10] << 8) | pkt[11];
     type = pkt[1] & 0x7fu;
+    if (at == 0u) { /* nothing in it, but its sequence number is one of its stream */
+        return s->codec != OIPC_STREAM_UNKNOWN && ssrc == s->ssrc && type == s->type ? OIPC_STREAM_VIDEO : OIPC_STREAM_OTHER;
+    }
     codec = oipc_stream_payload_codec(pkt + at, len - at);
     if (s->codec != OIPC_STREAM_UNKNOWN && ssrc == s->ssrc && type == s->type &&
         (codec == OIPC_STREAM_UNKNOWN || codec == s->codec)) {

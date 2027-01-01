@@ -28,8 +28,10 @@ void oipc_rx_destroy(oipc_rx *rx);
 void oipc_rx_set_block_timeout(oipc_rx *rx, int timeout_ms);
 
 /*
- * Not 0: every packet is handed on when it comes, also those behind a hole, as wfb_rx does not do. What the repair brings back
- * then comes later than its neighbours, and nothing comes twice. For a receiver that sorts by itself.
+ * RTP packets of pictures in strips (docs/strips.md) are always handed on when they come, also those behind a hole, as wfb_rx does
+ * not do. What the repair brings back then comes later than its neighbours, and nothing comes twice. All others keep their order.
+ *
+ * Not 0: the same for all packets. Only for a receiver that sorts by itself, which oipc_view does not do with whole pictures.
  */
 void oipc_rx_set_early(oipc_rx *rx, int early);
 

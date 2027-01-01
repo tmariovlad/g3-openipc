@@ -50,8 +50,8 @@ struct oipc_rtp_cfg {
      * For packets with the header extension of docs/strips.md that says 2 to 4 strips, H.265 only. NULL: they are dropped.
      *
      * A strip comes out once its last missing packet is there, however late and whatever came out in between, unless a newer
-     * picture's same strip has come out before. Nothing waits. The settings above are not for strips: a strip with a hole never
-     * comes out, those after it do, and the picture number tells what is missing. All other packets go the usual way.
+     * picture's same strip has come out before (but see oipc_rtp_strips_repaired()). The settings above are not for strips: a strip
+     * with a hole never comes out, those after it do, and the picture number tells what is missing. All other packets go the usual way.
      */
     void (*on_strip)(void *ctx, const struct oipc_rtp_strip *strip, const uint8_t *data, size_t len);
 };
@@ -69,13 +69,30 @@ void oipc_rtp_destroy(struct oipc_rtp *rtp);
  */
 int oipc_rtp_input(struct oipc_rtp *rtp, const uint8_t *pkt, size_t len);
 
+/*
+ * For strips whose packets come as they were received, with repaired ones behind their neighbours. A strip is decoded from the one
+ * before it in the same place, which a repair would bring too late if the newer one went out first. So the newer one waits while that
+ * can happen: a block of the repair code has at most `fec_k` packets, and all its repair comes before the next block, so a packet that
+ * is missing `fec_k` behind the newest is lost for good. Other places do not wait. At most OIPC_RTP_STRIP_FEC_K; 0, the default: no wait.
+ */
+#define OIPC_RTP_STRIP_FEC_K 64u
+void oipc_rtp_strips_repaired(struct oipc_rtp *rtp, unsigned fec_k);
+
+/*
+ * The bound in time for that wait, if no packets come. To be called when all packets that are there were given to oipc_rtp_input(), and
+ * again at the time that it returns (0: nothing waits), with any clock that does not go back. Gives out what has waited for
+ * OIPC_RTP_STRIP_WAIT_US: more than a block of 8 packets takes at 60 pictures a second of 4 packets each.
+ */
+#define OIPC_RTP_STRIP_WAIT_US 50000u
+uint64_t oipc_rtp_strips_due(struct oipc_rtp *rtp, uint64_t now_us);
+
 /* The picture passed on last could not be decoded: counts as a damaged one. May be called from on_access_unit. */
 void oipc_rtp_picture_lost(struct oipc_rtp *rtp);
 
-/* Clears in-flight frames and reorder state; keeps learned parameter sets. */
+/* Clears in-flight frames and reorder state; keeps learned parameter sets. Strips that wait come out first. */
 void oipc_rtp_reset(struct oipc_rtp *rtp);
 
-/* Completes the current timestamp if the marker bit was lost. */
+/* Completes the current timestamp if the marker bit was lost, and gives out the strips that wait. */
 void oipc_rtp_flush(struct oipc_rtp *rtp);
 
 #ifdef __cplusplus

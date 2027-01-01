@@ -34,6 +34,8 @@
 #define OIPC_VIEW_CODEC_AUTO (-1)
 #define OIPC_VIEW_CODEC_BAD  (-2)
 #define OIPC_VIEW_TELL_US 10000000u
+/* Data packets of a repair block (wfb_tx -k): how far behind a packet of a strip can come, as oipc_rx does not hold those back. */
+#define OIPC_VIEW_FEC_K 8u
 #define OIPC_VIEW_UNREAD_MOST 16384u /* the socket holds fewer, but somebody may still be sending */
 
 static volatile sig_atomic_t g_stop;
@@ -96,9 +98,11 @@ static struct oipc_video *open_pipe(int codec)
 {
     const char *hold = getenv("OIPC_VIEW_HOLD");
     const char *rate = getenv("OIPC_VIEW_RATE");
+    const char *fec_k = getenv("OIPC_VIEW_FEC_K");
     struct oipc_video *pipe = oipc_video_create((enum oipc_rtp_codec)codec, 0, 0, hide_gui_cfg(), OIPC_VIEW_REORDER);
 
     oipc_video_hold(pipe, hold != NULL && strcmp(hold, "1") == 0);
+    oipc_video_fec_k(pipe, fec_k != NULL && *fec_k >= '0' && *fec_k <= '9' ? (unsigned)atoi(fec_k) : OIPC_VIEW_FEC_K);
     if (rate != NULL && *rate >= '0' && *rate <= '9') {
         oipc_video_rate(pipe, atoi(rate));
     }
@@ -227,7 +231,6 @@ static void view_shutdown(struct oipc_video *pipe)
     if (!pipe) {
         return;
     }
-    oipc_video_rtp_flush(pipe);
     dec = oipc_video_decoder(pipe);
     if (dec) {
         fpvos_video_show_ui(dec, 1);
@@ -326,6 +329,15 @@ static int run_loop(int port, int codec)
                 if (timeout_ms < 1) {
                     timeout_ms = 1;
                 }
+            }
+        }
+
+        {
+            /* Here all that came was read. A repair that is still in the socket is not too late, however long the decoder held us up. */
+            const uint64_t due = oipc_video_strips_due(pipe, now);
+
+            if (due != 0u && due - now < (uint64_t)timeout_ms * 1000u) {
+                timeout_ms = (int)((due - now + 999u) / 1000u);
             }
         }
 
@@ -452,6 +464,7 @@ static int run_loop(int port, int codec)
 
     unread = left_unread(fd);
     close(fd);
+    oipc_video_rtp_flush(pipe); /* before the counts are told, so that what comes out of it is in them */
     if (counts.packets != 0u) {
         tell(&counts, &stream, pipe);
     }
