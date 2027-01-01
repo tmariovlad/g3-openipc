@@ -64,7 +64,8 @@ oipc_onboard  (service/onboard/)    --+    wrxfwd_t     decrypt,    RTP         
   libraries at run time. Host tests replace them through `test/oipc_video_hal_fake.c`, so the vendor ABI is untested.
   Pictures that come in strips (RTP header extension of `include/oipc_strip_ext.h`) go `oipc_rtp` -> `oipc_join`, which rewrites the
   headers of up to four H.265 streams into one for one decoder; strip k of picture n has the number count * n + k (`include/oipc_strips.h`),
-  which is its pts. The joined VPS and SPS state the level of all strips together (`oipc_join_rate()`). `oipc_rx -E` hands packets on as they arrive, for strips; it is off and `oipc_session` does not set it.
+  which is its pts. The joined VPS and SPS state the level of all strips together (`oipc_join_rate()`).
+  `oipc_rx -E` hands packets on as they arrive, for strips; it is off and `oipc_session` does not set it.
 - **`oipc_play`** is started by hand only: it plays a film from a file through `oipc_view`, without key or radio; `-s` a film of strips.
 - **`service/onboard/`** is an OFDM receiver for 10 and 20 MHz, copied from Tinkerglass-Mod-Falcon. Its capture code has safety
   guards (armed check, locks, temperature watchdog, a guardian process that restores the stock radio), decided in

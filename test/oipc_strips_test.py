@@ -12,6 +12,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 import oipc_join_ref as ref
 from oipc_strip_streams import four, in_order
@@ -194,12 +195,42 @@ def test_repaired_packet():
         assert decoder_gets(sent).given == decoder_gets(flat(groups.values())).given
 
 
+def listens(port):
+    with open("/proc/net/udp") as f:
+        return port in {int(line.split()[1].split(":")[1], 16) for line in f.readlines()[1:]}
+
+
+def view_gets(packets, **more):
+    """Packets straight into oipc_view -> what it says"""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    view = subprocess.Popen([VIEW, "-p", str(port), "-c", "h265"], env=dict(os.environ, OIPC_VIEW_HIDE_GUI="0", **more),
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        for _ in range(250):
+            if listens(port):
+                break
+            time.sleep(0.02)
+        assert listens(port), "oipc_view does not listen"
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            for p in packets:
+                s.sendto(p, ("127.0.0.1", port))
+        time.sleep(1.0)
+    finally:
+        view.terminate()
+    return view.communicate(timeout=10)[0]
+
+
 def test_hold():
     strips, groups = packets_for(FORMS[0], poc_bits=8)  # strip 2 has a keyframe at 11
     sent = flat(g for x, g in groups.items() if x != (8, 2))
     r = decoder_gets(sent, hold=1)
     assert set(groups) - set(where(r, 4)) == {(8, 2), (9, 2), (10, 2)} and r.counts[1:] == (1, 0, 2, 0)
     assert set(groups) - set(where(decoder_gets(sent), 4)) == {(8, 2)}
+    for hold, waited in (("1", 2), ("0", 0)):
+        log = view_gets(sent, OIPC_VIEW_HOLD=hold)
+        assert f"given={95 - waited} lost=1 late=0 waited={waited} unusable=0\n" in log, (hold, log)
 
 
 def test_level():
