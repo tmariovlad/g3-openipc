@@ -84,5 +84,6 @@ g++ "${WFB_REF_CXXFLAGS[@]}" -std=gnu++11 \
 bash tools/make_vectors.sh "$work/vectors" "$work/wfb_tools"
 
 python3 test/oipc_rx_parity.py "$work/vectors" "$work/wfb_rx" "$work/oipc_rx" "$work/wfb_tools/wfb_tx"
+TMPDIR="$work" python3 test/oipc_rx_early_test.py "$work/vectors" "$work/oipc_rx" "$work/wfb_tools/wfb_tx"
 
 echo "lane-o-rx passed"

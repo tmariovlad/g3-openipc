@@ -2038,6 +2038,7 @@ static void run_fuzz_seed(uint32_t seed, unsigned rounds, const char *keypath, u
         if ((r & 3u) == 0u) {
             fuzz_wire_slop(r + seed);
         }
+        oipc_rx_set_early(rx_fuzz, (int)(r >> 2 & 1u));
         fuzz_rx_round(rx_fuzz, &fuzz_ctx, fuzz_pkt, pk_rx, sk_tx, rx_ch_fuzz);
         fuzz_rtp_round(h264, h265, &rtp_st, r);
     }

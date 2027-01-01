@@ -72,6 +72,7 @@ typedef struct {
     uint64_t block_idx;
     uint8_t **fragments;
     size_t *fragment_map;
+    uint8_t *handed_on; /* this fragment was, already */
     uint8_t fragment_to_send_idx;
     uint8_t has_fragments;
     uint64_t alloc_ts;
@@ -93,6 +94,7 @@ typedef struct oipc_rx {
     int rx_ring_alloc;
     uint64_t last_known_block;
     int block_timeout_ms;
+    bool early; /* hand packets on as they come, also those behind a hole */
 
     uint64_t epoch;
     uint32_t channel_id;
@@ -155,6 +157,16 @@ static void emit_fec_fragment(oipc_rx *rx, int ring_idx, int fragment_idx)
         send_to_socket(rx, payload, packet_size);
         rx->seen.sent++;
         RX_HIT(data_emit);
+    }
+}
+
+static void emit_once(oipc_rx *rx, int ring_idx, int fragment_idx)
+{
+    oipc_rx_ring_item *ring = &rx->rx_ring[ring_idx];
+
+    if (!ring->handed_on[fragment_idx]) {
+        ring->handed_on[fragment_idx] = 1;
+        emit_fec_fragment(rx, ring_idx, fragment_idx);
     }
 }
 
@@ -234,6 +246,8 @@ static void deinit_fec(oipc_rx *rx)
 
         free(item->fragment_map);
         item->fragment_map = NULL;
+        free(item->handed_on);
+        item->handed_on = NULL;
         if (item->fragments != NULL && n > 0) {
             for (i = 0; i < n; i++) {
                 free(item->fragments[i]);
@@ -274,7 +288,8 @@ static int init_fec(oipc_rx *rx, int k, int n)
         item->has_fragments = 0;
         item->fragments = calloc((size_t)n, sizeof(uint8_t *));
         item->fragment_map = calloc((size_t)n, sizeof(size_t));
-        if (item->fragments == NULL || item->fragment_map == NULL) {
+        item->handed_on = calloc((size_t)n, 1);
+        if (item->fragments == NULL || item->fragment_map == NULL || item->handed_on == NULL) {
             deinit_fec(rx);
             return -1;
         }
@@ -307,7 +322,7 @@ static void flush_ring(oipc_rx *rx)
 
         for (f_idx = item->fragment_to_send_idx; f_idx < rx->fec_k; f_idx++) {
             if (item->fragment_map[f_idx]) {
-                emit_fec_fragment(rx, i, f_idx);
+                emit_once(rx, i, f_idx);
             }
         }
         i = mod_n(i + 1, OIPC_RX_RING_SIZE);
@@ -331,7 +346,7 @@ static int rx_ring_push(oipc_rx *rx)
         RX_HIT(data_ring_evict);
         for (f_idx = front->fragment_to_send_idx; f_idx < rx->fec_k; f_idx++) {
             if (front->fragment_map[f_idx]) {
-                emit_fec_fragment(rx, rx->rx_ring_front, f_idx);
+                emit_once(rx, rx->rx_ring_front, f_idx);
             }
         }
     }
@@ -382,6 +397,7 @@ static int get_block_ring_idx(oipc_rx *rx, uint64_t block_idx)
             rx->rx_ring[ring_idx].has_fragments = 0;
             rx->rx_ring[ring_idx].alloc_ts = ts;
             memset(rx->rx_ring[ring_idx].fragment_map, 0, (size_t)rx->fec_n * sizeof(size_t));
+            memset(rx->rx_ring[ring_idx].handed_on, 0, (size_t)rx->fec_n);
         }
         return ring_idx;
     }
@@ -398,7 +414,7 @@ static void flush_blocks(oipc_rx *rx)
 
         for (f_idx = front->fragment_to_send_idx; f_idx < rx->fec_k; f_idx++) {
             if (front->fragment_map[f_idx]) {
-                emit_fec_fragment(rx, rx->rx_ring_front, f_idx);
+                emit_once(rx, rx->rx_ring_front, f_idx);
             }
         }
         close_block(rx, rx->rx_ring_front);
@@ -492,10 +508,14 @@ static void process_data_packet(oipc_rx *rx, const uint8_t *buf, size_t size, co
     p->fragment_map[fragment_idx] = (size_t)decrypted_len;
     p->has_fragments++;
 
+    if (rx->early && fragment_idx < (uint8_t)rx->fec_k) {
+        emit_once(rx, ring_idx, fragment_idx);
+    }
+
     if (ring_idx == rx->rx_ring_front) {
         while (p->fragment_to_send_idx < (uint8_t)rx->fec_k &&
                p->fragment_map[p->fragment_to_send_idx]) {
-            emit_fec_fragment(rx, ring_idx, p->fragment_to_send_idx);
+            emit_once(rx, ring_idx, p->fragment_to_send_idx);
             p->fragment_to_send_idx++;
         }
         if (p->fragment_to_send_idx == (uint8_t)rx->fec_k) {
@@ -516,7 +536,7 @@ static void process_data_packet(oipc_rx *rx, const uint8_t *buf, size_t size, co
 
             for (f_idx = front->fragment_to_send_idx; f_idx < rx->fec_k; f_idx++) {
                 if (front->fragment_map[f_idx]) {
-                    emit_fec_fragment(rx, rx->rx_ring_front, f_idx);
+                    emit_once(rx, rx->rx_ring_front, f_idx);
                 }
             }
             rx->rx_ring_front = mod_n(rx->rx_ring_front + 1, OIPC_RX_RING_SIZE);
@@ -543,7 +563,7 @@ static void process_data_packet(oipc_rx *rx, const uint8_t *buf, size_t size, co
             if (!p->fragment_map[p->fragment_to_send_idx]) {
                 break;
             }
-            emit_fec_fragment(rx, ring_idx, p->fragment_to_send_idx);
+            emit_once(rx, ring_idx, p->fragment_to_send_idx);
             p->fragment_to_send_idx++;
         }
         if (p->fragment_to_send_idx == (uint8_t)rx->fec_k) {
@@ -715,6 +735,13 @@ void oipc_rx_set_block_timeout(oipc_rx *rx, int timeout_ms)
     }
 }
 
+void oipc_rx_set_early(oipc_rx *rx, int early)
+{
+    if (rx != NULL) {
+        rx->early = early != 0;
+    }
+}
+
 void oipc_rx_flush(oipc_rx *rx)
 {
     if (rx != NULL) {
@@ -883,7 +910,8 @@ static void usage(const char *prog)
 {
     fprintf(stderr,
             "Usage: %s -a listen_port [-K keypair] [-c client_host] [-u client_port]\n"
-            "       [-e epoch] [-i link_id] [-p radio_port] [-T block_timeout_ms]\n",
+            "       [-e epoch] [-i link_id] [-p radio_port] [-T block_timeout_ms] [-E]\n"
+            "  -E  hand packets on as they arrive: what the repair brings back comes late, and once\n",
             prog);
 }
 
@@ -897,10 +925,11 @@ int main(int argc, char **argv)
     uint32_t link_id = 0;
     uint8_t radio_port = 0;
     int block_timeout = 0;
+    int early = 0;
     oipc_rx *rx = NULL;
     int opt;
 
-    while ((opt = getopt(argc, argv, "K:a:c:u:e:i:p:T:h")) != -1) {
+    while ((opt = getopt(argc, argv, "K:a:c:u:e:i:p:T:Eh")) != -1) {
         switch (opt) {
         case 'K':
             keypair = optarg;
@@ -926,6 +955,9 @@ int main(int argc, char **argv)
         case 'T':
             block_timeout = atoi(optarg);
             break;
+        case 'E':
+            early = 1;
+            break;
         default:
             usage(argv[0]);
             return 1;
@@ -943,6 +975,7 @@ int main(int argc, char **argv)
         return 1;
     }
     rx->block_timeout_ms = block_timeout;
+    oipc_rx_set_early(rx, early);
 
     signal(SIGPIPE, SIG_IGN);
     {
