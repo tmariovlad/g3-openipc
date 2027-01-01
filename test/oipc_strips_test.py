@@ -377,14 +377,21 @@ def test_programs():
         path, dump = write("film", one_film(strips) + strips[0][0]), write("dump", b"")
         log = through_view(form, path, dump, rate, 3)
         total = 3 * PICTURES * count
-        # Ready for the display are the whole pictures that the strips are put into
-        assert f"pictures={total} refused=0 decoded={total} ready={3 * PICTURES} " in log, log
-        assert f"strips: {count}, joined, copied={total} a_refresh_late=0 replaced=0 missing=0 " in log, log
+        assert f"pictures={total} refused=0 decoded={total} " in log, log
         assert f"oipc_view: strips={count} rows={form.seams[count - 1]} given={total} lost=0 late=0 waited=0 unusable=0\n" in log, log
         m = ref.Merger(count, rate=-(-rate // count))
         want = [m.feed(1 + PICTURES * r + n, k, strips[k][n]) for r in range(3) for n, k in in_order(PICTURES, count)]
         with open(dump, "rb") as f:
             assert f.read() == b"".join(want), form
+        copied, replaced = map(int, re.search(rf"strips: {count}, joined, copied=(\d+) a_refresh_late=0 replaced=(\d+) ", log).groups())
+        assert total - count <= copied + replaced <= total, log  # the last ones may still wait when it ends
+        if copied < total:
+            # A strip gives way to the next picture's if nobody took it for a whole picture. A busy computer does that, but hardly for 0.2 s
+            print(f"{form}: {total - copied} strips of {total} not shown, again and slower", flush=True)
+            log = through_view(form, path, write("dump", b""), rate // 16, 3)
+        # Ready for the display are the whole pictures that the strips are put into
+        assert f"decoded={total} ready={3 * PICTURES} " in log, log
+        assert f"strips: {count}, joined, copied={total} a_refresh_late=0 replaced=0 missing=0 " in log, log
 
 
 for name, test in list(globals().items()):

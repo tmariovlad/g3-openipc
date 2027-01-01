@@ -275,6 +275,8 @@ int main(int argc, char **argv)
     CHECK(fake_seen.torn <= fake_seen.raced);
     if (!direct && !lock) {
         CHECK(r.mixed == 0.0);
+        (void)fpvos_video_strip_status(v, line, sizeof line);
+        CHECK(strstr(line, " replaced=0 missing=0 ") != NULL); /* without a panel to wait for none is left out */
     } /* else a strip that is not there in time is left out, and its rows stay as they were */
     if (lock && !loss && !busy) {
         CHECK(r.once > (direct ? 95.0 : 90.0)); /* joined ones that come after their refresh are not shown, 2 in 100 */
