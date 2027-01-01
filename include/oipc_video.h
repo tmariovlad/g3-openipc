@@ -46,7 +46,7 @@ enum oipc_video_state {
 /* How many strips of pictures came, and what became of them */
 struct oipc_video_strip_counts {
     unsigned given;    /* to the decoder */
-    unsigned lost;     /* never came whole */
+    unsigned lost;     /* never came whole. Known when a later one of the same place comes, so what is missing at the very end is not in it */
     unsigned late;     /* came behind what the decoder already had of the same strip */
     unsigned waited;   /* could not be used before the strip's next keyframe */
     unsigned unusable; /* damaged, or coded in a way that cannot be joined */

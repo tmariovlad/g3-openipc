@@ -49,8 +49,8 @@ def play(film, settings, name, slow=SLOW):
                                          **{key: "1" for key in settings}))
         try:
             time.sleep(0.5)
-            subprocess.run([PLAY, "-n", "-p", port, "-r", str(90 * n // slow), "-l", str(rounds), "-s", ",".join(map(str, film.tops)), film.path],
-                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60 * slow)
+            sent = subprocess.run([PLAY, "-n", "-p", port, "-r", str(90 * n // slow), "-l", str(rounds), "-s", ",".join(map(str, film.tops)), film.path],
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60 * slow, text=True).stdout
             time.sleep(0.5)
             view.send_signal(signal.SIGTERM)
             assert view.wait(timeout=20) == 0
@@ -59,6 +59,8 @@ def play(film, settings, name, slow=SLOW):
                 view.kill()
         log.seek(0)
         text = log.read()
+    packets = re.search(r" packets=(\d+) ", sent).group(1)
+    assert f"oipc_view: packets={packets} " in text and "\noipc_view: unread=0\n" in text, f"sent {packets}:\n{text}"
     total = rounds * film.pictures * n
     assert f"strips={n} rows={film.rows} given={total} lost=0 late=0 waited=0 unusable=0" in text, text
     assert f"refused=0 decoded={total} " in text and "errors=0" in text, text

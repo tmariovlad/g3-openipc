@@ -34,6 +34,7 @@
 #define OIPC_VIEW_CODEC_AUTO (-1)
 #define OIPC_VIEW_CODEC_BAD  (-2)
 #define OIPC_VIEW_TELL_US 10000000u
+#define OIPC_VIEW_UNREAD_MOST 16384u /* the socket holds fewer, but somebody may still be sending */
 
 static volatile sig_atomic_t g_stop;
 #ifdef OIPC_VIEW_TEST
@@ -203,6 +204,22 @@ static void tell(const struct view_counts *c, const struct oipc_stream *stream, 
     }
 }
 
+/* What still waits in the socket when it ends. Nobody looks at these packets, so this count alone says that they were there. */
+static unsigned left_unread(int fd)
+{
+    unsigned n = 0;
+    uint8_t byte;
+
+    while (n < OIPC_VIEW_UNREAD_MOST) {
+        if (recv(fd, &byte, sizeof byte, MSG_DONTWAIT) >= 0) {
+            n++;
+        } else if (errno != EINTR) {
+            break;
+        }
+    }
+    return n;
+}
+
 static void view_shutdown(struct oipc_video *pipe)
 {
     struct fpvos_video_out *dec;
@@ -265,6 +282,7 @@ static int run_loop(int port, int codec)
     uint64_t last_rx_us = 0;
     int had_rx = 0;
     int exit_code = 0;
+    unsigned unread;
 
     fd = open_listen_socket(port);
     if (fd < 0) {
@@ -432,9 +450,13 @@ static int run_loop(int port, int codec)
         }
     }
 
+    unread = left_unread(fd);
     close(fd);
     if (counts.packets != 0u) {
         tell(&counts, &stream, pipe);
+    }
+    if (counts.packets != 0u || unread != 0u) {
+        fprintf(stderr, "oipc_view: unread=%u\n", unread);
     }
     view_shutdown(pipe);
     return exit_code;

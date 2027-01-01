@@ -8,6 +8,7 @@ import collections
 import os
 import random
 import re
+import signal
 import socket
 import struct
 import subprocess
@@ -222,8 +223,15 @@ def listens(port):
         return port in {int(line.split()[1].split(":")[1], 16) for line in f.readlines()[1:]}
 
 
-def view_gets(packets, **more):
-    """Packets straight into oipc_view -> what it says"""
+def nothing_unread(log, **sent):
+    """Every packet that was sent has to be in the viewer's counts: one that vanished elsewhere is no fault of the strips."""
+    n = sent.get("packets") or int(re.search(r"oipc_play: sent pictures=\d+ packets=(\d+) ", log).group(1))
+    read, unread = (int(x) for x in re.search(r"oipc_view: packets=(\d+) [^$]*^oipc_view: unread=(\d+)$", log, re.M).groups())
+    assert (read, unread) == (n, 0), f"sent {n}, read {read}, left unread {unread}:\n{log}"
+
+
+def view_gets(packets, held=(), **more):
+    """Packets straight into oipc_view -> what it says. `held`: more of them, which come while it is held up, until it is told to end"""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
@@ -238,10 +246,37 @@ def view_gets(packets, **more):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             for p in packets:
                 s.sendto(p, ("127.0.0.1", port))
-        time.sleep(1.0)
+            time.sleep(1.0)
+            if held:
+                view.send_signal(signal.SIGSTOP)
+                for p in held:
+                    s.sendto(p, ("127.0.0.1", port))
     finally:
         view.terminate()
+        view.send_signal(signal.SIGCONT)
     return view.communicate(timeout=10)[0]
+
+
+def test_left_unread():
+    """The viewer is held up, and then told to end: it says how much it did not look at, which no other count can show."""
+    sent = flat(packets_for(THREE)[1].values())
+    log = view_gets(sent[:60], held=sent[60:])
+    assert "oipc_view: packets=60 " in log and f"\noipc_view: unread={len(sent) - 60}\n" in log, log
+    log = view_gets(sent)
+    nothing_unread(log, packets=len(sent))
+
+
+def test_gap_at_a_beginning():
+    """After a silence everything begins anew, but the picture numbers of an air unit that kept running say what was missed."""
+    _, groups = packets_for(THREE)
+    before, after = ([p for (n, _), g in groups.items() for p in g if n in some] for some in (range(10), range(16, PICTURES)))
+    assert decoder_gets(before + after).counts.lost == 18
+    assert decoder_gets(before + [b"R"] + after).counts.lost == 18
+    assert decoder_gets(before + [b"R"] + [p for p in after if ext(p).strip != 1]).counts.lost == 12
+    # more than a camera makes in that time, or numbers that go back: it was switched on again, and nobody knows what was missed
+    far = [p[:20] + struct.pack(">H", ext(p).picture + 300) + p[22:] for p in after]
+    assert decoder_gets(before + [b"R"] + far).counts.lost == 0
+    assert decoder_gets(after + [b"R"] + before).counts.lost == 0
 
 
 def test_hold():
@@ -392,6 +427,7 @@ def test_programs():
         path, dump = write("film", one_film(strips) + strips[0][0]), write("dump", b"")
         log = through_view(form, path, dump, rate, 3)
         total = 3 * PICTURES * count
+        nothing_unread(log)
         assert f"pictures={total} refused=0 decoded={total} " in log, log
         assert f"oipc_view: strips={count} rows={form.seams[count - 1]} given={total} lost=0 late=0 waited=0 unusable=0\n" in log, log
         m = ref.Merger(count, rate=-(-rate // count))

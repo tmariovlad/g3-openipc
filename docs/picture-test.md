@@ -75,6 +75,7 @@ At the end, and every 10 seconds, `oipc_view` writes a line; `oipc_play` writes 
 ```text
 oipc_play: sent pictures=1800 packets=11529 codec=H.265 in 30.1 s
 oipc_view: packets=11529 other_streams=0 codec=H.265 size=1280x720 pictures=1800 refused=0 decoded=1800 ready=1800 skipped=0 errors=0
+oipc_view: unread=0
 ```
 
 These are counts. Whether the picture is right, only somebody who looks can tell: it moves evenly, has the right colours, and
@@ -86,7 +87,8 @@ DJI's menus still open over it.
 | `... has the video decoder open` | That program uses the decoder. If nothing of the list above is open, write down its name; `-f` starts anyway |
 | `core.display gui_hide lease unavailable` | tinkerglass does not run, or Real View is open |
 | `dlopen failed`, `missing ...` | DJI's library is not what `oipc_view` expects: another firmware |
-| `packets=` smaller than what was sent | The socket's buffer is too small for the time in which the decoder opens |
+| `packets=` and `unread=` together smaller than what was sent | The socket's buffer is too small for the time in which the decoder opens |
+| `unread=` not 0, in the last line | So many packets still waited when `oipc_view` was told to end: it was held up, and no other count has them |
 | `pictures=` counts up, `decoded=0` | The decoder gets the film and gives nothing back |
 | `decoded=` counts up, nothing on the screen | The fault is behind the decoder: `ready=`, `errors=` |
 

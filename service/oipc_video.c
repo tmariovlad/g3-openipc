@@ -24,6 +24,11 @@
 /* So many pictures in a row without a free buffer, after 200 ms of waiting each (-2), or refused for another reason. */
 #define OIPC_VIDEO_STALLED_FULL 5u
 #define OIPC_VIDEO_STALLED_REFUSED 60u
+/* The stream begins anew after a silence. Picture numbers that go on by no more than a camera can have made meanwhile are those of the
+ * same air unit, and say what was missed; after a longer silence it was more likely switched off and on. */
+#define OIPC_VIDEO_GAP_US 30000000u
+#define OIPC_VIDEO_GAP_PICTURE_US 4000u
+#define OIPC_VIDEO_GAP_LEAST 32u
 
 struct oipc_video {
     struct oipc_rtp *rtp;
@@ -44,6 +49,9 @@ struct oipc_video {
     int told_unusable;
     struct oipc_strips form;
     uint64_t newest[OIPC_STRIPS_MAX];
+    uint64_t before[OIPC_STRIPS_MAX]; /* the newest before the stream began anew, until the first one of that strip after it; 0: none */
+    unsigned gap_most;                /* more pictures than this between the two: another stream */
+    uint64_t strip_us;                /* when the last strip came */
     struct oipc_video_strip_counts count;
 };
 
@@ -177,6 +185,34 @@ static int open_for_strips(struct oipc_video *v, int known, int width, int heigh
     return open_decoder(v, width, height);
 }
 
+/* Counts what is missing between this strip and the one before it in the same place */
+static void count_lost(struct oipc_video *v, const struct oipc_rtp_strip *s)
+{
+    const uint64_t now = mono_us();
+    const int k = s->strip;
+
+    if (s->begins) {
+        const uint64_t quiet = now - v->strip_us;
+
+        v->gap_most = quiet < OIPC_VIDEO_GAP_US ? OIPC_VIDEO_GAP_LEAST + (unsigned)(quiet / OIPC_VIDEO_GAP_PICTURE_US) : 0u;
+        for (int i = 0; i < OIPC_STRIPS_MAX; i++) {
+            v->before[i] = v->newest[i] != 0u ? v->newest[i] : v->before[i];
+            v->newest[i] = 0u;
+        }
+    }
+    v->strip_us = now;
+    if (v->newest[k] != 0u) {
+        v->count.lost += (unsigned)(s->picture - v->newest[k] - 1u);
+    } else if (v->before[k] != 0u) {
+        /* Over a beginning only the 16 bits that the packets carry go on */
+        const unsigned missed = (uint16_t)(s->picture - v->before[k] - 1u);
+
+        v->count.lost += missed <= v->gap_most ? missed : 0u;
+    }
+    v->before[k] = 0u;
+    v->newest[k] = s->picture;
+}
+
 static void on_strip(void *ctx, const struct oipc_rtp_strip *s, const uint8_t *data, size_t len)
 {
     struct oipc_video *v = ctx;
@@ -206,12 +242,8 @@ static void on_strip(void *ctx, const struct oipc_rtp_strip *s, const uint8_t *d
     }
     if (s->begins) {
         oipc_join_reset(v->join);
-        memset(v->newest, 0, sizeof v->newest);
     }
-    if (v->newest[s->strip] != 0u) {
-        v->count.lost += (unsigned)(s->picture - v->newest[s->strip] - 1u);
-    }
-    v->newest[s->strip] = s->picture;
+    count_lost(v, s);
 
     switch (oipc_join_feed(v->join, s->strip, s->picture, data, len, &au, &au_len)) {
     case OIPC_JOIN_GIVE:
