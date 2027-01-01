@@ -25,7 +25,8 @@ bash tools/check_build.sh ELF...      # size budget (3 MiB) and allowed NEEDED o
 
 - `host-tests.sh` picks up any new `test/lane-*.sh` by itself. It also compiles every `build.bins` program with only
   the flags and include directories `mod.json` declares, so a new source file must be added there too.
-- The full run takes several minutes. The slow lanes are `lane-o-rx.sh` (under 2 minutes), `lane-o-onb-port.sh`,
+- The full run takes some 15 minutes. The slow lanes are `lane-o-panel-lock.sh` and `lane-o-panel-strips.sh` (3 to 4 minutes each, mostly
+  waiting; cases can be named as arguments), `lane-o-rx.sh` (under 2 minutes), `lane-o-onb-port.sh`,
   `lane-o-onb-wfb.sh`, `lane-o-probe.sh` and `lane-o-vectors.sh` (each about a minute or less); the others take seconds.
 - There is no separate linter: project sources compile with `-Wall -Wextra -Werror`.
 - Tests need Linux (ELF, `/proc`, `prctl`, GNU `ld --wrap`). On Windows use WSL and a checkout with LF line endings
@@ -52,7 +53,7 @@ oipc_onboard  (service/onboard/)    --+    wrxfwd_t     decrypt,    RTP         
 - **`oipc_session`** (menu entry `toggle`) polls the config file, the USB adapter and the key `gs.key` in the mod's
   data directory, and restarts children with backoff. Changing `source` restarts all children; `channel`,
   `width_mhz`, `antennas` or `link_id` restart the radio and `oipc_rx`, only if they change what those programs get, and for
-  `oipc_onboard` only once they stayed the same for 2 s; `codec` restarts only `oipc_view`. `oipc_onboard` failed if it ends within
+  `oipc_onboard` only once they stayed the same for 2 s; `codec`, `panel_lock` or `strip_form` restart only `oipc_view`. `oipc_onboard` failed if it ends within
   150 s; after five such failures in a row it is not started again until a setting, the key or the menu switch changes. Its exit
   code 3 (`OIPC_ONBOARD_EXIT_REFUSED`: the radio was not touched) does not count. The toggle's state file also has the
   text that the mod's page shows (`home` and `page` in `mod.json`). Without a valid key
@@ -62,6 +63,15 @@ oipc_onboard  (service/onboard/)    --+    wrxfwd_t     decrypt,    RTP         
   libsodium. `lane-o-rx.sh` compares its output with the real `wfb_rx`.
 - **`oipc_view`** goes `oipc_rtp` (RTP to Annex-B) -> `oipc_video` -> `video_out`, which `dlopen`s the DJI vendor
   libraries at run time. Host tests replace them through `test/oipc_video_hal_fake.c`, so the vendor ABI is untested.
+- **The panel's timing** (`service/panel_out.c`, setting `panel_lock`, off by default): `video_out.c` measures the camera's rate
+  (`include/oipc_cadence.h`) and has the panel refresh with it (`include/fpvos_panel.h`). Before the first change it starts
+  `oipc_view panel-guard`, which puts DJI's timing back however the viewer ends. Never change the timing without it, and never
+  add a second place that does: a timing that stays behind ends in a restart of the goggles.
+- **Pictures in strips** (`include/oipc_strips.h`, `fpvos_video_open_strips()`): one decoder gets all strips, the 2D unit copies each
+  into a picture of our own. Either the picture is shown when it is complete, or (`strip_form` `direct`, off by default) strips are
+  written into the picture on the panel while it reads other rows (`include/oipc_beam.h`). Nothing may assume four strips or that
+  neighbours share equally many rows. `fpvos_video_submit_strip()` is fpvOS's older way with a decoder for each strip, which
+  has stopped goggles: do not use it.
 - **`oipc_play`** is started by hand only: it plays a film from a file through `oipc_view`, without key or radio.
 - **`service/onboard/`** is an OFDM receiver for 10 and 20 MHz, copied from Tinkerglass-Mod-Falcon. Its capture code has safety
   guards (armed check, locks, temperature watchdog, a guardian process that restores the stock radio), decided in
@@ -83,6 +93,9 @@ mode behind `tools/run_wfb_tx_guard.sh`, and `tools/make_ofdm_vectors.py` turns 
 - **Settings live in several places:** `config` in `mod.json`, `include/oipc_settings.h`, `service/oipc_settings.c`, and
   the expected values in `test/oipc_mod_manifest_test.py`, which checks `mod.json` against the header. A new one also
   goes into `service/oipc_session.c` (environment, child's arguments, the comparison that restarts the children).
+- **`test/oipc_panel_fake.c` is a model**, written from what other projects report of the panel. If goggles show otherwise, correct
+  the model first, see the tests fail, then the code. Its lanes run in slowed time (`test/oipc_slow_clock.c`, `OIPC_SLOW`), and
+  `test/panel_cases.sh` repeats a case that only came too late: on a busy computer that is normal, on an idle one it is not.
 - **`mod.json` is under test.** `tools/check_build.sh` and `test/mod_build_manifest.py` both require a fixed phrase in
   its `description` ("has never run on them", to be changed after the first run on goggles), require `oipc_onboard` with
   every source of `service/onboard/` in `build.bins`, and require that `oipc_usb` is absent. One `.cpp` entry there breaks
@@ -107,6 +120,8 @@ mode behind `tools/run_wfb_tx_guard.sh`, and `tools/make_ofdm_vectors.py` turns 
   libusb pins.
 - [docs/picture-test.md](docs/picture-test.md): `oipc_play`, a test film on the goggles before any start of the radio: how to
   make one with ffmpeg, what has to be off, what each message means.
+- [docs/panel-lock.md](docs/panel-lock.md): first run of the locked panel and of strips (quarters) written into the shown picture:
+  order of steps, what each count in the log means, when to stop, how DJI's timing is put back by hand (`panel-guard`).
 - [docs/usb-probe.md](docs/usb-probe.md): `tools/usb_probe.sh`, which checks on the goggles whether the USB-C port can
   be a host (OTG) for the RTL8812EU adapter.
 - [docs/onboard-radio.md](docs/onboard-radio.md): what an OpenIPC air unit transmits and what the onboard decoder
