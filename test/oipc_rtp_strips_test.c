@@ -204,6 +204,61 @@ static void test_holes(void)
     oipc_rtp_destroy(r);
 }
 
+/* What the sender puts in place of a last strip that will not come: the marker, and no payload */
+static struct packet closing(unsigned picture, int strip, uint16_t seq, int last)
+{
+    const struct oipc_strip_ext e = {4, strip, last, 0, (uint16_t)picture, 896, {0, 224, 448, 672}};
+    struct packet p = make(picture, strip, 0);
+
+    p.b[1] |= 0x80;
+    p.b[2] = (uint8_t)(seq >> 8);
+    p.b[3] = (uint8_t)seq;
+    oipc_strip_ext_write(p.b + 12, &e);
+    p.len = 12 + OIPC_STRIP_EXT_SIZE;
+    return p;
+}
+
+static void test_closing_packet(void)
+{
+    /* the second example of docs/strips.md, from the extension on */
+    static const uint8_t known[OIPC_STRIP_EXT_SIZE] = {0x51, 0x53, 0x00, 0x04, 0x14, 0x30, 0x00, 0x00, 0x00, 0x07,
+                                                       0x03, 0x80, 0x00, 0x00, 0x00, 0xe0, 0x01, 0xc0, 0x02, 0xa0};
+    struct oipc_rtp *r = begin(OIPC_RTP_H265, 1);
+    struct packet p = closing(7, 3, 0, 0);
+
+    expect(p.len == 32u && memcmp(p.b + 12, known, sizeof known) == 0, "the closing packet, as others know it");
+
+    g_seq0 = 65400;
+    for (unsigned n = 1; n < 40; n++) {
+        for (int k = 0; k < 3; k++) {
+            give_strip(r, n, k);
+            expect(came(g_n - 1, n, k), "a strip beside one that is missing");
+        }
+        if (n % 10u != 0u) {
+            give_strip(r, n, 3);
+            expect(came(g_n - 1, n, 3), "the last strip");
+        } else {
+            const int before = g_n;
+
+            p = closing(n, 3, (uint16_t)(g_seq0 + (n * 4u + 3u) * PACKETS), 0);
+            (void)oipc_rtp_input(r, p.b, p.len);
+            expect(g_n == before, "the closing packet is no strip");
+            g_seq0 = (uint16_t)(g_seq0 - (PACKETS - 1u)); /* one number used, not five */
+        }
+    }
+    expect(g_n == 39 * 4 - 3, "only the strips that were not sent are missing");
+    for (int i = 1; i < g_n; i++) {
+        expect(!g_got[i].begins, "and nothing begins anew");
+    }
+
+    /* Even marked as the strip's last packet it does not pass for an empty strip, which would shut out the real one. */
+    p = closing(40, 3, (uint16_t)(g_seq0 + (40u * 4u + 3u) * PACKETS), 1);
+    (void)oipc_rtp_input(r, p.b, p.len);
+    give_strip(r, 40, 3);
+    expect(came(g_n - 1, 40, 3), "a packet without payload says nothing about the strip");
+    oipc_rtp_destroy(r);
+}
+
 static void test_beginning(void)
 {
     struct oipc_rtp *r = begin(OIPC_RTP_H265, 1);
@@ -365,6 +420,7 @@ int main(void)
     test_in_order();
     test_late();
     test_holes();
+    test_closing_packet();
     test_beginning();
     test_usual_way();
     test_garbage();

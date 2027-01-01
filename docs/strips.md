@@ -54,6 +54,9 @@ As before (RFC 7798, one SSRC and one sequence for all), with these rules:
 - The strips of a picture go out one after the other, from the top, with the same time stamp. A strip begins with a new packet.
 - **The marker bit is only on the last packet of the last strip.** `wfb_tx` closes its repair block there; a block for each
   strip would cost a repair packet for each.
+- **If the last strip will not come, a packet without payload carries the marker in its place** ("the closing packet", below), sent as
+  soon as the sender knows. Without it the block stays open, and a loss in the other strips is repaired much later. After it nothing more of that
+  picture may be sent. It is not needed if another strip than the last is missing, or if nothing of the picture was sent.
 - **The extension is frozen.** Other receivers than this one, and air units, are written against it, so no byte of it may change its meaning;
   another layout needs another version number. `test/oipc_rtp_strips_test.c` pins the bytes of the example below.
 - Every packet has the header extension (RFC 3550, 5.3.1): the X bit is set, and after the 12 bytes of the header follow 20 bytes,
@@ -83,6 +86,18 @@ Example: picture 7, strip 2 of four, its first and only packet, 1600x896:
 00 00 00 e0  01 c0 02 a0                 first rows 0, 224, 448, 672
 02 01 ...                                the payload, as in RFC 7798
 ```
+
+The closing packet of the same picture, if strip 3 is missing. It is an ordinary packet of 32 bytes with the next sequence number, the picture's time
+stamp, the marker, the missing strip's number, packet 0, and the bit for the strip's last packet **not** set:
+
+```text
+90 e0 12 35  00 01 5f 90  aa bb cc dd    RTP header with the X bit and the marker
+51 53 00 04  14 30 00 00  00 07 03 80    version 1, 4 strips; strip 3, not last; packet 0; picture 7, 896 rows
+00 00 00 e0  01 c0 02 a0                 first rows 0, 224, 448, 672
+```
+
+**A packet without payload says nothing about a strip: a receiver drops it,** whatever its extension says. Its sequence number counts
+as received.
 
 ## What the receiver does
 
