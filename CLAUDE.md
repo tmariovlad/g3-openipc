@@ -25,8 +25,8 @@ bash tools/check_build.sh ELF...      # size budget (3 MiB) and allowed NEEDED o
 
 - `host-tests.sh` picks up any new `test/lane-*.sh` by itself. It also compiles every `build.bins` program with only
   the flags and include directories `mod.json` declares, so a new source file must be added there too.
-- The full run takes some 15 minutes. The slow lanes are `lane-o-panel-lock.sh`, `lane-o-panel-strips.sh` and `lane-o-panel-film.sh` (2 to 4 minutes each, mostly
-  waiting; the first two take cases as arguments), `lane-o-rx.sh` (under 2 minutes), `lane-o-onb-port.sh`,
+- The full run takes some 10 minutes. The slow lanes are `lane-o-panel-film.sh` (over 2 minutes, mostly
+  waiting), `lane-o-rx.sh` (under 2 minutes), `lane-o-panel-guard.sh`, `lane-o-onb-port.sh`,
   `lane-o-onb-wfb.sh`, `lane-o-probe.sh` and `lane-o-vectors.sh` (each about a minute or less); the others take seconds.
 - There is no separate linter: project sources compile with `-Wall -Wextra -Werror`.
 - Tests need Linux (ELF, `/proc`, `prctl`, GNU `ld --wrap`). On Windows use WSL and a checkout with LF line endings
@@ -98,8 +98,8 @@ mode behind `tools/run_wfb_tx_guard.sh`, and `tools/make_ofdm_vectors.py` turns 
   the expected values in `test/oipc_mod_manifest_test.py`, which checks `mod.json` against the header. A new one also
   goes into `service/oipc_session.c` (environment, child's arguments, the comparison that restarts the children).
 - **`test/oipc_panel_fake.c` is a model**, written from what other projects report of the panel. If goggles show otherwise, correct
-  the model first, see the tests fail, then the code. Its lanes run in slowed time (`test/oipc_slow_clock.c`, `OIPC_SLOW`), and
-  `test/panel_cases.sh` repeats a case that only came too late: on a busy computer that is normal, on an idle one it is not.
+  the model first, see the tests fail, then the code. `lane-o-panel-lock.sh` and `lane-o-panel-strips.sh` run in virtual time
+  (`test/oipc_virtual_clock.c`): a call that waits and is not wrapped there stops their clock, and the case is ended after 5 minutes.
 - **`mod.json` is under test.** `tools/check_build.sh` and `test/mod_build_manifest.py` both require a fixed phrase in
   its `description` ("has never run on them", to be changed after the first run on goggles), require `oipc_onboard` with
   every source of `service/onboard/` in `build.bins`, and require that `oipc_usb` is absent. One `.cpp` entry there breaks

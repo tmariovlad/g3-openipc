@@ -40,7 +40,8 @@ struct fake_conf {
     unsigned decode_more_us; /* up to so much more, */
     unsigned decode_late_us; /* and one in ten up to so much on top */
     unsigned copy_us;        /* a call of the 2D unit: fixed, */
-    double copy_row_us;      /* and for each row */
+    double copy_row_us;      /* and for each row; */
+    unsigned copy_late_us;   /* one in 100 up to so much more */
     unsigned wake_us;        /* a thread that waits for the sync wakes up to so much later, */
     unsigned wake_late_us;   /* and one time in 20 up to so much */
     unsigned latch_us;       /* a picture handed over later than this before the sync waits for the next */
@@ -56,7 +57,6 @@ struct fake_seen {
     unsigned starved;        /* the decoder had no free buffer */
     unsigned draws;
     unsigned raced;          /* the 2D unit wrote rows of the shown picture while the panel read them */
-    unsigned raced_in_time;  /* the same, though the writing took no longer than it should: nobody was held up */
     unsigned torn;           /* refreshes that showed rows of two pictures within one strip */
     unsigned refreshes;
     unsigned overrun;        /* the 2D unit was asked for rows that are not there */

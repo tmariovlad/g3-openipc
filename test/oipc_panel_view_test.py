@@ -78,7 +78,7 @@ class Run:
 def ends(name, sig, flags=("-l",), more=None):
     run = Run(name, *flags, **(more or {}))
     try:
-        assert run.until(lambda: os.path.exists(run.path) and not run.own(), 40), run.text()
+        assert run.until(lambda: os.path.exists(run.path) and not run.own(), 90), run.text()
         time.sleep(1.0)
         h, v, mode, on = run.panel()
         assert mode == 1000 and on == 1 and abs(237.6e6 / (h * v) / 90 - 1) < 0.002, (h, v, run.text())

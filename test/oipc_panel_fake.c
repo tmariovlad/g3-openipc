@@ -344,7 +344,7 @@ static void refresh(double at, double row_us)
 {
     void *back[64];
     void *fb;
-    int n = 0, take = -1, strip = -1, torn = 0, before_late = 0;
+    int n = 0, take = -1, strip = -1, torn = 0;
     uint32_t in_strip = NOTHING;
     const unsigned k = fake_seen.refreshes++;
 
@@ -374,22 +374,19 @@ static void refresh(double at, double row_us)
     }
     for (int y = D.y; fb && fake_conf.scan_rows > 0 && y < D.y + (int)U32(fb, FRM_H) && y < 1080 && !D.stop; y += fake_conf.scan_rows) {
         uint32_t stamp[2];
-        int looked_late;
 
         fake_sleep_to(at + (BLANK + y) * row_us);
         if (!P->on) {
             break;
         }
         memcpy(stamp, row_at(fb, y - D.y, 0), sizeof stamp);
-        looked_late = fake_now() > at + (BLANK + y) * row_us + 150.0; /* this thread was held up: the real panel never is */
         for (int s = 0; s < fake_strip_n; s++) {
             if (y >= fake_strip_row[s] && y < fake_strip_row[s + 1]) {
-                if (s == strip && stamp[0] != in_strip && !looked_late && !before_late) {
+                if (s == strip && stamp[0] != in_strip) {
                     torn = 1;
                 }
                 strip = s;
                 in_strip = stamp[0];
-                before_late = looked_late;
             }
         }
         if (rows_file) {
@@ -656,7 +653,7 @@ static int fake_draw(void *inst, void *param)
         memcpy(stamp, row_at(from, (int)src.y, 0), sizeof stamp);
         fake_on_copy(stamp[0], (int)stamp[1], (int)U32(from, FRM_H), (int)dst.y, (int)dst.h);
     }
-    usleep(fake_conf.copy_us);
+    usleep(fake_conf.copy_us + (fake_conf.copy_late_us && rnd() % 100u == 0u ? upto(fake_conf.copy_late_us) : 0u));
     for (uint32_t r = 0; r < dst.h; r++) {
         const int y = (int)(src.y + (crop ? r : r * src.h / dst.h)), d = (int)(dst.y + r);
         uint8_t *a = row_at(from, y, 0), *b = row_at(to, d, 0);
@@ -672,7 +669,6 @@ static int fake_draw(void *inst, void *param)
     }
     if (read_within(to, (int)dst.y, (int)dst.h, t0, fake_now())) {
         fake_seen.raced++;
-        fake_seen.raced_in_time += fake_now() - t0 < fake_conf.copy_us + dst.h * fake_conf.copy_row_us + 400.0;
     }
     p->result = 0;
     busy--;

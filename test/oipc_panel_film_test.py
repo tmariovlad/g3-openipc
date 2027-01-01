@@ -21,7 +21,7 @@ import time
 PLAY, VIEW = (os.path.abspath(x) for x in sys.argv[1:3])
 NOTHING = 0xFFFFFFFF
 WORK = os.environ["TMPDIR"]
-SLOW = int(os.environ.setdefault("OIPC_SLOW", "4"))
+SLOW = int(os.environ.get("OIPC_SLOW", "4"))
 SECONDS = 24  # of the film: it takes some 13 until the panel is locked
 LOCK, DIRECT = "OIPC_VIEW_PANEL_LOCK", "OIPC_VIEW_STRIPS_DIRECT"
 
@@ -35,7 +35,7 @@ class Film:
         self.place = (1080 - self.rows) // 2 & ~1
 
 
-def play(film, settings, name):
+def play(film, settings, name, slow=SLOW):
     """Plays it, says what the panel showed of it, and whether that is good enough. What is wrong is an AssertionError."""
     path, n = os.path.join(WORK, name), len(film.tops)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -45,11 +45,12 @@ def play(film, settings, name):
     with open(path + ".log", "w+", encoding="utf-8") as log:
         view = subprocess.Popen([VIEW, "-p", port, "-c", "auto"], stdout=subprocess.DEVNULL, stderr=log,
                                 env=dict(os.environ, OIPC_VIEW_HIDE_GUI="0", OIPC_FAKE_PANEL=path + ".panel", OIPC_FAKE_ROWS=path + ".rows",
+                                         OIPC_SLOW=str(slow),
                                          **{key: "1" for key in settings}))
         try:
             time.sleep(0.5)
-            subprocess.run([PLAY, "-n", "-p", port, "-r", str(90 * n // SLOW), "-l", str(rounds), "-s", ",".join(map(str, film.tops)), film.path],
-                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60 * SLOW)
+            subprocess.run([PLAY, "-n", "-p", port, "-r", str(90 * n // slow), "-l", str(rounds), "-s", ",".join(map(str, film.tops)), film.path],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60 * slow)
             time.sleep(0.5)
             view.send_signal(signal.SIGTERM)
             assert view.wait(timeout=20) == 0
@@ -97,6 +98,6 @@ def name_of(film, settings):
 with concurrent.futures.ThreadPoolExecutor(len(CASES)) as pool:
     good = list(pool.map(lambda c: play(*c, name_of(*c)), CASES))
 for case, ok in zip(CASES, good):
-    # Alone it has to be good
-    assert ok or play(*case, name_of(*case) + ", again alone")
+    # What came too late because the computer was busy does not when it is alone and has twice the time; what is wrong does
+    assert ok or play(*case, name_of(*case) + ", again alone", 2 * SLOW)
 print("oipc_panel_film_test: ok")

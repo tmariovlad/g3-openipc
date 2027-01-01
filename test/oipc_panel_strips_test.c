@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /*
- * Pictures in strips on the made-up panel (oipc_panel_fake.c), in time that passes slower: every row that the panel reads is
+ * Pictures in strips on the made-up panel (oipc_panel_fake.c), in virtual time (oipc_virtual_clock.c): every row that the panel reads is
  * looked at. Is it the right row, of the right strip, whole, and how old is it?
  *
  * Arguments: a size (1600x896 in four, in two, in four that share rows; 1280x720 in four; 640x480 in four, in three; 1920x1080 in two), direct or joined, lock or free, and what
- * happens: nothing, loss, late, refuse. Ends with 1 if something came later than it should, with 3 if something is wrong.
+ * happens: nothing, loss, late, refuse, busy (a copy now and then takes much longer).
  */
 #define _GNU_SOURCE
 #include "oipc_panel_fake.h"
@@ -17,9 +17,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#define CHECK_(x, with) do { if (!(x)) { fprintf(stderr, "%s:%d: not so: %s\n", __FILE__, __LINE__, #x); failed |= with; } } while (0)
-#define CHECK(x) CHECK_(x, 3)
-#define IN_TIME(x) CHECK_(x, 1) /* a busy computer can be the reason */
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: not so: %s\n", __FILE__, __LINE__, #x); failed = 1; } } while (0)
 #define PICTURES 8192u
 #define ROW_US   11.79 /* the camera's, 1600x896 */
 
@@ -189,7 +187,7 @@ int main(int argc, char **argv)
     struct result r;
     fpvos_video_out *v;
     unsigned from, kept = 0, changed = 0;
-    int direct, lock, loss, refuse, late, reported;
+    int direct, lock, loss, refuse, late, busy, reported;
     char line[200];
     const char *at;
 
@@ -209,6 +207,8 @@ int main(int argc, char **argv)
     loss = !strcmp(argv[4], "loss") ? 3 : 0;
     late = !strcmp(argv[4], "late");
     refuse = !strcmp(argv[4], "refuse");
+    busy = !strcmp(argv[4], "busy");
+    fake_conf.copy_late_us = busy ? 4000 : 0;
     if (!q.count) {
         return 2;
     }
@@ -230,10 +230,10 @@ int main(int argc, char **argv)
     v = fpvos_video_open_strips(FPVOS_CODEC_HEVC, &q, 0, (q.height + 31) & ~31, 0); /* coded in blocks of 32 rows */
     CHECK(v != NULL);
     if (!v) {
-        return 3;
+        return 1;
     }
     stream(v, 90.42, lock ? 18.0 : 2.0, 0);
-    IN_TIME(fake_panel_own() == !lock);
+    CHECK(fake_panel_own() == !lock);
     from = seens;
     late_strip = late ? (unsigned)oipc_strips_number(q.count, next_picture + 90u, 1) : 0u;
     stream(v, 90.42, 5.0, loss);
@@ -251,10 +251,10 @@ int main(int argc, char **argv)
     for (int k = 0; k < q.count; k++) {
         fprintf(stderr, " %.1f", r.age[k]);
     }
-    fprintf(stderr, " ms; written while read: %u (%u not held up), by its own count %d; torn %u\n", fake_seen.raced,
-            fake_seen.raced_in_time, reported, fake_seen.torn);
+    fprintf(stderr, " ms; written while read: %u, by its own count %d; torn %u\n", fake_seen.raced,
+            reported, fake_seen.torn);
 
-    IN_TIME(rows_read > 10000u && seens - from > 400u);
+    CHECK(rows_read > 10000u && seens - from > 400u);
     CHECK(wrong == 0u);
     for (uint32_t n = 1u; n + 2u < next_picture; n++) {
         int all = 1;
@@ -266,22 +266,21 @@ int main(int argc, char **argv)
         whole_ones += (unsigned)all;
     }
     CHECK(odd_ones == 0u);
-    IN_TIME(whole_ones * 100u > next_picture * (loss ? 90u : 97u));
+    CHECK(whole_ones * 100u > next_picture * (loss ? 90u : 97u));
     CHECK(fake_seen.overrun == 0u);
     CHECK(fake_seen.starved == 0u);
-    /* A busy computer holds a thread up now and then, in the middle of a copy. Else none may be read while it is written: that is
-     * being wrong about where the panel reads. */
-    CHECK(fake_seen.raced_in_time <= 2u);
-    CHECK((int)fake_seen.raced <= reported + reported / 4 + 4);
-    IN_TIME(reported * 50 <= (int)next_picture * q.count && fake_seen.torn <= fake_seen.raced);
+    /* Only a copy that takes longer than any before it can be read while it is written, and the program knows of it */
+    CHECK(busy || fake_seen.raced == 0u);
+    CHECK((int)fake_seen.raced <= reported + 2 && reported <= (busy ? 100 : 0));
+    CHECK(fake_seen.torn <= fake_seen.raced);
     if (!direct && !lock) {
         CHECK(r.mixed == 0.0);
     } /* else a strip that is not there in time is left out, and its rows stay as they were */
-    if (lock && !loss) {
-        IN_TIME(r.once > (direct ? 95.0 : 90.0)); /* joined ones that come after their refresh are not shown, 2 in 100 */
-        IN_TIME(r.mixed < 5.0);
+    if (lock && !loss && !busy) {
+        CHECK(r.once > (direct ? 95.0 : 90.0)); /* joined ones that come after their refresh are not shown, 2 in 100 */
+        CHECK(r.mixed < 5.0);
     }
-    if (direct && lock && !loss && !refuse) {
+    if (direct && lock && !loss && !refuse && !busy) {
         double wait[OIPC_STRIPS_MAX], least = 1e9;
 
         /* The camera and the panel each have their time from strip to strip, so only one strip has nothing to wait for: that is some 3 ms
@@ -291,7 +290,7 @@ int main(int argc, char **argv)
             least = fmin(least, wait[k]);
         }
         for (int k = 0; k < q.count; k++) {
-            IN_TIME(r.age[k] < 10.5 + wait[k] - least);
+            CHECK(r.age[k] < 10.5 + wait[k] - least);
         }
     }
     if (loss) { /* a strip that never came: its rows are an older picture's, and those of the other strips are not */
@@ -303,15 +302,15 @@ int main(int argc, char **argv)
             }
         }
         fprintf(stderr, "  strips that stayed while the next one changed: %u, that changed: %u\n", kept, changed);
-        IN_TIME(kept > 20u && changed > 1000u);
-        IN_TIME(r.once > 85.0); /* nor does a lost strip cost the others their refresh */
+        CHECK(kept > 20u && changed > 1000u);
+        CHECK(r.once > 85.0); /* nor does a lost strip cost the others their refresh */
     }
     if (late) { /* only its own rows are a refresh late, and only once */
         for (unsigned i = from + 1u; i < seens; i++) {
             changed += seen[i].n[1] + 1u == seen[i].n[0] && seen[i].n[0] == late_strip / (unsigned)q.count;
-            IN_TIME(seen[i].n[1] + 2u > seen[i].n[0]);
+            CHECK(seen[i].n[1] + 2u > seen[i].n[0]);
         }
-        IN_TIME(changed == 1u);
+        CHECK(changed == 1u);
     }
     if (refuse) {
         (void)fpvos_video_strip_status(v, line, sizeof line);

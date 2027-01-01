@@ -1,33 +1,34 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# For the lanes that run one program many times in slowed time, a case each:
-#   panel_cases PROGRAM DIRECTORY CASE...
-# A case ends with 0: as it should be; 1: something came too late; else it is wrong. All at once they want a computer that has time
-# for them, so those that end with 1 run again, alone and slower, two times at most. What is wrong is not tried again,
-# and that is also what the sanitizers find: by themselves they would end with 1.
+# For the lanes that run a program on the made-up panel in virtual time (oipc_virtual_clock.c):
+#   panel_build OUT FLAG... TEST.c
+#   panel_cases PROGRAM DIRECTORY CASE...   all at once; a case is the program's arguments
+panel_build() {
+  local out=$1 f wrap=()
+  shift
+  for f in dlopen dlsym dlerror clock_gettime clock_nanosleep usleep pthread_cond_wait pthread_cond_timedwait pthread_cond_signal \
+    pthread_cond_broadcast pthread_create pthread_join; do
+    wrap+=("-Wl,--wrap=$f")
+  done
+  cc -std=c11 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DOIPC_VIEW_TEST -Iinclude -Itest "$@" \
+    service/oipc_{rtp,join,video,view}.c service/{video_out,panel_out,fpvos_enlarge}.c test/oipc_panel_fake.c test/oipc_virtual_clock.c \
+    -o "$out" "${wrap[@]}" -lpthread -ldl -lm
+}
+
+export ASAN_OPTIONS=detect_leaks=0 # the display's memory is never freed on purpose
+
 panel_cases() {
-  local program=$1 dir=$2 bad=0 i r again pids=()
-  local slow=${OIPC_SLOW:-4}
+  local program=$1 dir=$2 bad=0 i pids=()
   shift 2
-  export ASAN_OPTIONS=detect_leaks=0:exitcode=99 UBSAN_OPTIONS=exitcode=99 # the display's memory is never freed on purpose
   local cases=("$@")
   for i in "${!cases[@]}"; do
     # shellcheck disable=SC2086 # a case is several arguments
-    OIPC_SLOW=$slow OIPC_FAKE_PANEL="$dir/panel-$i" "$program" ${cases[$i]} >"$dir/log-$i" 2>&1 &
+    OIPC_FAKE_PANEL="$dir/panel-$i" timeout 300 "$program" ${cases[$i]} >"$dir/log-$i" 2>&1 &
     pids+=($!)
   done
   for i in "${!cases[@]}"; do
-    r=0
-    wait "${pids[$i]}" || r=$?
+    wait "${pids[$i]}" || bad=1
     echo "-- ${cases[$i]}"
     cat "$dir/log-$i"
-    for again in 1 2; do
-      [ "$r" = 1 ] || break
-      echo "-- ${cases[$i]}: too late for something, again alone ($again)"
-      r=0
-      # shellcheck disable=SC2086
-      OIPC_SLOW=$((slow + slow / 2)) OIPC_FAKE_PANEL="$dir/panel-$i-$again" "$program" ${cases[$i]} 2>&1 || r=$?
-    done
-    [ "$r" = 0 ] || bad=1
   done
   return "$bad"
 }

@@ -1,27 +1,17 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# The panel locked to the camera, against a made-up panel, in slowed time. Run from repo root.
+# The panel locked to the camera, against a made-up panel, in virtual time. Run from repo root.
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$REPO_ROOT"
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-
-cc -std=c11 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -DOIPC_VIEW_TEST -Iinclude -Itest \
-  service/oipc_{rtp,join,video,view}.c service/{video_out,panel_out}.c \
-  service/fpvos_enlarge.c test/oipc_panel_fake.c test/oipc_slow_clock.c test/oipc_panel_lock_test.c \
-  -o "$work/test" \
-  -Wl,--wrap=dlopen -Wl,--wrap=dlsym -Wl,--wrap=dlerror -Wl,--wrap=clock_gettime -Wl,--wrap=clock_nanosleep \
-  -Wl,--wrap=usleep -Wl,--wrap=pthread_cond_timedwait \
-  -lpthread -ldl -lm
-
-# They mostly wait, so all at once
 # shellcheck source=test/panel_cases.sh
 . test/panel_cases.sh
+
+panel_build "$work/lock" test/oipc_panel_lock_test.c
 cases=(90.42 60.0 98.9 too_fast switched_off stops changes late mends refused)
 [ $# = 0 ] || cases=("$@")
-panel_cases "$work/test" "$work" "${cases[@]}"
+panel_cases "$work/lock" "$work" "${cases[@]}"
 echo "lane-o-panel-lock: ok"
