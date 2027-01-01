@@ -8,294 +8,23 @@ joined as well, and decoded by one decoder: all four strips must come out as fro
 """
 import os
 import random
-import shutil
 import struct
-import subprocess
 import sys
 
 import oipc_join_ref as ref
+from oipc_strip_streams import Settings, four, in_order
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
+from make_strip_film import FILMS, decode, encode, feed, ffmpeg, have_encoder, join as run_join  # noqa: E402
 
 PLAIN, CHECKED = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 GIVE, WAIT, LATE, BAD = 1, 0, -1, -2
 FIRST = 7  # the number of the first picture
 
 
-def feed(strip, picture, au):
-    return b"F" + struct.pack(">BQI", strip, picture, len(au)) + au
-
-
-def join(records, strips=4, hold=0, program=None):
+def join(records, strips=4, hold=0, program=None, rate=None):
     """-> [(result, bytes)] for each fed access unit"""
-    r = subprocess.run([program or CHECKED, str(strips), str(hold)], input=b"".join(records), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    assert r.returncode == 0, r.stderr.decode(errors="replace")
-    out, at = [], 0
-    while at < len(r.stdout):
-        rc, n = struct.unpack_from(">bI", r.stdout, at)
-        out.append((rc, r.stdout[at + 5:at + 5 + n]))
-        at += 5 + n
-    return out
-
-
-# ---- streams made here ----
-
-class Settings:
-    """One way to code: everything random that the headers can say."""
-
-    def __init__(self, rng, **fixed):
-        self.__dict__.update(
-            w=rng.choice((64, 640, 1280, 1600)), h=rng.choice((64, 192, 232)), sub=rng.choice((0, 0, 2)), sps_id=rng.choice((0, 0, 3)),
-            pps_id=rng.choice((0, 0, 5)), poc_bits=rng.choice((4, 8, 16)), dpb=rng.choice((1, 2, 6)), each=rng.randrange(2),
-            ctb=rng.choice((4, 5, 6)), scaling=rng.randrange(3), sao=rng.randrange(2), pcm=rng.randrange(2), sets=rng.choice((0, 1, 2, 5)),
-            tmvp=rng.randrange(2), crop=rng.randrange(2), vui=rng.randrange(2), dependent=rng.randrange(2), output=rng.randrange(2),
-            extra=rng.choice((0, 0, 2)), cabac=rng.randrange(2), refs=rng.choice((1, 1, 3)), chroma_qp=rng.randrange(2), wpp=rng.randrange(2),
-            across=rng.randrange(2), dbf=rng.randrange(2), dbf_override=rng.randrange(2), dbf_off=rng.randrange(2), lists=rng.randrange(2),
-            slices=rng.choice((1, 1, 1, 3)), pps_scaling=rng.randrange(2), escape=rng.randrange(2))
-        self.__dict__.update(fixed)
-        self.rng = rng
-
-    def header(self, t):
-        w = ref.Writer()
-        w.u(t << 9 | 1, 16)
-        return w
-
-    def done(self, w):
-        w.trail()
-        return ref.escape(w.bytes())
-
-    def scaling_list(self, w):
-        for size in range(4):
-            for _ in range(0, 6, 3 if size == 3 else 1):
-                if self.rng.randrange(2):
-                    w.u(0, 1)
-                    w.ue(0)
-                    continue
-                w.u(1, 1)
-                if size > 1:
-                    w.se(self.rng.randrange(-7, 200))
-                for _ in range(min(64, 1 << 4 + 2 * size)):
-                    w.se(self.rng.randrange(-128, 128))
-
-    def vps(self):
-        w = self.header(ref.VPS)
-        w.u(0x0C01FFFF, 32)
-        w.u(self.rng.randrange(1 << 16), 16)
-        return self.done(w)
-
-    def sps(self):
-        w = self.header(ref.SPS)
-        w.u(0, 4)
-        w.u(self.sub, 3)
-        w.u(1, 1)
-        w.u(0x01600000 if self.escape else 0x01611111, 32)  # with zeros: the emulation prevention has work
-        w.u(0x900000 if self.escape else 0x911111, 32)
-        w.u(0, 24)
-        w.u(93, 8)
-        for _ in range(self.sub):
-            w.u(3, 2)
-        if self.sub:
-            w.u(0, 2 * (8 - self.sub))
-        for _ in range(self.sub):
-            w.u(1, 88)
-            w.u(60, 8)
-        w.ue(self.sps_id)
-        w.ue(1)
-        w.ue(self.w)
-        w.ue(self.h)
-        w.u(self.crop, 1)
-        if self.crop:
-            for v in (0, 0, 0, 4):
-                w.ue(v)
-        w.ue(0)
-        w.ue(0)
-        w.ue(self.poc_bits - 4)
-        w.u(self.each, 1)
-        for _ in range(self.sub + 1 if self.each else 1):
-            w.ue(self.dpb)
-            w.ue(0)
-            w.ue(2)
-        w.ue(0)
-        w.ue(self.ctb - 3)
-        for v in (0, 3, 1, 1):
-            w.ue(v)
-        w.u(self.scaling > 0, 1)
-        if self.scaling:
-            w.u(self.scaling > 1, 1)
-            if self.scaling > 1:
-                self.scaling_list(w)
-        w.u(1, 1)
-        w.u(self.sao, 1)
-        w.u(self.pcm, 1)
-        if self.pcm:
-            w.u(0x77, 8)
-            w.ue(0)
-            w.ue(1)
-            w.u(1, 1)
-        w.ue(self.sets)
-        self.own = []
-        for i in range(self.sets):
-            self.own.append(self.put_set(w, i))
-        w.u(0, 1)
-        w.u(self.tmvp, 1)
-        w.u(1, 1)
-        w.u(self.vui, 1)
-        if self.vui:
-            w.u(0, 30)
-            w.u(1, 9)
-        w.u(0, 1)
-        return self.done(w)
-
-    def put_set(self, w, i):
-        """Set 0 is the picture before; the others say the same and more, some by way of the set before them."""
-        if i == 0:
-            out = [(-1, 1)]
-        elif i % 2:
-            w.u(1, 1)  # from the set before, moved by -1, which gives (-2) and (-1)
-            w.u(1, 1)
-            w.ue(0)
-            for _ in self.own[i - 1]:
-                w.u(0, 1)
-                w.u(0, 1)
-            w.u(1, 1)
-            return [(-1, 1)]
-        else:
-            w.u(0, 1)
-            out = [(-1, 1), (-3, 0), (4, 0)]
-        w.ue(sum(d < 0 for d, _ in out))
-        w.ue(sum(d > 0 for d, _ in out))
-        before = 0
-        for d, used in out:
-            before = 0 if d > 0 > before else before
-            w.ue(abs(d - before) - 1)
-            w.u(used, 1)
-            before = d
-        return out
-
-    def pps(self):
-        w = self.header(ref.PPS)
-        w.ue(self.pps_id)
-        w.ue(self.sps_id)
-        w.u(self.dependent, 1)
-        w.u(self.output, 1)
-        w.u(self.extra, 3)
-        w.u(1, 1)
-        w.u(self.cabac, 1)
-        w.ue(self.refs - 1)
-        w.ue(0)
-        w.se(-3)
-        w.u(0, 2)
-        w.u(1, 1)
-        w.ue(1)
-        w.se(2)
-        w.se(-2)
-        w.u(self.chroma_qp, 1)
-        w.u(0, 3)
-        w.u(0, 1)
-        w.u(self.wpp, 1)
-        w.u(self.across, 1)
-        w.u(self.dbf, 1)
-        if self.dbf:
-            w.u(self.dbf_override, 1)
-            w.u(self.dbf_off, 1)
-            if not self.dbf_off:
-                w.se(1)
-                w.se(-1)
-        w.u(self.pps_scaling, 1)
-        if self.pps_scaling:
-            self.scaling_list(w)
-        w.u(self.lists, 1)
-        w.ue(0)
-        w.u(0, 2)
-        return self.done(w)
-
-    def slice(self, n, at, since_idr, kind, nal, **odd):
-        """Slice number `at` of picture n. `odd`: what the joiner must refuse"""
-        w, key = self.header(nal), nal in (19, 20)
-        w.u(at == 0, 1)
-        if nal >= 16:
-            w.u(0, 1)
-        w.ue(odd.get("pps_id", self.pps_id))
-        if at:
-            if self.dependent:
-                w.u(0, 1)
-            size = 1 << self.ctb
-            bits = ref.log2_up(((self.w + size - 1) // size) * ((self.h + size - 1) // size))
-            w.u(min(at, (1 << bits) - 1), bits)
-        w.u(0, self.extra)
-        w.ue(kind)
-        if self.output:
-            w.u(1, 1)
-        if not key:
-            w.u(since_idr & (1 << self.poc_bits) - 1, self.poc_bits)
-            if self.sets and "delta" not in odd:
-                w.u(1, 1)
-                w.u(n % self.sets, ref.log2_up(self.sets))
-            else:
-                w.u(0, 1)
-                if self.sets:
-                    w.u(0, 1)
-                w.ue(1)
-                w.ue(0)
-                w.ue(odd.get("delta", 1) - 1)
-                w.u(1, 1)
-            if self.tmvp:
-                w.u(1, 1)
-        if self.sao:
-            w.u(n % 2, 1)
-            w.u(at % 2, 1)
-        if kind == 1:
-            w.u(self.refs != 1, 1)
-            if self.refs != 1:
-                w.ue(0)
-            if self.cabac:
-                w.u(1, 1)
-            w.ue(2)
-        w.se(n % 9 - 4)
-        if self.chroma_qp:
-            w.se(1)
-            w.se(-1)
-        off = self.dbf and self.dbf_off
-        if self.dbf and self.dbf_override:
-            w.u(n % 3 == 0, 1)
-            if n % 3 == 0:
-                off = n % 2
-                w.u(off, 1)
-                if not off:
-                    w.se(2)
-                    w.se(-2)
-        if self.across and ((self.sao and (n % 2 or at % 2)) or not off):
-            w.u(1, 1)
-        if self.wpp:
-            w.ue(0)
-        w.trail()
-        # coded data with zeros: after the header, emulation prevention has to begin anew
-        data = bytes(self.rng.choice((0, 0, 0, 1, 2, 3, 77, 255)) for _ in range(self.rng.choice((3, 40, 900)))) + b"\x80"
-        return ref.escape(w.bytes() + data)
-
-    def stream(self, pictures, keys):
-        """-> access units; `keys`: at these pictures a keyframe. Some of them are CRA pictures, which have an order count"""
-        sets = [self.vps(), self.sps(), self.pps()]
-        out, idr = [], 0
-        for n in range(pictures):
-            key = n in keys
-            nal = (19 if n % 2 == 0 else 21) if key else 1
-            idr = n if nal == 19 else idr
-            kinds = [2] * self.slices if key else [2 if self.slices > 1 and (n + k) % 4 == 0 else 1 for k in range(self.slices)]
-            units = (sets if key else []) + [b"\x4e\x01\x05\x01\x11\x80"] * (n % 5 == 1)  # with an SEI now and then
-            out.append(ref.annexb(units + [self.slice(n, k, n - idr, kind, nal) for k, kind in enumerate(kinds)]))
-        return out
-
-
-def four(seed, pictures=24, apart=True, **fixed):
-    """Four strips with the same settings, their later keyframes at different times"""
-    rng = random.Random(seed)
-    s = Settings(rng, **fixed)
-    sets = (s.vps(), s.sps(), s.pps())
-    s.vps, s.sps, s.pps = (lambda x=x: x for x in sets)
-    return [s.stream(pictures, {0} | ({5 + 3 * k, 14 + 2 * k} if apart else set())) for k in range(4)]
-
-
-def in_order(pictures, strips=4):
-    return [(n, k) for n in range(pictures) for k in range(strips)]
+    return run_join(program or CHECKED, records, strips, hold, rate)
 
 
 def check_buffer(units):
@@ -312,15 +41,16 @@ def test_same_bytes_as_the_reference():
     seen = {}
     for seed in range(150):
         strips = 4 if seed % 5 else 1 + seed // 5 % 3
-        s = four(seed)[:strips]
+        s = four(seed, strips=strips)
         rng = random.Random(seed)
         order = in_order(24, strips)
         if seed % 3 == 1:
             order = [x for x in order if x[0] == 0 or rng.random() > 0.04]
-        if seed % 3 == 2 and strips == 4:  # late: behind up to two later strips
-            order = [x for _, x in sorted((i + (rng.choice((0, 0, 0, 2.5)) if x[0] else 0), x) for i, x in enumerate(order))]
-        m, want = ref.Merger(strips), []
-        got = join([feed(k, FIRST + n, s[k][n]) for n, k in order], strips)
+        if seed % 3 == 2:  # late: behind up to two later strips
+            order = [x for _, x in sorted((i + (rng.choice((0, 0, 0, strips - 1.5)) if x[0] else 0), x) for i, x in enumerate(order))]
+        rate = rng.choice((0, 30, 90, 500))
+        m, want = ref.Merger(strips, rate=rate), []
+        got = join([feed(k, FIRST + n, s[k][n]) for n, k in order], strips, rate=rate)
         for (n, k), (rc, au) in zip(order, got):
             want = m.feed(FIRST + n, k, s[k][n])
             assert rc == (GIVE if want else WAIT), (seed, n, k, rc, au)
@@ -328,6 +58,32 @@ def test_same_bytes_as_the_reference():
             seen[rc] = seen.get(rc, 0) + 1
         check_buffer([au for rc, au in got if rc == GIVE])
     assert seen[GIVE] > 10000, seen
+
+
+def levels(au):
+    """The first two parameter sets of an access unit -> what each says about level and buffers"""
+    vps, sps = (ref.unescape(x) for x in ref.nals(au)[:2])
+    assert (vps[0] >> 1, sps[0] >> 1) == (ref.VPS, ref.SPS)
+    r = ref.Reader(vps, 28)
+    sub = r.u(3)
+    r.u(17)
+    ref.read_ptl(r, sub)
+    r.u(1)
+    return vps[17], sps[14], r.ue() + 1, ref.Sps(ref.nals(au)[1]).dpb[0][0] + 1
+
+
+def test_level():
+    """All strips go through one decoder, so the stream says the level of all together: 30 times the level's number."""
+    for w, h, strips, rate, level in (
+        (1600, 240, 4, 90, 150), (1600, 224, 4, 90, 123), (1600, 256, 4, 90, 150), (1280, 192, 4, 99, 123), (1280, 192, 4, 120, 123),
+        (640, 128, 4, 100, 93), (640, 128, 4, 120, 120), (640, 160, 3, 100, 93), (1600, 240, 4, None, 150), (1600, 240, 4, 0, 93),
+        (1920, 272, 4, 260, 156), (64, 64, 1, 1, 93),
+    ):
+        s = four(1, 1, strips=strips, w=w, h=h, dpb=1)
+        au = join([feed(0, FIRST, s[0][0])], strips, rate=rate)[0][1]
+        assert levels(au) == (level, level, 5 if rate != 0 else 2, 5), (w, h, strips, rate, levels(au))
+    s = four(1, 1, w=1600, h=240, level=153)
+    assert levels(join([feed(0, FIRST, s[0][0])], rate=90)[0][1])[:2] == (153, 153), "never lower than it came"
 
 
 def test_start():
@@ -473,7 +229,7 @@ def test_garbage():
             elif what == 1:
                 del au[rng.randrange(len(au)):]
             elif what == 2:
-                au = bytearray(rng.choice((b"", b"\0\0\1", b"\0\0\1\x42", b"\0\0\1\x42\1" + b"\0" * 3000, b"\0\0\1\x44\1" + b"\xff" * 2000, b"\0\0\1\x02\1" + b"\0" * 900)))
+                au = bytearray(rng.choice((b"", b"\0\0\1", b"\0\0\1\x42", b"\0\0\1\x42\1" + b"\0" * 9000, b"\0\0\1\x44\1" + b"\xff" * 9000, b"\0\0\1\x02\1" + b"\0" * 900)))
             records.append(feed(k, rng.choice((FIRST + n, FIRST + n, FIRST + n, rng.randrange(1 << 64))), bytes(au)))
             if rng.randrange(20) == 0:
                 records.append(rng.choice((b"N", b"R")))
@@ -483,68 +239,52 @@ def test_garbage():
 
 # ---- with ffmpeg ----
 
-W, ROWS, CODED, N = 640, 448, 136, 48
-TOPS = (0, 104, 208, 312)
-X265 = "bframes=0:ref=1:no-weightp=1:scenecut=0:open-gop=0:wpp=0:pmode=0:frame-threads=1:repeat-headers=1:info=0:log-level=error"
+N = 48
 
 
-def ffmpeg(*args, data=None):
-    r = subprocess.run(["ffmpeg", "-hide_banner", "-v", "warning", "-y", *args], input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    return r.stdout, r.stderr.decode(errors="replace")
-
-
-def every_picture():
-    """The option under which ffmpeg passes each picture on once: renamed in 5.1, and the old name is gone in newer ones."""
-    return ["-fps_mode", "passthrough"] if "-fps_mode" in ffmpeg("-h", "full")[0].decode(errors="replace") else ["-vsync", "passthrough"]
-
-
-def decode(stream):
-    raw, err = ffmpeg("-threads", "1", "-f", "hevc", "-i", "-", *every_picture(), "-pix_fmt", "yuv420p", "-f", "rawvideo", "-", data=stream)
-    size = W * CODED * 3 // 2
-    err = "\n".join(x for x in err.splitlines() if "deprecated" not in x and "Timestamps are unset" not in x)
-    return [raw[i:i + size] for i in range(0, len(raw), size)], err
-
-
-def encode(k, extra="keyint=1000"):
-    """Strip k of a moving, noisy picture"""
-    src = f"testsrc2=size={W}x{ROWS}:rate=90,noise=alls=12:allf=t:all_seed=7,rotate=0.02*n:ow=iw:oh=ih,crop={W}:{CODED}:0:{TOPS[k]},format=yuv420p"
-    out, err = ffmpeg("-f", "lavfi", "-i", src, "-frames:v", str(N), "-c:v", "libx265", "-preset", "fast", "-b:v", "3M", "-x265-params", X265 + ":" + extra,
-                      "-f", "hevc", "-")
-    assert out, err
-    return ref.split(out)
-
-
-def joined(strips, order, hold=0, refused=()):
+def joined(strips, order, hold=0, refused=(), rate=None):
     """-> what one decoder makes of it, by picture and strip"""
     records = [feed(k, FIRST + n, strips[k][n]) + (b"N" if (n, k) in refused else b"") for n, k in order]
-    got = [(x, au) for x, (rc, au) in zip(order, join(records, hold=hold)) if rc == GIVE and x not in refused]
+    got = [(x, au) for x, (rc, au) in zip(order, join(records, len(strips), hold, rate=rate)) if rc == GIVE and x not in refused]
     pictures, err = decode(b"".join(au for _, au in got))
     assert err == "" and len(pictures) == len(got), (len(pictures), len(got), err)
     return {x: p for (x, _), p in zip(got, pictures)}
 
 
 def real_decoder():
-    for name, extra in (("one keyframe", ["keyint=1000"] * 4), ("keyframes apart", [f"keyint={20 + 3 * k}:min-keyint={20 + 3 * k}" for k in range(4)]),
-                        ("intra refresh", ["intra-refresh=1:keyint=30"] * 4)):
-        strips = [encode(k, e) for k, e in enumerate(extra)]
+    for name, film, extra in (("one keyframe", FILMS["hd90"], lambda k: "keyint=1000"),
+                              ("keyframes apart", FILMS["480"], lambda k: f"keyint={20 + 3 * k}:min-keyint={20 + 3 * k}"),
+                              ("intra refresh", FILMS["720"], lambda k: "intra-refresh=1:keyint=30"),
+                              ("coded as 256 rows", FILMS["hd90"], lambda k: f"min-cu-size=32:keyint={20 + 3 * k}"),
+                              ("three strips", FILMS["480x3"], lambda k: f"keyint={20 + 3 * k}")):
+        count = len(film.tops)
+        strips = [ref.split(encode(film, k, N, 8.0, extra(k))) for k in range(count)]
         alone = [decode(b"".join(s))[0] for s in strips]
-        right = {(n, k): alone[k][n] for n, k in in_order(N)}
-        assert all(len(a) == N for a in alone) and len(set(right.values())) == 4 * N
-        whole = in_order(N)
+        whole = in_order(N, count)
+        right = {(n, k): alone[k][n] for n, k in whole}
+        assert all(len(a) == N for a in alone) and len(set(right.values())) == count * N
         differs = lambda got: {x for x in got if got[x] != right[x]}
+        if name.startswith("coded"):
+            w = ref.Sps(next(x for x in ref.nals(strips[0][0]) if ref.nal_type(x) == ref.SPS))
+            assert (w.w, w.h) == (1600, 256), "this film is to have a conformance window"
 
-        m = ref.Merger(4)
+        m = ref.Merger(count)
         twin = [m.feed(FIRST + n, k, strips[k][n]) for n, k in whole]
-        assert [au for _, au in join([feed(k, FIRST + n, strips[k][n]) for n, k in whole])] == twin, name + ": other bytes than the reference"
+        assert [au for _, au in join([feed(k, FIRST + n, strips[k][n]) for n, k in whole], count)] == twin, name + ": other bytes than the reference"
         got = joined(strips, whole)
-        assert len(got) == 4 * N and not differs(got), name
+        assert len(got) == count * N and not differs(got), name
+
+        if film == FILMS["hd90"]:
+            log = ffmpeg("-v", "info", "-f", "hevc", "-i", "-", "-c", "copy", "-bsf:v", "trace_headers", "-f", "null", "-", data=twin[0])[1]
+            assert [x.split()[-1] for x in log.splitlines() if "general_level_idc" in x][:2] == ["150"] * 2, "FFmpeg reads another level"
+            assert joined(strips, whole, rate=0) == got, name + ": the level must change no picture"
 
         late = list(whole)
-        for n, k, by in ((9, 1, 2), (17, 0, 3), (25, 2, 2), (33, 3, 1)):  # the last two: behind strips of the next picture
+        for n, k, by in ((9, 1, 2), (17, 0, 3), (25, 2, 2), (33, 1, 1)):  # not further than behind its own next one
             i = late.index((n, k))
-            late.insert(i + by, late.pop(i))
+            late.insert(i + min(by, count - 1), late.pop(i))
         got = joined(strips, late)
-        assert len(got) == 4 * N and not differs(got), name + ": late strips"
+        assert len(got) == count * N and not differs(got), name + ": late strips"
 
         got = joined(strips, [x for x in whole if x != (10, 2)])
         off = differs(got)
@@ -554,17 +294,18 @@ def real_decoder():
             assert max(n for n, _ in off) == 25, "clean again from its keyframe on"
             got = joined(strips, [x for x in whole if x != (10, 2)], hold=1)
             assert not differs(got) and set(whole) - set(got) == {(n, 2) for n in range(10, 26)}
-        print(f"  {name}: {4 * N} pictures the same", flush=True)
+        print(f"  {name}: {film.width}x{film.height} from {film.tops}, {count * N} pictures the same", flush=True)
 
     # an outage longer than the order count of x265 can tell (8 bits: 32 pictures of four strips)
-    strips = [encode(k, f"keyint={44 + k}:min-keyint={44 + k}") for k in range(4)]
+    film = FILMS["480"]
+    strips = [ref.split(encode(film, k, N, 3.0, f"keyint={44 + k}:min-keyint={44 + k}")) for k in range(4)]
     assert ref.Buffer().take(strips[0][0]) and ref.Sps(ref.nals(strips[0][0])[1]).poc_bits == 8
     alone = [decode(b"".join(s))[0] for s in strips]
     got = joined(strips, [(n, k) for n, k in in_order(N) if not 4 <= n < 40])
     assert all(got[n, k] == alone[k][n] for n, k in got if n < 4 or n >= 44 + k)
 
     m = ref.Merger(4, wrong_reference=True)
-    strips = [encode(k) for k in range(4)]
+    strips = [ref.split(encode(film, k, N, 3.0, "keyint=1000")) for k in range(4)]
     wrong = decode(b"".join(m.feed(n, k, strips[k][n]) for n, k in in_order(N)))[0]
     assert wrong[9] != decode(b"".join(strips[1]))[0][2], "a wrong reference would not be noticed"
 
@@ -573,7 +314,7 @@ for name, test in list(globals().items()):
     if name.startswith("test_"):
         test()
         print(name + ": ok", flush=True)
-if shutil.which("ffmpeg") and b"libx265" in ffmpeg("-encoders")[0]:
+if have_encoder():
     real_decoder()
     print("one real decoder: ok", flush=True)
 elif os.environ.get("CI"):

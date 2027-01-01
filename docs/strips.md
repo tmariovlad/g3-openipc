@@ -6,7 +6,8 @@ contract for that stream. The receiving side is `service/oipc_rtp.c` (puts the s
 `service/oipc_join.c` (makes one H.265 stream of them, for one decoder) and `include/oipc_strips.h` (which rows go where).
 
 **State.** No air unit sends this yet, and nothing of it has run on goggles. On a PC, `test/lane-o-join.sh` and
-`test/lane-o-strips.sh` test it with streams of x265 and a software decoder. That DJI's decoder takes the joined stream is
+`test/lane-o-strips.sh` test it with streams of x265 and a software decoder. `tools/make_strip_film.py`
+makes a film of strips to try on goggles ([picture-test.md](picture-test.md)). That DJI's decoder takes the joined stream is
 **unverified**.
 
 A stream without the extension below is taken as whole pictures, exactly as before.
@@ -15,15 +16,21 @@ A stream without the extension below is taken as whole pictures, exactly as befo
 
 - H.265 only, 2 to 4 strips, each an encoder channel (a stream) of its own. All have the same width, height and encoder
   settings: their sequence parameter sets must be equal byte for byte.
-- Neighbours share a few rows, so that the seam, in the middle of them, is away from the edge of both. The first row of every
-  strip is even. The first strip begins at row 0, the last ends with the picture.
+- Neighbours share some rows, so that the seam, in the middle of them, is away from the edge of both. How many can differ from
+  seam to seam, and can be none. The first row of every strip is even. The first strip begins at row 0, the last ends with
+  the picture.
+- An air unit with an SSC338Q is stricter: its encoder's driver takes strips of at least 128 rows, of even height, that begin
+  at a multiple of 16 (read in the driver, **not tried**). The sizes below keep to that.
+- The encoder may code more rows than a strip has, up to whole coding blocks: 240 rows are 256 if its smallest blocks are 32 high. Its
+  SPS then cuts off the rest at the bottom (conformance window). Nothing may be cut off at the top or on the left.
 
-| Picture | Strip height | First rows | Seams (`oipc_strips_seam()`) |
-|---|---|---|---|
-| 1600x896 | 232 | 0, 222, 442, 664 | 226, 448, 668 |
-| 1280x720 | 192 | 0, 176, 352, 528 | 184, 360, 536 |
+| Picture | Strip height | First rows | Shared rows | Seams (`oipc_strips_seam()`) |
+|---|---|---|---|---|
+| 1600x896 | 240 | 0, 208, 432, 656 | 32, 16, 16 | 224, 440, 664 |
+| 1280x720 | 192 | 0, 176, 352, 528 | 16, 16, 16 | 184, 360, 536 |
+| 640x480 | 128 | 0, 112, 224, 352 | 16, 16, 0 | 120, 232, 352 |
+| 640x480 | 160 | 0, 160, 320 | 0, 0 | 160, 320 |
 
-  Whether an air unit's encoder can begin a cut at every even row is **unverified**.
 - One reference, the picture before. No B pictures, weighted prediction, long-term references, tiles, or entry points in the
   slice header (wavefront). Several slices per strip are allowed. A stream that breaks this is refused, not shown wrongly.
 - Every strip needs keyframes at regular intervals, since the goggles cannot ask for one; best at a different time for each
@@ -61,7 +68,7 @@ Example: picture 7, strip 2 of four, its first and only packet, 1600x896:
 ```text
 90 60 12 34  00 01 5f 90  aa bb cc dd    RTP header with the X bit, no marker
 51 53 00 04  14 22 00 00  00 07 03 80    version 1, 4 strips; strip 2, last; packet 0; picture 7, 896 rows
-00 00 00 de  01 ba 02 98                 first rows 0, 222, 442, 664
+00 00 00 d0  01 b0 02 90                 first rows 0, 208, 432, 656
 02 01 ...                                the payload, as in RFC 7798
 ```
 
@@ -72,6 +79,13 @@ Example: picture 7, strip 2 of four, its first and only packet, 1600x896:
 - A strip goes to the decoder when its last missing packet is there, also after later strips of the same picture. Once the same
   strip of a newer picture is whole, the older one is given up.
 - Strip k of picture n becomes picture 4n + k of one stream (with four strips). Only headers change.
+- The joined stream has as many times the pictures of a strip's as there are strips, so its VPS and SPS state a higher level: the lowest one
+  for that many samples a second, if the strip's own is not higher, and a buffer of five pictures. Four strips of 1600x240 at 90 pictures a second
+  are 138.2 million samples: level 5, as level 4.1 ends at 133.7 million. The receiver is not told the camera's rate and assumes 120; `OIPC_VIEW_RATE=90`
+  says another, and `OIPC_VIEW_RATE=0` leaves the level as it came. The level's limit on the bit rate is not looked at.
+- A strip that comes behind later ones keeps its number, so the decoder gets a picture with a lower order count than the one
+  before. It has to give pictures back in the order it gets them, although the stream says that none is out of order. FFmpeg does, every
+  picture right; `oipc_view` starts DJI's decoder in that mode, but what it does then is **unverified**.
 - After a lost strip the next picture of the same strip is decoded from the last one that came: it moves, with errors, until the
   strip's next keyframe. With `OIPC_VIEW_HOLD=1` the strip stands still until then. The other strips are not affected.
 - When the number of strips or the rows change, `oipc_view` ends and is started again, as for a new picture size.

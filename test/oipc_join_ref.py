@@ -3,7 +3,7 @@
 
 Picture n of strip k gets the order count strips * n + k and names as reference the picture of its own strip that was handed on last. The
 others that are still needed are listed as "kept, not used". The first picture stays an IDR; later keyframes of a strip become
-ordinary pictures with intra slices, or they would throw the other strips' references away.
+ordinary pictures with intra slices, or they would throw the other strips' references away. VPS and SPS state the level of all strips together.
 
 It knows neither long outages nor refused pictures: for those the test checks the C program's output with `Buffer`, a model of what the
 decoder holds.
@@ -57,7 +57,7 @@ def escape(x):
 
 class Reader:
     def __init__(self, b, at=0):
-        self.v, self.n, self.at = int.from_bytes(b, "big"), 8 * len(b), at
+        self.b, self.v, self.n, self.at = b, int.from_bytes(b, "big"), 8 * len(b), at
 
     def u(self, n):
         if self.at + n > self.n:
@@ -113,6 +113,46 @@ def copy_to_stop_bit(w, r, a):
         end -= 1
     w.copy(r, a, end - 1)
     w.trail()
+
+
+LEVELS = (  # 30 times the level, samples in a picture, samples in a second
+    (30, 36864, 552960), (60, 122880, 3686400), (63, 245760, 7372800), (90, 552960, 16588800), (93, 983040, 33177600), (120, 2228224, 66846720),
+    (123, 2228224, 133693440), (150, 8912896, 267386880), (153, 8912896, 534773760), (156, 8912896, 1069547520), (180, 35651584, 1069547520),
+    (183, 35651584, 2139095040), (186, 35651584, 4278190080))
+
+
+def level_for(w, h, per_second):
+    return next(idc for idc, picture, second in LEVELS if w * h <= picture and w * h * per_second <= second and max(w, h) ** 2 <= 8 * picture)
+
+
+def put_dpb(w, dpb):
+    """Room for every strip's reference and no waiting for pictures out of order"""
+    for d, _, _ in dpb:
+        w.ue(max(d, KEEP - 1))
+        w.ue(0)
+        w.ue(0)
+
+
+def with_level(r, at, level):
+    """A reader of the same with another byte there"""
+    b = bytearray(r.b)
+    b[at] = level
+    return Reader(bytes(b), r.at)
+
+
+def merged_vps(nal, level):
+    r = Reader(unescape(nal), 28)
+    sub = r.u(3)
+    r.u(17)
+    read_ptl(r, sub)
+    each = r.u(1)
+    at = r.at
+    dpb = [(r.ue(), r.ue(), r.ue()) for _ in range(sub + 1 if each else 1)]
+    w, r = Writer(), with_level(r, 17, level)
+    w.copy(r, 0, at)
+    put_dpb(w, dpb)
+    copy_to_stop_bit(w, r, r.at)
+    return escape(w.bytes())
 
 
 def read_ptl(r, sub):
@@ -200,15 +240,15 @@ class Sps:
         size = 1 << self.ctb
         self.ctbs = ((self.w + size - 1) // size) * ((self.h + size - 1) // size)
 
-    def merged(self):
-        """The same, with room for every strip's reference and no waiting for pictures out of order"""
-        w = Writer()
-        w.copy(self.r, 0, self.dpb_at)
-        for d, _, _ in self.dpb:
-            w.ue(max(d, KEEP - 1))
-            w.ue(0)
-            w.ue(0)
-        copy_to_stop_bit(w, self.r, self.dpb_end)
+    def merged(self, per_second=0):
+        """As the one decoder gets it; `per_second`: how many strips, 0 leaves the level alone"""
+        self.level = self.r.b[14]
+        if per_second:
+            self.level = max(self.level, level_for(self.w, self.h, per_second))
+        w, r = Writer(), with_level(self.r, 14, self.level)
+        w.copy(r, 0, self.dpb_at)
+        put_dpb(w, self.dpb)
+        copy_to_stop_bit(w, r, self.dpb_end)
         return escape(w.bytes())
 
 
@@ -363,8 +403,8 @@ def split(stream):
 
 
 class Merger:
-    def __init__(self, strips=4, wrong_reference=False):
-        self.n, self.wrong = strips, wrong_reference
+    def __init__(self, strips=4, wrong_reference=False, rate=120):
+        self.n, self.wrong, self.rate = strips, wrong_reference, rate
         self.last, self.told = {}, {}
         self.ps = [({}, {}) for _ in range(strips)]
         self.vps = [None] * strips
@@ -384,9 +424,9 @@ class Merger:
             return b""
         if k not in self.last and not intra:
             return b""  # this strip has no picture to start from yet
-        out, first, sps = [], not self.begun, s0.sps.merged()
+        out, first, sps = [], not self.begun, s0.sps.merged(self.n * self.rate)
         if first:
-            out += [self.vps[k], sps]
+            out += [merged_vps(self.vps[k], s0.sps.level) if self.rate else self.vps[k], sps]
             self.base, self.begun, self.sps = self.n * frame, True, sps
         elif sps != self.sps:
             raise ValueError("the strips' SPS differ")

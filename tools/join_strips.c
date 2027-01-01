@@ -2,7 +2,7 @@
 /*
  * Runs service/oipc_join.c over access units from stdin, for the tests and tools/make_strip_film.py.
  *
- *   join_strips STRIPS HOLD < records > records
+ *   join_strips STRIPS HOLD [PICTURES_PER_SECOND] < records > records
  *
  * A record in: one byte 'F' (feed), 'N' (the decoder did not take the last one) or 'R' (reset); for 'F' then the strip (1
  * byte), the picture (8) and the length (4), high byte first, and the access unit. A record out, for each 'F': the result
@@ -26,12 +26,15 @@ static uint64_t number(const uint8_t *p, int n)
 
 int main(int argc, char **argv)
 {
-    struct oipc_join *j = argc == 3 ? oipc_join_create(atoi(argv[1]), atoi(argv[2])) : NULL;
+    struct oipc_join *j = argc == 3 || argc == 4 ? oipc_join_create(atoi(argv[1]), atoi(argv[2])) : NULL;
     int op;
 
     if (j == NULL) {
-        fprintf(stderr, "usage: join_strips STRIPS HOLD\n");
+        fprintf(stderr, "usage: join_strips STRIPS HOLD [PICTURES_PER_SECOND]\n");
         return 2;
+    }
+    if (argc == 4) {
+        oipc_join_rate(j, atoi(argv[3]));
     }
     while ((op = getchar()) != EOF) {
         uint8_t head[13];

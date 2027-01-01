@@ -79,7 +79,7 @@ static uint16_t g_seq0;
 /* Packet `i` of a strip: one slice in an H.265 fragmentation unit */
 static struct packet make(unsigned picture, int strip, unsigned i)
 {
-    const struct oipc_strip_ext e = {4, strip, i == PACKETS - 1u, (uint16_t)i, (uint16_t)picture, 896, {0, 222, 442, 664}};
+    const struct oipc_strip_ext e = {4, strip, i == PACKETS - 1u, (uint16_t)i, (uint16_t)picture, 896, {0, 208, 432, 656}};
     const uint16_t seq = (uint16_t)(g_seq0 + (picture * 4u + (unsigned)strip) * PACKETS + i);
     struct packet p = {{0x90, (uint8_t)(96 | (strip == 3 && i == PACKETS - 1u ? 0x80 : 0)), (uint8_t)(seq >> 8), (uint8_t)seq}, 0};
     uint8_t *pay = p.b + 12 + OIPC_STRIP_EXT_SIZE;
@@ -131,7 +131,7 @@ static void test_in_order(void)
     for (int i = 4; i < g_n; i++) {
         expect(g_got[i].picture == g_got[i - 4].picture + 1u, "one up for each picture, over the wrap as well");
     }
-    expect(g_got[5].form.count == 4 && g_got[5].form.rows == 896 && g_got[5].form.top[1] == 222 && g_got[5].form.top[3] == 664,
+    expect(g_got[5].form.count == 4 && g_got[5].form.rows == 896 && g_got[5].form.top[1] == 208 && g_got[5].form.top[3] == 656,
            "where the strips belong");
     expect(g_whole == 0, "nothing comes the usual way");
     oipc_rtp_destroy(r);

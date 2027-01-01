@@ -14,7 +14,7 @@
 /* One for each strip, and the one that is being decoded */
 #define JOIN_BUFFERS (OIPC_STRIPS_MAX + 1)
 #define JOIN_MAX_AU (4u << 20)
-#define JOIN_MAX_SET 1400u    /* bytes of a parameter set */
+#define JOIN_MAX_SET 4096u    /* bytes of a parameter set: with full scaling lists, 20 of up to 64 numbers of 17 bits, it can be 2.7 kB */
 #define JOIN_MAX_HEADER 256u  /* and of a slice header */
 #define JOIN_MAX_RPS 64
 #define JOIN_MAX_REFS 16
@@ -169,6 +169,8 @@ struct rps {
 struct sps {
     int ok;
     uint32_t id;
+    uint32_t width, height; /* coded, before the conformance window */
+    unsigned level;         /* as the decoder gets it; 0: as it came */
     uint32_t chroma;
     unsigned planes;
     unsigned poc_bits;
@@ -336,8 +338,80 @@ static size_t finish_set(struct writer *w, const struct reader *r, size_t from, 
     return w->full ? 0u : n;
 }
 
+/* Room for every strip's reference. None waits for another to be shown: the strips are numbered as they come. */
+static void put_buffers(struct writer *w, struct reader *r, unsigned layers)
+{
+    for (unsigned i = 0; i < layers; i++) {
+        const uint32_t buffers = get_ue_max(r, 15);
+
+        (void)get_ue(r);
+        (void)get_ue(r);
+        put_ue(w, buffers > JOIN_BUFFERS - 1 ? buffers : JOIN_BUFFERS - 1);
+        put_ue(w, 0);
+        put_ue(w, 0);
+    }
+}
+
+/* general_level_idc is the last byte of the general part, behind profile, tier and flags (7.3.3). */
+#define PTL_LEVEL_AT 11u
+
+/*
+ * The lowest level (A.4, tables A.8 and A.9; 30 times its number) for so many pictures of this size a second, but not less than
+ * `own`. Every level has room for six pictures of the largest size it allows, which is more than JOIN_BUFFERS.
+ */
+static unsigned level_for(uint32_t width, uint32_t height, unsigned per_second, unsigned own)
+{
+    static const struct {
+        unsigned idc;
+        uint32_t picture;
+        uint64_t second;
+    } most[] = {
+        {30, 36864, 552960},         {60, 122880, 3686400},         {63, 245760, 7372800},        {90, 552960, 16588800},
+        {93, 983040, 33177600},      {120, 2228224, 66846720},      {123, 2228224, 133693440},    {150, 8912896, 267386880},
+        {153, 8912896, 534773760},   {156, 8912896, 1069547520},    {180, 35651584, 1069547520},  {183, 35651584, 2139095040},
+        {186, 35651584, 4278190080},
+    };
+    const uint64_t samples = (uint64_t)width * height;
+    size_t i = 0;
+
+    while (i + 1u < sizeof most / sizeof most[0] &&
+           (samples > most[i].picture || samples * per_second > most[i].second || (uint64_t)width * width > 8u * (uint64_t)most[i].picture ||
+            (uint64_t)height * height > 8u * (uint64_t)most[i].picture)) {
+        i++;
+    }
+    return most[i].idc > own ? most[i].idc : own;
+}
+
+/* 7.3.2.1 with the same level and buffers as the SPS. 0: it cannot be read */
+static size_t write_vps(const uint8_t *nal, size_t len, unsigned level, uint8_t *to, size_t room)
+{
+    uint8_t b[JOIN_MAX_SET];
+    uint8_t out[JOIN_MAX_SET + JOIN_MORE];
+    struct writer w = {out, sizeof out, 0, 0};
+    size_t used;
+    struct reader r = {b, 8u * unescape(nal, len, b, sizeof b, &used), 16, 0};
+    unsigned sub_layers;
+    unsigned layers;
+
+    if (used != len || r.bits < 8u * (6u + PTL_LEVEL_AT + 1u)) {
+        return 0;
+    }
+    skip(&r, 12);
+    sub_layers = get(&r, 3);
+    skip(&r, 17);
+    if (sub_layers > 6u) {
+        return 0;
+    }
+    skip_profile(&r, sub_layers);
+    b[6u + PTL_LEVEL_AT] = (uint8_t)level;
+    layers = get(&r, 1) != 0u ? sub_layers + 1u : 1u;
+    put_copy(&w, &r, 0, r.at);
+    put_buffers(&w, &r, layers);
+    return r.bad ? 0u : finish_set(&w, &r, r.at, to, room);
+}
+
 /* 7.3.2.2, as far as a slice header depends on it */
-static void read_sps(struct sps *s, const uint8_t *nal, size_t len)
+static void read_sps(struct sps *s, const uint8_t *nal, size_t len, unsigned per_second)
 {
     uint8_t b[JOIN_MAX_SET];
     uint8_t out[JOIN_MAX_SET + JOIN_MORE];
@@ -375,18 +449,13 @@ static void read_sps(struct sps *s, const uint8_t *nal, size_t len)
     {
         const unsigned layers = get(&r, 1) != 0u ? sub_layers + 1u : 1u;
 
-        /* Room for every strip's reference. None waits for another to be shown: the strips are numbered as they come. */
-        buffers_at = r.at;
-        put_copy(&w, &r, 0, buffers_at);
-        for (unsigned i = 0; i < layers; i++) {
-            const uint32_t buffers = get_ue_max(&r, 15);
-
-            (void)get_ue(&r);
-            (void)get_ue(&r);
-            put_ue(&w, buffers > JOIN_BUFFERS - 1 ? buffers : JOIN_BUFFERS - 1);
-            put_ue(&w, 0);
-            put_ue(&w, 0);
+        s->level = 0;
+        if (per_second != 0u && !r.bad) {
+            s->level = level_for(width, height, per_second, b[3u + PTL_LEVEL_AT]);
+            b[3u + PTL_LEVEL_AT] = (uint8_t)s->level;
         }
+        put_copy(&w, &r, 0, r.at);
+        put_buffers(&w, &r, layers);
         buffers_at = r.at;
     }
     ctb = get_ue_max(&r, 3) + 3u;
@@ -416,6 +485,8 @@ static void read_sps(struct sps *s, const uint8_t *nal, size_t len)
     if (r.bad || width == 0u || height == 0u || ctb > 6u) {
         return;
     }
+    s->width = width;
+    s->height = height;
     s->address_bits = log2_up(((width + (1u << ctb) - 1u) >> ctb) * ((height + (1u << ctb) - 1u) >> ctb));
     s->len = finish_set(&w, &r, buffers_at, s->nal, sizeof s->nal);
     s->ok = s->len != 0u;
@@ -661,6 +732,7 @@ struct strip {
 struct oipc_join {
     int n;
     int hold;
+    unsigned rate; /* the camera's; 0: the level stays as it came */
     struct held now;
     struct held undo;
     int can_undo;
@@ -668,6 +740,7 @@ struct oipc_join {
     int undo_strip; /* whose PPS went with it; -1: nobody's */
     size_t sps_len;
     uint8_t sps[2u * JOIN_MAX_SET];
+    uint32_t width, height; /* what it says */
     struct strip strip[OIPC_STRIPS_MAX];
     const char *why;
     uint8_t *out;
@@ -826,6 +899,15 @@ static int order_count(struct held *h, int n, int strip, uint64_t picture, unsig
     return 1;
 }
 
+/* One that cannot be read goes on as it came: no picture is decoded with what it says. */
+static int append_vps(struct oipc_join *j, const struct strip *t)
+{
+    uint8_t nal[2u * JOIN_MAX_SET];
+    const size_t len = t->sps.level != 0u ? write_vps(t->vps, t->vps_len, t->sps.level, nal, sizeof nal) : 0u;
+
+    return len != 0u ? append_nal(j, nal, len) : append_nal(j, t->vps, t->vps_len);
+}
+
 enum oipc_join_result oipc_join_feed(struct oipc_join *j, int strip, uint64_t picture, const uint8_t *au, size_t len,
                                      const uint8_t **out, size_t *out_len)
 {
@@ -860,7 +942,7 @@ enum oipc_join_result oipc_join_feed(struct oipc_join *j, int strip, uint64_t pi
             memcpy(t->vps, nal, nal_len);
             t->vps_len = nal_len;
         } else if (type == NAL_SPS) {
-            read_sps(&t->sps, nal, nal_len);
+            read_sps(&t->sps, nal, nal_len, (unsigned)j->n * j->rate);
             t->has_sets = 1;
         } else if (type == NAL_PPS) {
             read_pps(&t->pps, nal, nal_len, strip);
@@ -933,7 +1015,7 @@ enum oipc_join_result oipc_join_feed(struct oipc_join *j, int strip, uint64_t pi
     j->now = h;
     j->out_len = 0;
     tells_pps = t->told_len != t->pps.len || memcmp(t->told, t->pps.nal, t->pps.len) != 0;
-    if ((first && (append_nal(j, t->vps, t->vps_len) != 0 || append_nal(j, t->sps.nal, t->sps.len) != 0)) ||
+    if ((first && (append_vps(j, t) != 0 || append_nal(j, t->sps.nal, t->sps.len) != 0)) ||
         (tells_pps && append_nal(j, t->pps.nal, t->pps.len) != 0)) {
         j->now = j->undo;
         return bad(j, "no memory");
@@ -953,6 +1035,8 @@ enum oipc_join_result oipc_join_feed(struct oipc_join *j, int strip, uint64_t pi
     if (first) {
         memcpy(j->sps, t->sps.nal, t->sps.len);
         j->sps_len = t->sps.len;
+        j->width = t->sps.width;
+        j->height = t->sps.height;
     }
     if (tells_pps) {
         memcpy(t->told, t->pps.nal, t->pps.len);
@@ -995,6 +1079,16 @@ void oipc_join_reset(struct oipc_join *j)
     }
 }
 
+int oipc_join_coded_size(const struct oipc_join *j, int *width, int *height)
+{
+    if (j == NULL || j->width == 0u) {
+        return 0;
+    }
+    *width = (int)j->width;
+    *height = (int)j->height;
+    return 1;
+}
+
 const char *oipc_join_why(const struct oipc_join *j) { return j != NULL && j->why != NULL ? j->why : ""; }
 
 struct oipc_join *oipc_join_create(int strips, int hold)
@@ -1008,8 +1102,16 @@ struct oipc_join *oipc_join_create(int strips, int hold)
     if (j != NULL) {
         j->n = strips;
         j->hold = hold;
+        j->rate = OIPC_JOIN_RATE;
     }
     return j;
+}
+
+void oipc_join_rate(struct oipc_join *j, int pictures_per_second)
+{
+    if (j != NULL) {
+        j->rate = pictures_per_second > 0 && pictures_per_second <= 10000 ? (unsigned)pictures_per_second : 0u;
+    }
 }
 
 void oipc_join_destroy(struct oipc_join *j)
