@@ -2,6 +2,8 @@
 #ifndef OIPC_RTP_H
 #define OIPC_RTP_H
 
+#include "oipc_strips.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -12,6 +14,14 @@ extern "C" {
 enum oipc_rtp_codec {
     OIPC_RTP_H264 = 0,
     OIPC_RTP_H265 = 1,
+};
+
+/* A strip of a picture, with all its packets there. */
+struct oipc_rtp_strip {
+    uint64_t picture;        /* rises from 1 on, also over a new beginning of the stream */
+    int strip;
+    int begins;              /* the sender began anew: what came before has nothing to do with it */
+    struct oipc_strips form; /* without width and height, which are in the stream itself */
 };
 
 struct oipc_rtp_cfg {
@@ -36,6 +46,14 @@ struct oipc_rtp_cfg {
      * waiting for one, with the parameter sets in front. 0: wait for ever.
      */
     unsigned keyframe_wait_max;
+    /*
+     * For packets with the header extension of docs/strips.md that says 2 to 4 strips, H.265 only. NULL: they are dropped.
+     *
+     * A strip comes out once its last missing packet is there, however late and whatever came out in between, unless a newer
+     * picture's same strip has come out before. Nothing waits. The settings above are not for strips: a strip with a hole never
+     * comes out, those after it do, and the picture number tells what is missing. All other packets go the usual way.
+     */
+    void (*on_strip)(void *ctx, const struct oipc_rtp_strip *strip, const uint8_t *data, size_t len);
 };
 
 struct oipc_rtp;
