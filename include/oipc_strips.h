@@ -21,6 +21,7 @@ extern "C" {
 #endif
 
 #define OIPC_STRIPS_MAX 4
+#define OIPC_STRIPS_ROWS 1088 /* of a picture, at most: as of one that comes whole */
 
 struct oipc_strips {
     int count;                /* 1: whole pictures */
@@ -55,11 +56,11 @@ static inline int oipc_strips_seam(const struct oipc_strips *s, int k)
     return (s->top[k - 1] + s->height + s->top[k]) / 4 * 2;
 }
 
-/* Do the strips make the whole picture, without a hole between two of them? */
+/* Do the strips make the whole picture, without a hole between two of them, and one that is not too high? */
 static inline int oipc_strips_valid(const struct oipc_strips *s)
 {
     if (s->count < 1 || s->count > OIPC_STRIPS_MAX || s->width <= 0 || s->height <= 0 || s->top[0] != 0 ||
-        s->rows % 2 != 0 || s->top[s->count - 1] + s->height != s->rows) {
+        s->rows > OIPC_STRIPS_ROWS || s->rows % 2 != 0 || s->top[s->count - 1] + s->height != s->rows) {
         return 0;
     }
     for (int k = 1; k < s->count; k++) {

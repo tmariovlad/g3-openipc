@@ -16,7 +16,7 @@ A stream without the extension below is taken as whole pictures, exactly as befo
 
 - H.265 only, 2 to 4 strips, each an encoder channel (a stream) of its own. All have the same width, height and encoder
   settings: their sequence parameter sets must be equal byte for byte. Strips of unequal height are refused, with a message: one decoder
-  takes one size.
+  takes one size. So are strips that make up more than 1088 rows, the most that a whole picture may have.
 - Neighbours need not share rows. They can, and how many can differ from seam to seam; the seam is then in the middle of the shared rows,
   away from the edge of both. Shared rows are coded twice, so the main form has none. The first row of every strip is even. The first
   strip begins at row 0, the last ends with the picture.

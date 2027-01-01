@@ -162,6 +162,12 @@ static int open_for_strips(struct oipc_video *v, int known, int width, int heigh
     if (!known || !oipc_strips_valid(&v->form)) {
         char why[160];
 
+        if (v->form.rows > OIPC_STRIPS_ROWS) {
+            (void)snprintf(why, sizeof why, "%d strips of %dx%d make up %d rows: %d are the most", v->form.count, width, height, v->form.rows,
+                           OIPC_STRIPS_ROWS);
+            unusable(v, why);
+            return -1;
+        }
         (void)snprintf(why, sizeof why, "%d strips of %dx%d from %d,%d,%d,%d do not make up %d rows: all strips need the same size", v->form.count,
                        width, height, v->form.top[0], v->form.top[1], v->form.top[2], v->form.top[3], v->form.rows);
         unusable(v, why);

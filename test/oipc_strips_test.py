@@ -311,6 +311,21 @@ def test_strips_that_do_not_fit():
         assert p.returncode == 2 and b"do not make up a picture" in p.stdout, (bad, p.stdout)
 
 
+def test_too_many_rows():
+    """Each strip may be as large as the decoder takes, but the picture they make up is no higher than a whole one may be."""
+    most = Form(1280, 560, 0, (0, 528), ())
+    strips, groups = packets_for(most)
+    sent = flat(groups.values())
+    r = decoder_gets(sent)
+    assert r.opened == [(1280, 560)] and r.form[3] == 1088 and r.counts.given == 2 * PICTURES, r
+    for rows, top in ((1090, 530), (1120, 560)):
+        r = decoder_gets([p[:22] + struct.pack(">HHH", rows, 0, top) + p[28:] for p in sent])
+        assert r.opened == [] and r.given == [] and r.counts.unusable > 0, r
+        assert f"2 strips of 1280x560 make up {rows} rows: 1088 are the most" in r.log, r.log
+        p = subprocess.run([PLAY, "-n", "-s", f"0,{top}", write("film", one_film(strips))], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+        assert p.returncode == 2 and f"make up {rows} rows: 1088 are the most".encode() in p.stdout, p.stdout
+
+
 def test_unequal_heights():
     """One decoder cannot take strips of two heights: nothing is shown wrongly, and the message says what is the matter."""
     low, high = Form(1280, 176, 0, HD720.tops, ()), HD720

@@ -469,7 +469,7 @@ static int same_sizes(const struct film *f, int strips, int width, int height)
     return 1;
 }
 
-/* The strips that `-s` names, as the film's own size completes them. 0: they make up a picture */
+/* The strips that `-s` names, as the film's own size completes them. 0: they make up a picture; -2: not, and it was said why */
 static int read_strips(const char *tops, const struct film *f, struct oipc_strip_ext *e, int *width, int *height)
 {
     struct oipc_strips s;
@@ -492,6 +492,10 @@ static int read_strips(const char *tops, const struct film *f, struct oipc_strip
         return -1;
     }
     s.rows = s.top[s.count - 1] + s.height;
+    if (s.rows > OIPC_STRIPS_ROWS) {
+        fprintf(stderr, "oipc_play: with -s %s the strips make up %d rows: %d are the most\n", tops, s.rows, OIPC_STRIPS_ROWS);
+        return -2;
+    }
     if (!oipc_strips_valid(&s)) {
         return -1;
     }
@@ -639,9 +643,12 @@ int main(int argc, char **argv)
     if (tops != NULL) {
         int width = 0;
         int height = 0;
+        const int bad = read_strips(tops, &film, &s.strip, &width, &height);
 
-        if (read_strips(tops, &film, &s.strip, &width, &height) != 0) {
-            fprintf(stderr, "oipc_play: the strips of %s do not make up a picture with -s %s\n", argv[optind], tops);
+        if (bad != 0) {
+            if (bad == -1) {
+                fprintf(stderr, "oipc_play: the strips of %s do not make up a picture with -s %s\n", argv[optind], tops);
+            }
             return 2;
         }
         if (!same_sizes(&film, s.strip.count, width, height)) {
