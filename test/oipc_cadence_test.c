@@ -118,6 +118,23 @@ static void changes(int numbered)
     printf("changes, %s: ok\n", numbered ? "numbered" : "counted");
 }
 
+/* The air unit starts anew, and its numbers go on far ahead: the old grid says nothing about them, from the first one on */
+static void jumps(void)
+{
+    struct link l = { .period = 1e6 / 90.42, .jitter = 2000.0, .late = 6000.0, .numbered = 1 };
+    struct oipc_cadence c = { 0 };
+    struct cam cam = { .t = 5e9, .n = 1000 };
+
+    (void)play(&c, &cam, &l, 20.0);
+    assert(c.valid && c.times == 1u);
+    cam.n += 131072u;
+    (void)play(&c, &cam, &l, 0.05);
+    assert(!c.valid);
+    (void)play(&c, &cam, &l, 10.0);
+    assert(c.valid && c.times == 2u && fabs(play(&c, &cam, &l, 5.0)) < 400.0);
+    puts("numbers that jump: ok");
+}
+
 /* Two pictures in the time of three: every second one is where the old rhythm has one as well */
 static void harmonic(int numbered, double from, double to)
 {
@@ -140,6 +157,7 @@ int main(void)
     noise();
     changes(0);
     changes(1);
+    jumps();
     harmonic(1, 90.0, 60.0);
     harmonic(0, 90.0, 60.0);
     harmonic(0, 60.0, 90.0);

@@ -92,7 +92,7 @@ static fpvos_video_out *start(int lock)
     v = fpvos_video_open(FPVOS_CODEC_HEVC, 1920, 1080, 0, 0);
     if (!v) {
         fprintf(stderr, "no video\n");
-        exit(1);
+        exit(3);
     }
     return v;
 }

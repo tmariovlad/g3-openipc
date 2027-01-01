@@ -230,7 +230,7 @@ int main(int argc, char **argv)
     v = fpvos_video_open_strips(FPVOS_CODEC_HEVC, &q, 0, (q.height + 31) & ~31, 0); /* coded in blocks of 32 rows */
     CHECK(v != NULL);
     if (!v) {
-        return 1;
+        return 3;
     }
     stream(v, 90.42, lock ? 18.0 : 2.0, 0);
     IN_TIME(fake_panel_own() == !lock);

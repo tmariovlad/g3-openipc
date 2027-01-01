@@ -18,8 +18,7 @@ cc -std=c11 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
   -Wl,--wrap=usleep -Wl,--wrap=pthread_cond_timedwait \
   -lpthread -ldl -lm
 
-# They mostly wait, so all at once. The display's memory is never freed on purpose: leaks are not looked for
-export ASAN_OPTIONS=detect_leaks=0
+# They mostly wait, so all at once
 # shellcheck source=test/panel_cases.sh
 . test/panel_cases.sh
 cases=(90.42 60.0 98.9 too_fast switched_off stops changes late mends refused)

@@ -26,6 +26,7 @@
                                        * period is allowed */
 #define OIPC_CADENCE_EARLY   0.25     /* of a period: a picture without a number may be so much before its place */
 #define OIPC_CADENCE_GONE    10e6     /* after so long without a picture all is measured anew */
+#define OIPC_CADENCE_JUMP    1e6      /* a number that belongs to a time so far off: they are counted anew */
 #define OIPC_CADENCE_SLOWEST 50000.0  /* us a picture; slower is no video */
 
 struct oipc_cadence {
@@ -194,7 +195,8 @@ static inline int oipc_cadence_add(struct oipc_cadence *c, double t, uint64_t nu
     double n;
 
     if (c->last_t != 0.0 && (t - c->last_t > OIPC_CADENCE_GONE || t < c->last_t || (number && number < c->zero) ||
-                             (number != 0u) != (c->numbered != 0))) {
+                             (number != 0u) != (c->numbered != 0) ||
+                             (number && c->valid && fabs(t - oipc_cadence_at(c, (double)(number - c->zero))) > OIPC_CADENCE_JUMP))) {
         oipc_cadence_forget(c);
     }
     if (c->last_t == 0.0) {

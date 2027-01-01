@@ -26,7 +26,7 @@ build strips "${sanitize[@]}"
 # The same, wrong about where the panel reads, by 300 rows: the test has to notice
 build wrong "${sanitize[@]}" -DOIPC_BEAM_BLANK=316
 
-export ASAN_OPTIONS=detect_leaks=0 # the display's memory is never freed on purpose
+export ASAN_OPTIONS=detect_leaks=0:exitcode=99 UBSAN_OPTIONS=exitcode=99 # as panel_cases.sh
 export OIPC_SLOW=6
 # shellcheck source=test/panel_cases.sh
 . test/panel_cases.sh
