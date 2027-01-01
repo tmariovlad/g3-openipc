@@ -25,6 +25,8 @@ typedef struct {
 /* `hal`: libduml_hal.so, `disp`: the open display. Prints the refresh rate. Returns -1 if this is not the panel we know at
  * its own 100 Hz, or its timing cannot be changed. */
 int panel_out_open(panel_out *p, void *hal, void *disp);
+/* After -1: does it have a timing as panel_out_align() sets them? Then a viewer and its guard were both killed. */
+int panel_out_leftover(const panel_out *p);
 /* Sets the timing if it is another, and has a refresh begin at at + k * its period, or little later. `refresh`: when one did. Times in us of
  * CLOCK_MONOTONIC. Takes some 30 ms, or 90 with a new timing; the panel is dark meanwhile. After -1: restore. */
 int panel_out_align(panel_out *p, int h, int v, double at, double *refresh);

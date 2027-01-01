@@ -42,7 +42,7 @@ enum { T_KHZ, T_W, T_HSYNC, T_HSYNC_END, T_H, T_SKEW, T_ROWS, T_VSYNC, T_VSYNC_E
 #define NOTHING UINT32_MAX
 
 struct fake_panel *fake_panel_state;
-struct fake_conf fake_conf = { .decode_us = 900, .copy_us = 150, .copy_row_us = 1.5, .wake_us = 60, .latch_us = 300 };
+struct fake_conf fake_conf = { .decode_us = 1400, .decode_more_us = 400, .decode_late_us = 1000, .copy_us = 150, .copy_row_us = 1.5, .wake_us = 60, .latch_us = 300 };
 struct fake_seen fake_seen;
 void (*fake_on_row)(unsigned, int, uint32_t, int, double);
 int fake_strip_n, fake_strip_row[9];
@@ -57,7 +57,7 @@ double fake_now(void)
     return (double)t.tv_sec * 1e6 + (double)t.tv_nsec / 1e3;
 }
 
-static void sleep_to(double t)
+void fake_sleep_to(double t)
 {
     const struct timespec ts = { .tv_sec = (time_t)(t / 1e6), .tv_nsec = (long)((t - (double)(time_t)(t / 1e6) * 1e6) * 1e3) };
 
@@ -71,6 +71,8 @@ static unsigned rnd(void)
     seed = seed * 1103515245u + 12345u;
     return seed >> 8 & 0xffffu;
 }
+
+static unsigned upto(unsigned most) { return most ? rnd() % (most + 1u) : 0u; }
 
 static void die(const char *what)
 {
@@ -144,6 +146,20 @@ static void killed(void)
     P->left = !P->on || P->mode != 0u;
     kill(getpid(), SIGKILL);
 }
+
+int fake_panel_own(void) { return P->on && P->mode == 0u && P->h == FAKE_OWN_H && P->v == FAKE_OWN_V; }
+
+int fake_panel_touched(void)
+{
+    for (uint32_t i = 0; i < P->calls && i < FAKE_LOG; i++) {
+        if (P->log[i].op == FAKE_OFF || P->log[i].op == FAKE_ON || P->log[i].op == FAKE_TIMING || P->log[i].op == FAKE_MODE) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+double fake_panel_hz(void) { return CLOCK_MHZ * 1e6 / ((double)P->h * P->v); }
 
 /* Notes the call; returns whether to die once it is done */
 static int asked(uint32_t op)
@@ -228,7 +244,7 @@ static int fake_output(void *disp, unsigned char on)
         double T = 0.0;
         const double at = fake_sync_before(fake_now(), &T) + T;
 
-        sleep_to(at);
+        fake_sleep_to(at);
         P->off_at = at;
         P->on = 0;
     } else if (on && !P->on) {
@@ -252,8 +268,7 @@ static int fake_wait_sync(void *disp)
     if (at <= fake_now()) {
         at += T;
     }
-    sleep_to(at + (double)(fake_conf.wake_us ? rnd() % (fake_conf.wake_us + 1u) : 0u) +
-             (fake_conf.wake_late_us && rnd() % 20u == 0u ? rnd() % fake_conf.wake_late_us : 0u));
+    fake_sleep_to(at + upto(fake_conf.wake_us) + (rnd() % 20u == 0u ? upto(fake_conf.wake_late_us) : 0u));
     return answered(dies, 0);
 }
 
@@ -347,7 +362,7 @@ static void refresh(double at, double row_us)
     for (int y = D.y; fb && fake_conf.scan_rows > 0 && y < D.y + (int)U32(fb, FRM_H) && y < 1080 && !D.stop; y += fake_conf.scan_rows) {
         uint32_t stamp[2];
 
-        sleep_to(at + (BLANK + y) * row_us);
+        fake_sleep_to(at + (BLANK + y) * row_us);
         if (!P->on) {
             break;
         }
@@ -379,7 +394,7 @@ static void *scan_thread(void *arg)
             usleep(1000);
             continue;
         }
-        sleep_to(at);
+        fake_sleep_to(at);
         if (P->on && T == period()) {
             refresh(at, P->h / CLOCK_MHZ);
         }
@@ -481,7 +496,7 @@ static void *decoder_thread(void *arg)
         memmove(V.frame, V.frame + 1, sizeof V.frame - sizeof V.frame[0]);
         pthread_mutex_unlock(&V.mu);
         fake_seen.starved += (unsigned)starved;
-        usleep(fake_conf.decode_us);
+        usleep(fake_conf.decode_us + upto(fake_conf.decode_more_us) + (rnd() % 10u == 0u ? upto(fake_conf.decode_late_us) : 0u));
         for (int y = 0; y < (int)U32(f, FRM_H); y++) {
             const uint32_t stamp[2] = { (uint32_t)U64(s, STRM_PTS), (uint32_t)y };
 
@@ -604,6 +619,10 @@ static int fake_draw(void *inst, void *param)
         fake_seen.overrun++;
         busy--;
         return answered(dies, -22);
+    }
+    if (fake_conf.no_2d_shown && to == D.shown) {
+        busy--;
+        return answered(dies, -5);
     }
     fake_seen.draws++;
     usleep(fake_conf.copy_us);

@@ -45,6 +45,7 @@ static void windows(const struct oipc_strips *s, int h, int v)
         assert(at >= now && at < now + b.period);
         assert(!clash(1e9, h, v, from, to, at - OIPC_BEAM_AFTER + 1.0, at + cost + OIPC_BEAM_BEFORE - 1.0));
         assert(!oipc_beam_read_between(&b, from, to, at, at + cost));
+        assert(at + cost + OIPC_BEAM_BEFORE <= oipc_beam_next(&b, from, at) + 1e-3);
         if (at > now) { /* not waited for nothing: it would have been read on the way */
             waited++;
             assert(clash(1e9, h, v, from, to, now - OIPC_BEAM_AFTER, now + cost + OIPC_BEAM_BEFORE));

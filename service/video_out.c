@@ -37,6 +37,7 @@
 #include "fpvos_lead.h"
 #include "fpvos_panel.h"
 #include "fpvos_sps.h"
+#include "oipc_cadence.h"
 #include "panel_out.h"
 #include "tg_contract.h"
 
@@ -186,7 +187,7 @@ struct fpvos_video_out {
     pthread_t ret_thread;
     int ret_started;
 
-    struct { void *fb; uint32_t seq; } held[32];
+    struct { void *fb; uint32_t seq; double due; } held[32]; /* due: the refresh that it is handed over for, 0: any */
     struct { uint64_t pts; uint32_t decoder_us, panel_us; } timing[N_TIMINGS]; /* under mu */
     uint32_t timing_head, timing_tail;
     uint32_t ready_n;     /* pictures since the last refresh, and the newest of them. Under mu */
@@ -213,6 +214,12 @@ struct fpvos_video_out {
     uint32_t captured_n;
     struct { void *fb; uint64_t pts, ready; double capture; } waiting[N_WAITING]; /* oldest first */
     int waiting_n;
+    int lock_on;          /* the panel is to follow the camera, whose rhythm is measured; 0: not, or not any more */
+    struct oipc_cadence cadence;
+    unsigned cadence_times;     /* `pace` is for this one */
+    double rhythm_us;     /* when a picture last came that fits to it */
+    uint32_t lock_shown, lock_late, lock_missed; /* pictures shown while it was locked; ready only after their refresh; not taken by the
+                                                  * display for the refresh that they were handed over for */
 
     /* the camera held to the screen (fpvos_lead.h); under mu but for `lead_run` and `lead_said_us`, which are the refresh thread's */
     fpvos_hz camera_hz, screen_hz;
@@ -240,6 +247,9 @@ struct fpvos_video_out {
     atomic_int have_dropped; /* the kernel counts too; its count when we began: */
     atomic_uint dropped;
 };
+
+static struct fpvos_video_prefs g_prefs;
+void fpvos_video_prefer(const struct fpvos_video_prefs *prefs) { g_prefs = *prefs; }
 
 static uint64_t mono_us(void) {
     struct timespec ts;
@@ -477,6 +487,9 @@ static int on_disp_pop(void *inst, int8_t plane, void *fb, void *user) {
     }
     if (me >= 0) {
         uint32_t seq = v->held[me].seq;
+        for (int i = 0; i < 32; i++) /* it goes when the next one is taken */
+            if (v->held[i].fb && v->held[i].seq == seq + 1u && v->held[i].due > 0.0 &&
+                (double)mono_us() > v->held[i].due + v->pace.period / 2.0) v->lock_missed++;
         /* Per-VOP FIFO: reclaim older frames, should the display drop one without a callback. */
         for (int i = 0; i < 32; i++) {
             if (!v->held[i].fb) continue;
@@ -507,8 +520,8 @@ static int cb_frame_start(void *user, void *desc) {
     return 0;
 }
 
-/* Hands a picture that is ready since `now` to the display */
-static void show_picture(fpvos_video_out *v, void *desc, uint64_t pts, uint64_t now) {
+/* Hands a picture that is ready since `now` to the display, for the refresh at `due` (0: any) */
+static void show_picture(fpvos_video_out *v, void *desc, uint64_t pts, uint64_t now, double due) {
     pthread_mutex_lock(&v->mu);
     int slot = -1;
     for (int i = 0; i < 32; i++) {
@@ -518,6 +531,7 @@ static void show_picture(fpvos_video_out *v, void *desc, uint64_t pts, uint64_t 
     if (slot >= 0) {
         v->held[slot].fb = desc;
         v->held[slot].seq = seq;
+        v->held[slot].due = due;
         v->ready_n++;
         v->ready_pts = pts;
         v->ready_us = now;
@@ -562,17 +576,44 @@ static void show_due(fpvos_video_out *v, double refresh) {
     uint64_t pts = 0u, ready = 0u;
     int n = 0, k = 0;
     pthread_mutex_lock(&v->mu);
-    while (k < v->waiting_n && (!v->pace.locked || fpvos_panel_due(&v->pace, v->waiting[k].capture, refresh))) {
+    const int locked = v->pace.locked;
+    while (k < v->waiting_n && (!locked || fpvos_panel_due(&v->pace, v->waiting[k].capture, refresh))) {
         if (fb) old[n++] = fb;
         fb = v->waiting[k].fb;
         pts = v->waiting[k].pts;
         ready = v->waiting[k++].ready;
     }
+    if (fb && locked) {
+        v->lock_shown++;
+        v->lock_late += (uint32_t)n; /* the next one was there as well */
+        v->lock_late += v->waiting[k - 1].capture + v->pace.latency <= refresh - v->pace.period / 2.0;
+    }
     v->waiting_n -= k;
     memmove(v->waiting, v->waiting + k, (size_t)v->waiting_n * sizeof v->waiting[0]);
     pthread_mutex_unlock(&v->mu);
     for (int i = 0; i < n; i++) never_shown(v, old[i]);
-    if (fb) show_picture(v, fb, pts, ready);
+    if (fb) show_picture(v, fb, pts, ready, locked ? refresh : 0.0);
+}
+
+/* When the picture was captured, by whatever clock the lock goes by. Under mu. 0: that is not known, and the lock does not count it */
+static int capture_of(fpvos_video_out *v, uint64_t pts, uint64_t now, double *capture) {
+    if (v->lock_on) { /* its place in the camera's rhythm, by our own clock */
+        const int known = oipc_cadence_add(&v->cadence, (double)now, 0u, capture);
+        if (known) v->rhythm_us = (double)now;
+        if (!known || v->cadence.times != v->cadence_times) { /* another rhythm: see lock_look() */
+            v->follow = v->pace.locked = v->pace.want = 0;
+            return 0;
+        }
+        return v->pace.last == 0.0 || *capture > v->pace.last + v->pace.nominal / 2.0; /* not two for one place */
+    }
+    for (int i = 0; i < N_TIMINGS; i++) { /* the air unit says */
+        if (!v->captured[i].us || v->captured[i].pts != pts) continue;
+        *capture = (double)v->captured[i].us;
+        v->captured[i].us = 0u;
+        return 1;
+    }
+    *capture = v->capture + v->pace.nominal;
+    return 0;
 }
 
 /* A picture is ready: to the display, or if the panel is locked, to those that wait for their refresh */
@@ -580,17 +621,12 @@ static void picture_ready(fpvos_video_out *v, void *fb, uint64_t pts, uint64_t n
     void *old = NULL;
     int waits = 0;
     pthread_mutex_lock(&v->mu);
-    if (v->follow) {
-        double capture = v->capture + v->pace.nominal; /* unless the air unit says */
-        for (int i = 0; i < N_TIMINGS; i++) {
-            if (!v->captured[i].us || v->captured[i].pts != pts) continue;
-            capture = (double)v->captured[i].us;
-            v->captured[i].us = 0u;
-            fpvos_panel_picture(&v->pace, capture, (double)now);
-            break;
-        }
+    if (v->follow || v->lock_on) {
+        double capture = 0.0;
+        const int counts = capture_of(v, pts, now, &capture);
+        if (v->follow && counts) fpvos_panel_picture(&v->pace, capture, (double)now);
         v->capture = capture;
-        waits = v->pace.locked;
+        waits = v->follow && v->pace.locked;
         if (waits) {
             if (v->waiting_n == N_WAITING) {
                 old = v->waiting[0].fb;
@@ -605,7 +641,7 @@ static void picture_ready(fpvos_video_out *v, void *fb, uint64_t pts, uint64_t n
     }
     pthread_mutex_unlock(&v->mu);
     if (old) never_shown(v, old);
-    if (!waits) show_picture(v, fb, pts, now);
+    if (!waits) show_picture(v, fb, pts, now, 0.0);
 }
 
 /* Returns 0 if the panel is not to be locked any more */
@@ -620,22 +656,58 @@ static int lock_panel(fpvos_video_out *v) {
     pthread_mutex_lock(&v->mu);
     if (ok) fpvos_panel_done(&v->pace, refresh, (double)mono_us());
     pthread_mutex_unlock(&v->mu);
-    if (ok) printf("panel: locked to the camera: %.3f Hz, %d x %d, it was dark for %.0f ms%s", 1e6 / fpvos_panel_period(p.h, p.v), p.h, p.v,
-                   ((double)mono_us() - t0) / 1e3, p.locked ? "" : "\n");
-    if (ok && p.locked) printf("; pictures had waited %.1f ms too long\n", p.off / 1e3);
-    fflush(stdout);
+    if (ok) fprintf(stderr, "panel: locked to the camera: %.3f Hz, %d x %d, it was dark for %.0f ms", 1e6 / fpvos_panel_period(p.h, p.v), p.h, p.v,
+                    ((double)mono_us() - t0) / 1e3);
+    if (ok && p.locked) fprintf(stderr, "; pictures had waited %.1f ms too long", p.off / 1e3);
+    if (ok) fputc('\n', stderr);
     return ok;
 }
 
-static void unlock_panel(fpvos_video_out *v, const char *why) {
+/* The panel has its own timing again. `for_good`: and keeps it, else it is locked anew once the camera's rhythm is known */
+static void unlock_panel(fpvos_video_out *v, const char *why, int for_good) {
     pthread_mutex_lock(&v->mu);
     v->follow = 0;
     v->pace.locked = v->pace.want = 0;
+    if (for_good) v->lock_on = 0;
+    oipc_cadence_forget(&v->cadence);
+    v->cadence_times = v->cadence.times;
     pthread_mutex_unlock(&v->mu);
     show_due(v, 0.0);
-    if (why) printf("panel: %s, not locked any more\n", why);
-    fflush(stdout);
+    if (why) fprintf(stderr, "panel: %s, not locked%s\n", why, for_good ? " any more" : "");
     (void)panel_out_restore(&v->panel);
+}
+
+#define LOCK_LINES   7u    /* seconds that the camera's rate is measured; fpvos_panel.h looks for 5 more: then it is good to some 10 ppm */
+#define LOCK_PART    0.98  /* so many of the pictures are to be in time for their refresh; the others are not shown, or a refresh later */
+#define LOCK_GONE_US 10e6  /* without pictures the panel does not keep a timing of ours for longer */
+
+/* At every refresh: has the camera's rhythm been found, or is it another, or gone? */
+static void lock_look(fpvos_video_out *v, double now) {
+    double hz = 0.0;
+    int cannot = 0;
+    pthread_mutex_lock(&v->mu);
+    if (v->lock_on && v->cadence.valid && v->cadence.lines >= LOCK_LINES) {
+        if (v->cadence_times != v->cadence.times) {
+            v->cadence_times = v->cadence.times;
+            v->follow = fpvos_panel_init_as(&v->pace, v->cadence.period, v->lead, g_prefs.slow_rows) == 0;
+            v->pace.pause = OIPC_CADENCE_GONE;
+            v->pace.part = LOCK_PART;
+            hz = 1e6 / v->cadence.period;
+            cannot = !v->follow;
+        } else if (v->follow && !v->pace.locked) { /* better known by the second */
+            int h, rows;
+            if (fpvos_panel_timing_as(v->cadence.period, g_prefs.slow_rows, &h, &rows) == 0) {
+                v->pace.nominal = v->pace.period = v->cadence.period;
+                v->pace.h = h, v->pace.v = rows;
+            }
+        } else if (v->follow) v->pace.nominal = v->cadence.period;
+    }
+    const int gone = v->lock_on && now - v->rhythm_us > LOCK_GONE_US;
+    pthread_mutex_unlock(&v->mu);
+    if (cannot) fprintf(stderr, "panel: the camera makes %.2f pictures a second, the panel %s: not locked\n", hz,
+                        1e6 / hz < FPVOS_PANEL_FASTEST ? "no more than 100" : "runs at 57.5 to 62.5 and 84.2 to 100 only");
+    if (v->panel.h && gone) unlock_panel(v, "no pictures with a steady rate for 10 s", 0);
+    else if (v->panel.h && cannot) (void)panel_out_restore(&v->panel);
 }
 
 /* At a refresh: what the screen asks of the camera */
@@ -681,12 +753,13 @@ static void *refresh_worker(void *arg) {
     (void)setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), -15);
 #endif
     while (!atomic_load(&v->stop) && bad < 100) {
+        lock_look(v, (double)mono_us());
         pthread_mutex_lock(&v->mu);
         const int follow = v->follow;
         pthread_mutex_unlock(&v->mu);
-        if (follow && !lock_panel(v)) unlock_panel(v, "it cannot be set");
+        if (follow && !lock_panel(v)) unlock_panel(v, "it cannot be set", 1);
         if (H.wait_sync(v->disp) != 0) {
-            if (++bad == 20 && follow) unlock_panel(v, "it does not say when it refreshes");
+            if (++bad == 20 && follow) unlock_panel(v, "it does not say when it refreshes", 1);
             usleep(10000);
             continue;
         }
@@ -711,16 +784,17 @@ static void *refresh_worker(void *arg) {
             pthread_mutex_unlock(&v->mu);
             astray = again ? astray + 1 : 0;
             if (again) {
-                printf("panel: it does not refresh at the rate it was set to\n");
+                fprintf(stderr, "panel: it does not refresh at the rate it was set to\n");
                 panel_out_again(&v->panel);
             }
-            if (follow && !panel_out_is_ours(&v->panel)) unlock_panel(v, "another program has set it");
-            else if (astray > 3) unlock_panel(v, "it cannot be set");
+            if (v->panel.h && !panel_out_is_ours(&v->panel)) unlock_panel(v, "another program has set it", 1);
+            else if (v->panel.h && panel_out_guarded(&v->panel) != 0) unlock_panel(v, "there is no guard process", 1);
+            else if (astray > 3) unlock_panel(v, "it cannot be set", 1);
         }
         if (locked) sleep_until(next - v->lead);
         show_due(v, next);
     }
-    unlock_panel(v, NULL);
+    unlock_panel(v, NULL, 1);
     pthread_mutex_lock(&v->mu);
     v->helpers--;
     pthread_cond_broadcast(&v->big_cv);
@@ -728,11 +802,16 @@ static void *refresh_worker(void *arg) {
     return NULL;
 }
 
+static double panel_lead(void) {
+    const char *us = getenv("FPVOS_PANEL_LEAD"); /* bench */
+    return us ? strtod(us, NULL) : PUSH_LEAD_US;
+}
+
 int fpvos_video_follow(fpvos_video_out *v, unsigned fps) {
     if (!v || !v->panel_known) return -1;
-    const char *lead = getenv("FPVOS_PANEL_LEAD"), *part = getenv("FPVOS_PANEL_PART"); /* bench: us; 0..1 */
+    const char *part = getenv("FPVOS_PANEL_PART"); /* bench: 0..1 */
     pthread_mutex_lock(&v->mu);
-    v->lead = lead ? strtod(lead, NULL) : PUSH_LEAD_US;
+    v->lead = panel_lead();
     const int r = fpvos_panel_init(&v->pace, fps, v->lead);
     if (part) v->pace.part = strtod(part, NULL);
     v->follow = r == 0;
@@ -775,6 +854,19 @@ int fpvos_video_panel_reset(void) {
     (void)H.display_close(dev, &disp);
     (void)H.device_close(dev);
     return r ? 1 : 0;
+}
+
+int fpvos_video_panel_status(fpvos_video_out *v, char *line, size_t cap) {
+    if (!v || !g_prefs.lock) return 0;
+    pthread_mutex_lock(&v->mu);
+    const double camera = v->cadence.valid ? 1e6 / v->cadence.period : 0.0;
+    if (v->pace.locked)
+        snprintf(line, cap, "panel: locked at %.3f Hz, camera %.3f, set %d times, pictures=%u late=%u not_taken=%u", 1e6 / fpvos_panel_period(v->pace.h, v->pace.v),
+                 camera, v->pace.locks, v->lock_shown, v->lock_late, v->lock_missed);
+    else
+        snprintf(line, cap, "panel: not locked, camera %.3f Hz%s", camera, !v->lock_on ? ", given up" : camera <= 0.0 ? " (not steady, or no pictures)" : "");
+    pthread_mutex_unlock(&v->mu);
+    return 1;
 }
 
 /* Where on the panel a picture of this size goes: the middle */
@@ -1266,6 +1358,13 @@ fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui
     }
 
     v->panel_known = panel_out_open(&v->panel, g_hal_lib, v->disp) == 0;
+    if (g_prefs.lock && !v->panel_known && panel_out_leftover(&v->panel)) {
+        fprintf(stderr, "panel: it still had the timing of a viewer that was killed\n");
+        v->panel_known = panel_out_reset(g_hal_lib, v->disp) == 0 && panel_out_open(&v->panel, g_hal_lib, v->disp) == 0;
+    }
+    v->lead = panel_lead();
+    v->lock_on = g_prefs.lock && v->panel_known && H.wait_sync;
+    if (g_prefs.lock && !v->lock_on) fprintf(stderr, "panel: not the one we know at 100 Hz: not locked\n");
 
     if (H.device_open("/dev/ion0", &zero, &v->ion) != 0 ||
         H.device_start(v->ion, &zero) != 0) {

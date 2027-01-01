@@ -36,7 +36,9 @@ void fake_panel_boot(void);  /* DJI's own timing, output on, nothing recorded */
 
 /* How the made-up hardware behaves; set before the first call */
 struct fake_conf {
-    unsigned decode_us;      /* a picture in the decoder */
+    unsigned decode_us;      /* a picture in the decoder: at least, */
+    unsigned decode_more_us; /* up to so much more, */
+    unsigned decode_late_us; /* and one in ten up to so much on top */
     unsigned copy_us;        /* a call of the 2D unit: fixed, */
     double copy_row_us;      /* and for each row */
     unsigned wake_us;        /* a thread that waits for the sync wakes up to so much later, */
@@ -45,6 +47,7 @@ struct fake_conf {
     int scan_rows;           /* look at every n-th row as the panel reads it; 0: not at all */
     int no_sync;             /* the library has no call to wait for the sync */
     int no_2d;
+    int no_2d_shown;         /* the 2D unit refuses to write into the picture that is on the panel */
 };
 extern struct fake_conf fake_conf;
 
@@ -67,6 +70,10 @@ extern void (*fake_on_row)(unsigned refresh, int row, uint32_t number, int from_
 extern int fake_strip_n, fake_strip_row[9];
 
 double fake_now(void);
+void fake_sleep_to(double t);
+int fake_panel_own(void);     /* DJI's timing, and the output is on */
+int fake_panel_touched(void); /* was it ever asked to change? */
+double fake_panel_hz(void);
 /* When the panel last began a refresh before t, and its period (0: it stands still) */
 double fake_sync_before(double t, double *period);
 

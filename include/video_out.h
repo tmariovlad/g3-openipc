@@ -33,6 +33,15 @@ typedef struct fpvos_video_out fpvos_video_out;
  * Returns NULL on failure (e.g. non-goggles host or display unavailable). */
 fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui, int strips);
 
+/* What is not done by itself, as none of it has run on goggles. For the next fpvos_video_open() */
+struct fpvos_video_prefs {
+    int lock;      /* the panel runs at the camera's rate, measured from when the pictures come (oipc_cadence.h) */
+    int slow_rows; /* then with rows as slow as a camera's at 85 to 99 pictures a second too; never tried by anybody */
+};
+void fpvos_video_prefer(const struct fpvos_video_prefs *prefs);
+/* One line about the panel for the log. 0: there is nothing to say, as it is not to be locked */
+int fpvos_video_panel_status(fpvos_video_out *v, char *line, size_t cap);
+
 /* Show DJI's UI over the picture (it draws the OSD), or hide it again as after opening. One thread only. */
 void fpvos_video_show_ui(fpvos_video_out *v, int show);
 

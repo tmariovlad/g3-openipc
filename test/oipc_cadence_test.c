@@ -118,6 +118,21 @@ static void changes(int numbered)
     printf("changes, %s: ok\n", numbered ? "numbered" : "counted");
 }
 
+/* Two pictures in the time of three: every second one is where the old rhythm has one as well */
+static void harmonic(int numbered, double from, double to)
+{
+    struct link l = { .period = 1e6 / from, .jitter = 2000.0, .late = 6000.0, .numbered = numbered };
+    struct oipc_cadence c = { 0 };
+    struct cam cam = { .t = 5e9, .n = 1000 };
+
+    (void)play(&c, &cam, &l, 20.0);
+    assert(c.valid && c.times == 1u);
+    l.period = 1e6 / to;
+    (void)play(&c, &cam, &l, 15.0);
+    assert(c.valid && c.times == 2u && fabs(c.period / l.period - 1.0) < 1e-4);
+    printf("harmonic, %.0f to %.0f, %s: ok\n", from, to, numbered ? "numbered" : "counted");
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -125,6 +140,10 @@ int main(void)
     noise();
     changes(0);
     changes(1);
+    harmonic(1, 90.0, 60.0);
+    harmonic(0, 90.0, 60.0);
+    harmonic(0, 60.0, 90.0);
+    harmonic(0, 60.0, 120.0);
     puts("oipc_cadence_test: ok");
     return 0;
 }

@@ -12,7 +12,9 @@
 
 #include <math.h>
 
+#ifndef OIPC_BEAM_BLANK /* a test has it wrong on purpose */
 #define OIPC_BEAM_BLANK   16      /* rows from the sync to the first one shown */
+#endif
 #define OIPC_BEAM_CLOCK   237.6   /* pixels a us */
 #define OIPC_BEAM_STEADY  10      /* syncs in their place before it counts */
 #define OIPC_BEAM_BEFORE  500.0   /* rows are written so long before the panel reads them, */
@@ -64,6 +66,14 @@ static inline int oipc_beam_known(const struct oipc_beam *b) { return b->steady 
 
 /* From a sync until the panel reads its row y (0: the first one shown) */
 static inline double oipc_beam_reads(const struct oipc_beam *b, int y) { return (OIPC_BEAM_BLANK + y) * b->row; }
+
+/* When does the panel read its row y the next time after t? */
+static inline double oipc_beam_next(const struct oipc_beam *b, int y, double t)
+{
+    const double first = b->sync + oipc_beam_reads(b, y);
+
+    return first + (floor((t - first) / b->period) + 1.0) * b->period;
+}
 
 /* When may the panel's rows from a to b - 1 be written, which takes `cost`: the earliest time from `now` on. -1: never, it
  * reads them again before that is done. */

@@ -161,13 +161,16 @@ static inline void oipc_cadence_second(struct oipc_cadence *c, double t)
 {
     const unsigned at = oipc_cadence_low(c->off, c->in_second), few = c->in_second < 20u;
     const double low = c->off[at], n = c->off_n[at];
+    double angle;
+    /* Another rate may have some of its pictures on this grid too: with 60 instead of 90 it is every second one */
+    const double alike = few ? 1.0 : oipc_cadence_fit(c->off, c->in_second, c->period, &angle);
 
     c->from = t;
     c->in_second = 0;
     if (few) { /* that says nothing */
         return;
     }
-    if (fabs(low) > (c->lines < OIPC_CADENCE_YOUNG ? c->period / 4.0 : OIPC_CADENCE_OFF)) {
+    if (alike < OIPC_CADENCE_CLEAR || fabs(low) > (c->lines < OIPC_CADENCE_YOUNG ? c->period / 4.0 : OIPC_CADENCE_OFF)) {
         if (++c->bad >= OIPC_CADENCE_BAD) {
             oipc_cadence_forget(c);
         }

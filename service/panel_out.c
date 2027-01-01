@@ -67,6 +67,13 @@ int panel_out_open(panel_out *p, void *hal, void *disp) {
     return w[T_KHZ] == k_timing[T_KHZ] && w[T_W] == k_timing[T_W] && w[T_ROWS] == k_timing[T_ROWS] && fabs(rate(p) - 100.0) < 1.0 ? 0 : -1;
 }
 
+int panel_out_leftover(const panel_out *p) {
+    uint32_t w[64] = { 0 };
+    if (!p->timing_get || !p->timing_set || !p->mode_set || !p->output || !p->wait_sync || p->timing_get(p->disp, w) != 0) return 0;
+    return w[T_KHZ] == k_timing[T_KHZ] && w[T_W] == k_timing[T_W] && w[T_ROWS] == k_timing[T_ROWS] && w[T_VSYNC] + 16u == w[T_V] &&
+           fabs(rate(p) - 100.0) >= 1.0;
+}
+
 /* The other end of the socket is closed when the guard has ended, by whatever */
 static int guard_lives(const panel_out *p) {
     struct pollfd f = { .fd = p->guard, .events = POLLIN };
