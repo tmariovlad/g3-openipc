@@ -1,6 +1,8 @@
 /*
  * fpvos_panel.h — locks the panel to the camera: one refresh a picture, just after pictures are usually ready.
  *
+ * From tinkerglass-mod-fpvos include/fpvos_panel.h. Changed here: a measured period, some 60 pictures a second, slow rows.
+ *
  * By itself the panel runs at 100 Hz and takes the newest picture there is: at 90 pictures a second some are never seen
  * and the others wait 0..10 ms. Here the panel gets the camera's rate, and each picture the refresh that belongs to the
  * time it was captured at. It is on the panel a fixed time L after that, whether it was ready early or just in time.
@@ -18,12 +20,21 @@
 
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define FPVOS_PANEL_CLOCK   237.6    /* pixels a us */
 #define FPVOS_PANEL_H_MIN   2135     /* pixels in a row, blanking included: as DJI has it at 100 Hz */
 #define FPVOS_PANEL_V_MIN   1112     /* rows: the same */
 #define FPVOS_PANEL_V_MAX   1320     /* mods/analog went up to that. So 85 to 99 pictures a second */
+/* Some 60 pictures a second need longer rows. OpenOFDM (view/genlock.h) and the Analog mod run the panel so at 57.5 to 62.5,
+ * with 1113 to 1241 rows, mostly near 1144 */
+#define FPVOS_PANEL_60_FROM 16000.0  /* us a picture */
+#define FPVOS_PANEL_60_TO   17400.0
+#define FPVOS_PANEL_60_V    1144
+#define FPVOS_PANEL_60_MIN  1113
+#define FPVOS_PANEL_60_MAX  1241
+#define FPVOS_PANEL_FASTEST (1e6 / 100.1) /* us: faster than DJI's own timing nobody has run it */
 #define FPVOS_PANEL_PART    0.95     /* so many of the pictures are to be in time */
 #define FPVOS_PANEL_SPARE   300.0    /* and by so much */
 #define FPVOS_PANEL_SPREAD  1.25     /* locked only while they come within so many periods: not so when the link has just begun */
@@ -41,6 +52,8 @@ typedef struct {
     double period;                   /* the one wanted, corrected by what was seen */
     double lead;                     /* a picture must be ready so long before the refresh */
     double part;                     /* FPVOS_PANEL_PART */
+    double pause;                    /* after so long without a picture it is not locked any more */
+    int    slow;                     /* long rows at 85 to 99 too */
     int    h, v;                     /* the timing for it */
 
     struct { double t, gap; } pic[FPVOS_PANEL_RING]; /* ready at, that less the capture time */
@@ -64,10 +77,27 @@ typedef struct {
 
 static inline double fpvos_panel_period(int h, int v) { return (double)h * v / FPVOS_PANEL_CLOCK; }
 
-/* Close to the period, and rows rather short, for they light one after the other. Returns -1 if it is outside of what was tried. */
-static inline int fpvos_panel_timing(double period, int *h, int *v) {
+/* So many rows, each as long as it takes, for the period: as near to it as that goes, and then to `near` rows */
+static inline double fpvos_panel_rows(double all, int from, int to, int near, int *h, int *v) {
+    double best = 1e9;
+    for (int i = from; i <= to; i++) {
+        const int pixels = (int)floor(all / i + 0.5);
+        if (pixels < FPVOS_PANEL_H_MIN) continue;
+        const double cost = fabs((double)pixels * i / all - 1.0) * 1e6 + abs(i - near) * 0.2;
+        if (cost < best) { best = cost; *h = pixels; *v = i; }
+    }
+    return best;
+}
+
+/* Close to the period, and rows rather short, for they light one after the other. Returns -1 if it is outside of what was tried.
+ * `slow`: rows as long as they can be instead, about as slow as a camera's: that was not tried at 85 to 99. */
+static inline int fpvos_panel_timing_as(double period, int slow, int *h, int *v) {
     const double all = period * FPVOS_PANEL_CLOCK;
     double best = 1e9;
+    if (period >= FPVOS_PANEL_60_FROM && period <= FPVOS_PANEL_60_TO)
+        return fpvos_panel_rows(all, FPVOS_PANEL_60_MIN, FPVOS_PANEL_60_MAX, FPVOS_PANEL_60_V, h, v) < 100.0 ? 0 : -1;
+    if (all > (double)FPVOS_PANEL_H_MIN * FPVOS_PANEL_V_MAX) return -1;
+    if (slow) return fpvos_panel_rows(all, FPVOS_PANEL_V_MIN, FPVOS_PANEL_V_MIN + 60, FPVOS_PANEL_V_MIN, h, v) < 100.0 ? 0 : -1;
     for (int i = FPVOS_PANEL_H_MIN; i < FPVOS_PANEL_H_MIN + 60; i++) {
         const int rows = (int)floor(all / i + 0.5);
         if (rows < FPVOS_PANEL_V_MIN || rows > FPVOS_PANEL_V_MAX) continue;
@@ -77,15 +107,22 @@ static inline int fpvos_panel_timing(double period, int *h, int *v) {
     return best < 100.0 ? 0 : -1;
 }
 
-/* `fps`: the camera's. Returns -1 if the panel cannot run at that. */
-static inline int fpvos_panel_init(fpvos_panel *p, unsigned fps, double lead) {
+static inline int fpvos_panel_timing(double period, int *h, int *v) { return fpvos_panel_timing_as(period, 0, h, v); }
+
+/* `period`: the camera's, us. Returns -1 if the panel cannot run at that. */
+static inline int fpvos_panel_init_as(fpvos_panel *p, double period, double lead, int slow) {
     memset(p, 0, sizeof *p);
-    if (!fps) return -1;
-    p->nominal = p->period = 1e6 / fps;
+    if (!(period > 0.0)) return -1;
+    p->nominal = p->period = period;
     p->lead = lead;
     p->part = FPVOS_PANEL_PART;
-    return fpvos_panel_timing(p->period, &p->h, &p->v);
+    p->pause = 1e6;
+    p->slow = slow;
+    return fpvos_panel_timing_as(p->period, slow, &p->h, &p->v);
 }
+
+/* `fps`: the camera's rate */
+static inline int fpvos_panel_init(fpvos_panel *p, unsigned fps, double lead) { return fpvos_panel_init_as(p, fps ? 1e6 / fps : 0.0, lead, 0); }
 
 /* The gap that `part` of the pictures of the last seconds stayed below */
 static inline double fpvos_panel_gap(const fpvos_panel *p, double part, double now) {
@@ -133,7 +170,7 @@ static inline void fpvos_panel_look(fpvos_panel *p, double now) {
     if (p->bad < FPVOS_PANEL_FIRST || now - p->since < (p->locks == 1 ? FPVOS_PANEL_SOON : FPVOS_PANEL_EVERY)) return;
     if (p->drift_t != 0.0 && now - p->drift_t > FPVOS_PANEL_SKEW) {
         const double period = fpvos_panel_period(p->h, p->v) * (1.0 - p->drift / (now - p->drift_t));
-        if (fabs(period / p->nominal - 1.0) < 300e-6 && fpvos_panel_timing(period, &p->h, &p->v) == 0) p->period = period;
+        if (fabs(period / p->nominal - 1.0) < 300e-6 && fpvos_panel_timing_as(period, p->slow, &p->h, &p->v) == 0) p->period = period;
     }
     fpvos_panel_ask(p, needs);
 }
@@ -141,7 +178,7 @@ static inline void fpvos_panel_look(fpvos_panel *p, double now) {
 /* A picture captured at `capture` is ready at `now` */
 static inline void fpvos_panel_picture(fpvos_panel *p, double capture, double now) {
     const double d = capture - p->last;
-    if (p->last != 0.0 && (d <= 0.0 || d > 1e6)) { /* the air unit started anew, or a long break */
+    if (p->last != 0.0 && (d <= 0.0 || d > p->pause)) { /* the air unit started anew, or a long break */
         p->n = 0u;
         p->last = 0.0;
         p->good = p->bad = p->want = p->locked = p->locks = p->in_second = p->odd = 0;

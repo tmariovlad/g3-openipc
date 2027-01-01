@@ -77,6 +77,11 @@ tinkerglass-mod-fpvos (derived C sources)
   and include/fpvos_sps.h: adapted for g3-openipc. AGPL-3.0-or-later.
   service/video_out.c also has the change of upstream commit e9209453 (the enlarge
   buffer that has been free longest).
+  test/fpvos_panel_test.c comes from upstream commit 544bb5f, with tests for the
+  timings that were added here.
+  include/oipc_beam.h is new here; how the panel's sync is followed and where the
+  panel reads are after fpvos_panel.h and OpenOFDM's view/beam.h and view/genlock.h
+  (commit d744b93, AGPL-3.0-or-later).
 
   include/fpvos_lead.h comes from the same fpvos commit above; that file documents
   that its LEAD logic is a C adaptation of kestrel-gnd display/lead_lock.hpp,
