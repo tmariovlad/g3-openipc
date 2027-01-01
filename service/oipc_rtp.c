@@ -1304,12 +1304,14 @@ uint64_t oipc_rtp_strips_due(struct oipc_rtp *r, uint64_t now_us)
 {
     uint64_t upto[OIPC_STRIPS_MAX] = {0, 0, 0, 0};
     uint64_t next = 0u;
+    uint64_t most;
     struct strip_rx *s;
 
     if (!r) {
         return 0u;
     }
     s = &r->strips;
+    most = s->fec_k > 8u ? OIPC_RTP_STRIP_WAIT_US * (uint64_t)s->fec_k / 8u : OIPC_RTP_STRIP_WAIT_US;
     for (unsigned i = 0; i < s->waiting; i++) {
         struct strip_wait *w = &s->wait[i];
 
@@ -1317,13 +1319,13 @@ uint64_t oipc_rtp_strips_due(struct oipc_rtp *r, uint64_t now_us)
             w->timed = 1;
             w->since = now_us;
         }
-        if (now_us - w->since >= OIPC_RTP_STRIP_WAIT_US) {
+        if (now_us - w->since >= most) {
             upto[w->strip] = w->picture; /* they are in the order of the pictures */
         }
     }
     strips_release(r, upto);
     for (unsigned i = 0; i < s->waiting; i++) {
-        const uint64_t due = s->wait[i].since + OIPC_RTP_STRIP_WAIT_US;
+        const uint64_t due = s->wait[i].since + most;
 
         next = next == 0u || due < next ? due : next;
     }

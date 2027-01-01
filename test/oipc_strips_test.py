@@ -230,13 +230,13 @@ def nothing_unread(log, **sent):
     assert (read, unread) == (n, 0), f"sent {n}, read {read}, left unread {unread}:\n{log}"
 
 
-def view_gets(packets, held=(), then=(), **more):
+def view_gets(packets, held=(), then=(), codec="h265", **more):
     """Packets straight into oipc_view -> what it says. It reads them without a gap, however busy the computer is. `then`: more of them
     after a pause. `held`: more of them, which come while it is held up, until it is told to end"""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    view = subprocess.Popen([VIEW, "-p", str(port), "-c", "h265"], env=dict(os.environ, OIPC_VIEW_HIDE_GUI="0", OIPC_FAKE_2D="1", **more),
+    view = subprocess.Popen([VIEW, "-p", str(port), "-c", codec], env=dict(os.environ, OIPC_VIEW_HIDE_GUI="0", OIPC_FAKE_2D="1", **more),
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
         for _ in range(250):
@@ -302,11 +302,66 @@ def test_repair_behind_the_next_picture():
         # After a pause longer than any block takes, the next strip has gone, and the repaired one is too late.
         log = view_gets(sent, then=repaired + rest, OIPC_VIEW_FEC_K=k) if pause else view_gets(sent + repaired + rest, OIPC_VIEW_FEC_K=k)
         assert f"given={total - lost} lost={lost} late=0 waited=0 unusable=0\n" in log, (k, pause, log)
-    # As it is without the variable: 8, which is what OpenIPC sends
+    # As it is without the variable
     assert behind < 8, behind
     assert f"given={total} lost=0 " in view_gets(sent + repaired + rest)
     # It ends while a strip waits: that one counts, too.
     assert f"given={len(until) - 1} lost=1 " in view_gets(sent, OIPC_VIEW_FEC_K="64")
+
+
+def told(k):
+    """What oipc_rx tells of the repair blocks: see docs/strips.md"""
+    return b"OIPCFEC" + bytes([k])
+
+
+def far_repairs(pictures=60):
+    """A film of few packets, with one that comes 15 packets late, and one that is 10 late"""
+    strips = four(3, pictures, strips=3, w=THREE.width, h=THREE.height, crop=0, apart=False)
+    sent = play(write("film", b"".join(strips[k][n] for n, k in in_order(pictures, 3))), "-s", rows(THREE), "-r", "400")
+    assert 130 < len(sent) < 4 * pictures, len(sent)
+    for at, late in ((60, 15), (120, 10)):
+        sent.insert(at + late, sent.pop(at))
+    return sent, 3 * pictures
+
+
+def test_told_the_block():
+    """oipc_view learns from oipc_rx how long a strip may have to wait."""
+    sent, total = far_repairs()
+    nobody, one = f"given={total} lost=0 ", f"given={total - 1} lost=1 "
+    for k, want in ((16, nobody), (12, one), (64, nobody)):
+        for codec in ("h265", "auto"):  # with auto there is no decoder yet when it comes
+            log = view_gets([told(k)] + sent, codec=codec)
+            assert want in log and f"packets={len(sent)} other_streams=0 " in log, (k, codec, log)
+            assert (f"oipc_view: a repair block has {k} packets\n" in log) == (k != 12), log
+    # 12 until it is told
+    assert one in view_gets(sent)
+    # It changes on the way, and is told again and again
+    log = view_gets([told(16)] * 3 + sent[:100] + [told(4)] + [told(4)] + sent[100:110] + [told(12)] + sent[110:])
+    assert nobody in log and re.findall(r"a repair block has (\d+)", log) == ["16", "4", "12"], log
+    log = view_gets([told(16)] + sent[:100] + [told(4)] + sent[100:])
+    assert one in log, log
+    # The variable wins
+    log = view_gets([told(4)] + sent, OIPC_VIEW_FEC_K="16")
+    assert nobody in log and "repair block" not in log, log
+
+
+def test_told_nonsense():
+    """Values that cannot be, and what only looks like them, change nothing."""
+    sent, total = far_repairs()
+    wrong = [told(0), told(65), told(255), told(16)[:7], told(4) + b"\0", b"OIPCFEX\4", b"oipcfec\4", b"OIPCFEC"]
+    log = view_gets([told(16)] + wrong + sent[:65] + wrong + sent[65:] + wrong)
+    assert f"given={total} lost=0 " in log and re.findall(r"a repair block has (\d+)", log) == ["16"], log
+    # those of the right form are ours and not counted; the others are packets of somebody else
+    assert f"packets={len(sent) + 15} other_streams=15 " in log, log
+
+
+def test_film_from_a_file():
+    """oipc_play repairs nothing, so nobody has to wait: it says so to the viewer, unless the user did."""
+    path = write("film", one_film(film(THREE)))
+    view = write("view", b'#!/bin/sh\necho "a block of $OIPC_VIEW_FEC_K"\nexec ' + VIEW.encode() + b' "$@"\n')
+    os.chmod(view, 0o755)
+    assert "a block of 0\n" in through_view(THREE, path, write("dump", b""), 400, 1, OIPC_PLAY_VIEW=view)
+    assert "a block of 9\n" in through_view(THREE, path, write("dump", b""), 400, 1, OIPC_PLAY_VIEW=view, OIPC_VIEW_FEC_K="9")
 
 
 def test_held_up_while_a_strip_waits():
@@ -336,7 +391,7 @@ def test_held_up_while_a_strip_waits():
                     time.sleep(0.02)
                     view.send_signal(signal.SIGSTOP)
                     in_time = time.monotonic() - began < 0.045  # else the strip may have waited long enough before
-                    time.sleep(0.1)
+                    time.sleep(0.25)
                     for p in rest[:1] + groups[late][-1:] + rest[1:]:
                         out.sendto(p, ("127.0.0.1", port))
                     view.send_signal(signal.SIGCONT)
@@ -502,7 +557,8 @@ def through_view(form, path, dump, rate, rounds, **more):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    env = dict(os.environ, OIPC_PLAY_VIEW=VIEW, OIPC_VIEW_HIDE_GUI="0", OIPC_PLAY_DECODERS=os.path.join(WORK, "none"), OIPC_FAKE_DUMP=dump, OIPC_FAKE_2D="1", **more)
+    env = dict(os.environ, OIPC_PLAY_VIEW=VIEW, OIPC_VIEW_HIDE_GUI="0", OIPC_PLAY_DECODERS=os.path.join(WORK, "none"), OIPC_FAKE_DUMP=dump, OIPC_FAKE_2D="1")
+    env.update(more)
     p = subprocess.run([PLAY, "-p", str(port), "-l", str(rounds), "-s", rows(form), "-r", str(rate), path], env=env, stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT, timeout=60, text=True)
     assert p.returncode == 0, p.stdout

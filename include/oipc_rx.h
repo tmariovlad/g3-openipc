@@ -30,6 +30,7 @@ void oipc_rx_set_block_timeout(oipc_rx *rx, int timeout_ms);
 /*
  * RTP packets of pictures in strips (docs/strips.md) are always handed on when they come, also those behind a hole, as wfb_rx does
  * not do. What the repair brings back then comes later than its neighbours, and nothing comes twice. All others keep their order.
+ * In front of them, and again every quarter of a second, goes a datagram of our own with the number of data packets in a repair block.
  *
  * Not 0: the same for all packets. Only for a receiver that sorts by itself, which oipc_view does not do with whole pictures.
  */

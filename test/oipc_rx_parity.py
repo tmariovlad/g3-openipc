@@ -316,7 +316,9 @@ def capture_wfb_tx_feed(
     payloads: list[bytes],
     k: int,
     n: int,
+    drain_every: int = 1,
 ) -> tuple[bytes, list[bytes]]:
+    """`drain_every`: looking for packets takes 0.2 s each time, too long after each one of a film"""
     guard = ROOT / "tools" / "run_wfb_tx_guard.sh"
     if not guard.is_file():
         raise AssertionError(f"missing guard script: {guard}")
@@ -374,9 +376,10 @@ def capture_wfb_tx_feed(
                 data_pkts.append(pkt)
 
     send_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    for payload in payloads:
+    for sent, payload in enumerate(payloads, 1):
         send_sock.sendto(payload, ("127.0.0.1", input_port))
-        drain_debug()
+        if sent % drain_every == 0:
+            drain_debug()
         time.sleep(0.001)
     send_sock.close()
 

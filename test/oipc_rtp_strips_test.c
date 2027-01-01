@@ -420,8 +420,9 @@ static struct packet small_picture(struct oipc_rtp *r, unsigned picture, int gon
     return lost;
 }
 
-/* A packet of every `each`th block, the one at `place`, comes with the repair, behind the block. -> strips that did not come */
-static int lost_of_film(unsigned fec_k, unsigned place, unsigned offset, unsigned each)
+/* A packet of every `each`th block, the one at `place`, comes with the repair, behind the block. The receiver is told `fec_k`.
+ * -> strips that did not come */
+static int lost_of_film(unsigned block, unsigned fec_k, unsigned place, unsigned offset, unsigned each)
 {
     struct oipc_rtp *r = begin(OIPC_RTP_H265, 1);
     struct packet repaired = {{0}, 0};
@@ -437,12 +438,12 @@ static int lost_of_film(unsigned fec_k, unsigned place, unsigned offset, unsigne
             for (unsigned i = 0; i < parts(n, k); i++, at++) {
                 const struct packet p = next(n, 3, k, i);
 
-                if (at % FEC_K == place && at / FEC_K % each == 0u && at != offset) {
+                if (at % block == place && at / block % each == 0u && at != offset) {
                     repaired = p;
                 } else {
                     take(r, p);
                 }
-                if (at % FEC_K == FEC_K - 1u && repaired.len != 0u) {
+                if (at % block == block - 1u && repaired.len != 0u) {
                     take(r, repaired);
                     repaired.len = 0;
                 }
@@ -471,14 +472,66 @@ static void test_repair_in_time(void)
 
         for (unsigned place = 0; place < FEC_K; place++) {
             for (unsigned offset = 0; offset < 5; offset++) {
-                without += lost_of_film(0, place, offset, each);
-                with += lost_of_film(FEC_K, place, offset, each);
+                without += lost_of_film(FEC_K, 0, place, offset, each);
+                with += lost_of_film(FEC_K, FEC_K, place, offset, each);
             }
         }
         printf("one packet repaired in every %u. block: of 2880 strips %d are lost without a wait, %d with it\n", each, without, with);
         expect(without > 0, "the film shows what the wait is for");
         expect(with == 0, "no strip is lost that the repair brought back");
     }
+}
+
+/* Air units send other blocks, too: 4, 9 or 12 packets, as their mode says. The receiver has to know how many. */
+static void test_other_blocks(void)
+{
+    static const unsigned char blocks[] = {4, 9, 12};
+    int too_short = 0;
+
+    for (size_t b = 0; b < sizeof blocks; b++) {
+        for (unsigned place = 0; place < blocks[b]; place++) {
+            for (unsigned offset = 0; offset < 5; offset++) {
+                expect(lost_of_film(blocks[b], blocks[b], place, offset, 1) == 0, "no strip is lost, whatever the block");
+                too_short += lost_of_film(12, 8, place, offset, 1);
+            }
+        }
+    }
+    expect(too_short > 0, "the film shows what a wrong number costs");
+}
+
+/* The block changes while it runs, and strips wait. */
+static void test_block_changes(void)
+{
+    struct oipc_rtp *r = begin_small(12);
+    struct packet p;
+
+    (void)small_picture(r, 1, -1);
+    p = small_picture(r, 2, 1);
+    (void)small_picture(r, 3, -1);
+    expect(g_n == 10, "one waits, 7 packets behind the hole is not enough");
+    take(r, p);
+    expect(g_n == 12 && came(11, 3, 1), "a repair in time");
+    p = small_picture(r, 4, 1);
+    (void)small_picture(r, 5, -1);
+    expect(g_n == 18, "one waits again");
+    oipc_rtp_strips_repaired(r, 4);
+    take(r, next(6, 4, 0, 0));
+    expect(g_n == 20 && came(18, 5, 1), "with a block of 4 that hole is lost");
+    take(r, p);
+    expect(g_n == 20, "for good");
+    for (int k = 1; k < 4; k++) {
+        take(r, next(6, 4, k, 0));
+    }
+    oipc_rtp_strips_repaired(r, 12);
+    p = small_picture(r, 7, 2);
+    (void)small_picture(r, 8, -1);
+    take(r, next(9, 4, 0, 0));
+    take(r, next(9, 4, 1, 0));
+    expect(g_n == 31, "and with one of 12 a strip waits again");
+    take(r, p);
+    expect(g_n == 33 && came(31, 7, 2) && came(32, 8, 2), "for its repair");
+    oipc_rtp_destroy(r);
+    g_parts = NULL;
 }
 
 static void test_wait_for_repair(void)
@@ -590,12 +643,21 @@ static void test_wait_ends(void)
     take(r, p);
     expect(g_n == 11, "after that the repair comes too late");
 
+    /* a larger block takes longer */
+    oipc_rtp_strips_repaired(r, 2u * FEC_K);
+    (void)small_picture(r, 4, 1);
+    (void)small_picture(r, 5, -1);
+    expect(g_n == 17 && oipc_rtp_strips_due(r, 1000000) == 1000000u + 2u * OIPC_RTP_STRIP_WAIT_US, "twice the block, twice the time");
+    expect(oipc_rtp_strips_due(r, 999999u + 2u * OIPC_RTP_STRIP_WAIT_US) != 0u && g_n == 17, "not yet");
+    expect(oipc_rtp_strips_due(r, 1000000u + 2u * OIPC_RTP_STRIP_WAIT_US) == 0u && g_n == 18, "now");
+    oipc_rtp_strips_repaired(r, FEC_K);
+
     /* the stream ends, or begins anew */
     for (int i = 0; i < 2; i++) {
         const int n = g_n;
 
-        (void)small_picture(r, 4u + 2u * (unsigned)i, 2);
-        (void)small_picture(r, 5u + 2u * (unsigned)i, -1);
+        (void)small_picture(r, 6u + 2u * (unsigned)i, 2);
+        (void)small_picture(r, 7u + 2u * (unsigned)i, -1);
         expect(g_n == n + 6, "one waits, also right after a beginning");
         if (i == 0) {
             oipc_rtp_reset(r);
@@ -603,7 +665,7 @@ static void test_wait_ends(void)
             g_next = (uint16_t)(g_next - 30000u); /* another beginning, with older numbers, that nobody told */
             (void)small_picture(r, 2000, -1);
         }
-        expect(g_n >= n + 7 && came(n + 6, 5u + 2u * (unsigned)i, 2) && !g_got[n + 6].begins, "it belongs to what was before");
+        expect(g_n >= n + 7 && came(n + 6, 7u + 2u * (unsigned)i, 2) && !g_got[n + 6].begins, "it belongs to what was before");
     }
     expect(came(g_n - 4, 2000, 0) && g_got[g_n - 4].begins, "then the new one");
     oipc_rtp_destroy(r);
@@ -695,6 +757,8 @@ int main(void)
     test_beginning();
     test_usual_way();
     test_repair_in_time();
+    test_other_blocks();
+    test_block_changes();
     test_wait_for_repair();
     test_no_wait_without_a_hole();
     test_wait_ends();

@@ -58,6 +58,9 @@ static int mod_n(int x, int base)
     return (base + (x % base)) % base;
 }
 
+/* How often oipc_view is told again how large a repair block is */
+#define OIPC_RX_TELL_K_MS 250u
+
 static uint64_t time_ms(void)
 {
     struct timespec ts;
@@ -94,6 +97,8 @@ typedef struct oipc_rx {
     int rx_ring_alloc;
     uint64_t last_known_block;
     int block_timeout_ms;
+    int told_k;       /* what tell_fec_k() told last; 0: nothing since the session began */
+    uint64_t told_ms; /* and when */
     bool early; /* hand all packets on as they come, also those behind a hole, not only those of strips */
 
     uint64_t epoch;
@@ -179,6 +184,26 @@ static bool carries_strip(const oipc_rx *rx, int ring_idx, int fragment_idx)
     /* "QS", four words; version 1 in the high bits, and how many strips */
     return phdr.packet_size >= at + 20u && p[at] == 0x51u && p[at + 1u] == 0x53u && p[at + 2u] == 0u && p[at + 3u] == 4u &&
            p[at + 4u] >= 0x12u && p[at + 4u] <= 0x14u;
+}
+
+/*
+ * Tells the receiver how many data packets a repair block has, which only the session packet says and which an air unit changes in
+ * flight: a strip waits for the repair of the one before it so long and no longer. Eight bytes, "OIPCFEC" and the number. Their first two bits are
+ * RTP version 1, so any receiver of RTP drops them. Only in front of packets of strips: whole pictures come in order, nobody waits
+ * there, and what goes out stays what wfb_rx gives. Again now and then, for a receiver that was started later.
+ */
+static void tell_fec_k(oipc_rx *rx)
+{
+    const uint64_t now = time_ms();
+    uint8_t told[8] = {'O', 'I', 'P', 'C', 'F', 'E', 'C', 0};
+
+    if (rx->told_k == rx->fec_k && now - rx->told_ms < OIPC_RX_TELL_K_MS) {
+        return;
+    }
+    told[7] = (uint8_t)rx->fec_k;
+    send_to_socket(rx, told, sizeof(told));
+    rx->told_k = rx->fec_k;
+    rx->told_ms = now;
 }
 
 static void emit_once(oipc_rx *rx, int ring_idx, int fragment_idx)
@@ -299,6 +324,7 @@ static int init_fec(oipc_rx *rx, int k, int n)
     rx->rx_ring_alloc = 0;
     rx->last_known_block = UINT64_MAX;
     rx->seq = 0;
+    rx->told_k = 0;
 
     for (ring_idx = 0; ring_idx < OIPC_RX_RING_SIZE; ring_idx++) {
         oipc_rx_ring_item *item = &rx->rx_ring[ring_idx];
@@ -529,8 +555,15 @@ static void process_data_packet(oipc_rx *rx, const uint8_t *buf, size_t size, co
     p->fragment_map[fragment_idx] = (size_t)decrypted_len;
     p->has_fragments++;
 
-    if (fragment_idx < (uint8_t)rx->fec_k && (rx->early || carries_strip(rx, ring_idx, fragment_idx))) {
-        emit_once(rx, ring_idx, fragment_idx);
+    if (fragment_idx < (uint8_t)rx->fec_k) {
+        const bool strip = carries_strip(rx, ring_idx, fragment_idx);
+
+        if (strip) {
+            tell_fec_k(rx);
+        }
+        if (strip || rx->early) {
+            emit_once(rx, ring_idx, fragment_idx);
+        }
     }
 
     if (ring_idx == rx->rx_ring_front) {

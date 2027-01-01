@@ -81,7 +81,8 @@ void oipc_rtp_strips_repaired(struct oipc_rtp *rtp, unsigned fec_k);
 /*
  * The bound in time for that wait, if no packets come. To be called when all packets that are there were given to oipc_rtp_input(), and
  * again at the time that it returns (0: nothing waits), with any clock that does not go back. Gives out what has waited for
- * OIPC_RTP_STRIP_WAIT_US: more than a block of 8 packets takes at 60 pictures a second of 4 packets each.
+ * OIPC_RTP_STRIP_WAIT_US: more than a block of 8 packets takes at 60 pictures a second of 4 packets each. For larger blocks it is longer
+ * in proportion.
  */
 #define OIPC_RTP_STRIP_WAIT_US 50000u
 uint64_t oipc_rtp_strips_due(struct oipc_rtp *rtp, uint64_t now_us);

@@ -401,6 +401,8 @@ static pid_t start_view(int port)
         if (getppid() != parent) {
             _exit(1);
         }
+        /* Nothing is repaired here, so a strip has nothing to wait for. */
+        (void)setenv("OIPC_VIEW_FEC_K", "0", 0);
         execl(bin, "oipc_view", "-p", port_s, "-c", "auto", (char *)NULL);
         fprintf(stderr, "oipc_play: cannot start %s: %s\n", bin, strerror(errno));
         _exit(127);

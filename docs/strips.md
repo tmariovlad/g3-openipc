@@ -108,11 +108,16 @@ as received.
   (`oipc_rx -E` does this with every packet. It is not for whole pictures: `oipc_view` does not sort those, and loses each that was repaired.)
 - A strip goes to the decoder when its last missing packet is there, also after later strips of the same picture.
 - With few packets a picture, the repair comes when the same strip of the next picture is already whole. That one waits for it, since
-  it is decoded from the one that is missing; the other strips go on. It waits while the repair can still come: until the packet with the number 8 above the missing
-  one, because a repair block has 8 data packets (`-k 8` of `wfb_tx`, as OpenIPC sets it) and its repair comes before the next block. If the packets stop it
-  waits 50 ms. `OIPC_VIEW_FEC_K` tells `oipc_view` another k, up to 64, and 0 is no wait. With a larger k on the air unit than here, strips whose repair
-  comes late are lost; with a smaller one, a strip after a real loss waits longer than it has to.
-- So a real loss costs its strip, and can delay the next one in the same place by up to 8 packets. Once a newer strip of that place went to the decoder, an older one is given up.
+  it is decoded from the one that is missing; the other strips go on. It waits while the repair can still come: until the packet with the number k above the missing
+  one, because a repair block has k data packets (`-k` of `wfb_tx`) and its repair comes before the next block. If the packets stop it
+  waits 50 ms, and longer in proportion if k is more than 8 (75 ms for 12).
+- The air unit's k depends on its mode (4, 8, 9 and 12 are known) and can change in flight. `oipc_rx` reads it in the session packet and tells `oipc_view`, on the
+  port of the video: a datagram of 8 bytes, `OIPCFEC` and k as one byte. It comes in front of the first packet of a strip after each new session, and again every
+  quarter of a second, for a viewer that was started later. Its first two bits are not those of RTP version 2, so a receiver of RTP drops it. It is sent only if the stream
+  has strips: of whole pictures, `oipc_rx` gives exactly what `wfb_rx` gives. `oipc_view` takes 1 to 64 and ignores all else. Until it is told it takes 12, the
+  largest of the known ones: too large only delays the strip after a real loss, too small loses strips that were repaired.
+- `OIPC_VIEW_FEC_K` sets k by hand, up to 64; then what `oipc_rx` tells is ignored. 0 is no wait. `oipc_play` sets 0, as nothing is repaired there.
+- So a real loss costs its strip, and can delay the next one in the same place by up to k packets. Once a newer strip of that place went to the decoder, an older one is given up.
 - The joined stream begins with a keyframe of strip 0. If a packet of the very first one has to be repaired, keyframes of other strips can come before it:
   those strips are not shown until their next keyframe.
 - Strip k of picture n becomes picture 4n + k of one stream (with four strips). Only headers change.

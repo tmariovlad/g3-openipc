@@ -93,19 +93,27 @@ def rtp(i, extension=b"", csrc=b"", first=0x80):
 
 
 def through(make):
-    """-> the order in which the packets of make() come, with the second one of block 1 lost; each must be as it was sent"""
+    """-> what came before oipc_rx told the block (None: it did not), and the order in which the packets of make() come, with the second
+    one of block 1 lost; each must be as it was sent"""
     global payloads, session
     payloads = [make(i) for i in range(2 * K)]
     session, sent = parity.capture_wfb_tx_feed(wfb_tx, case / "drone.key", payloads, K, N)
     first, second = parity.split_blocks(sent, N)[:2]
-    return run(oipc_rx, [*first[:1], *first[2:], *second])
+    sock, port = parity.bind_ephemeral()
+    sock.close()
+    got = parity.run_feed(oipc_rx, case / "gs.key", [session, *first[:1], *first[2:], *second], port)
+    # oipc_view is told how many packets a repair block has, in front of the first packet of a strip. No RTP: the version is wrong.
+    told = [x for x in got if x[:7] == b"OIPCFEC"]
+    assert set(told) <= {b"OIPCFEC" + bytes([K])}, told
+    at = got.index(told[0]) if told else None
+    return at, [payloads.index(x) for x in got if x not in told]
 
 
 def changed(at, value):
     return STRIPS[:at] + bytes([value]) + STRIPS[at + 1:]
 
 
-in_order, early = list(range(2 * K)), [0, 2, 3, 1] + list(range(K, 2 * K))
+in_order, early = (None, list(range(2 * K))), (0, [0, 2, 3, 1] + list(range(K, 2 * K)))
 cases = {
     "strips": (lambda i: rtp(i, STRIPS), early),
     "two strips, and sources in the header": (lambda i: rtp(i, changed(4, 0x12), b"abcdefgh"), early),
@@ -119,7 +127,7 @@ cases = {
     "the extension's bytes without the bit for it": (lambda i: rtp(i) [:12] + STRIPS + bytes([i]), in_order),
     "no RTP": (lambda i: rtp(i, STRIPS, first=0x40), in_order),
     "cut off": (lambda i: rtp(i, STRIPS)[:31 - i], in_order),
-    "only some of them strips": (lambda i: rtp(i, STRIPS if i == 3 else b""), [0, 3, 1, 2] + list(range(K, 2 * K))),
+    "only some of them strips": (lambda i: rtp(i, STRIPS if i == 3 else b""), (1, [0, 3, 1, 2] + list(range(K, 2 * K)))),
 }
 for name, (make, want) in cases.items():
     got = through(make)

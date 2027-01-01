@@ -86,4 +86,11 @@ bash tools/make_vectors.sh "$work/vectors" "$work/wfb_tools"
 python3 test/oipc_rx_parity.py "$work/vectors" "$work/wfb_rx" "$work/oipc_rx" "$work/wfb_tools/wfb_tx"
 TMPDIR="$work" python3 test/oipc_rx_early_test.py "$work/vectors" "$work/oipc_rx" "$work/wfb_tools/wfb_tx"
 
+# Both programs together, from the real wfb_tx to the fake decoder
+cc -std=c11 -Wall -Wextra -Werror -Iinclude service/oipc_play.c -o "$work/oipc_play"
+cc -std=c11 -Wall -Wextra -Werror -Iinclude \
+  service/oipc_{rtp,join,video,view}.c service/{video_out,panel_out,fpvos_enlarge}.c test/oipc_video_hal_fake.c \
+  -o "$work/oipc_view" -Wl,--wrap=dlopen -Wl,--wrap=dlsym -Wl,--wrap=dlerror -lpthread -ldl -lm
+TMPDIR="$work" python3 -B test/oipc_rx_view_test.py "$work/vectors" "$work/oipc_rx" "$work/wfb_tools/wfb_tx" "$work/oipc_play" "$work/oipc_view"
+
 echo "lane-o-rx passed"

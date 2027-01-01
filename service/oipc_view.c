@@ -34,8 +34,10 @@
 #define OIPC_VIEW_CODEC_AUTO (-1)
 #define OIPC_VIEW_CODEC_BAD  (-2)
 #define OIPC_VIEW_TELL_US 10000000u
-/* Data packets of a repair block (wfb_tx -k): how far behind a packet of a strip can come, as oipc_rx does not hold those back. */
-#define OIPC_VIEW_FEC_K 8u
+/* Data packets of a repair block (wfb_tx -k): how far behind a packet of a strip can come, as oipc_rx does not hold those back. It tells
+ * the number in front of the first strip, so this is for the quarter of a second that a viewer started later may have to do without: the
+ * largest that is known from an air unit. Too large only means that the strip after a real loss comes later. */
+#define OIPC_VIEW_FEC_K 12u
 #define OIPC_VIEW_UNREAD_MOST 16384u /* the socket holds fewer, but somebody may still be sending */
 
 static volatile sig_atomic_t g_stop;
@@ -94,15 +96,35 @@ static int env_on(const char *name)
     return v != NULL && strcmp(v, "1") == 0;
 }
 
-static struct oipc_video *open_pipe(int codec)
+/* OIPC_VIEW_FEC_K, which then also holds against what oipc_rx tells. 0: not set */
+static int fec_k_cfg(unsigned *k)
+{
+    const char *v = getenv("OIPC_VIEW_FEC_K");
+
+    if (v == NULL || *v < '0' || *v > '9') {
+        return 0;
+    }
+    *k = (unsigned)atoi(v);
+    return 1;
+}
+
+/* What oipc_rx tells: "OIPCFEC" and how many data packets a repair block has. -1: it is none of these; 0: with a number that cannot be */
+static int told_fec_k(const uint8_t *buf, size_t n)
+{
+    if (n != 8u || memcmp(buf, "OIPCFEC", 7) != 0) {
+        return -1;
+    }
+    return buf[7] <= OIPC_RTP_STRIP_FEC_K ? buf[7] : 0;
+}
+
+static struct oipc_video *open_pipe(int codec, unsigned fec_k)
 {
     const char *hold = getenv("OIPC_VIEW_HOLD");
     const char *rate = getenv("OIPC_VIEW_RATE");
-    const char *fec_k = getenv("OIPC_VIEW_FEC_K");
     struct oipc_video *pipe = oipc_video_create((enum oipc_rtp_codec)codec, 0, 0, hide_gui_cfg(), OIPC_VIEW_REORDER);
 
     oipc_video_hold(pipe, hold != NULL && strcmp(hold, "1") == 0);
-    oipc_video_fec_k(pipe, fec_k != NULL && *fec_k >= '0' && *fec_k <= '9' ? (unsigned)atoi(fec_k) : OIPC_VIEW_FEC_K);
+    oipc_video_fec_k(pipe, fec_k);
     if (rate != NULL && *rate >= '0' && *rate <= '9') {
         oipc_video_rate(pipe, atoi(rate));
     }
@@ -277,6 +299,8 @@ static int run_loop(int port, int codec)
     struct oipc_video *pipe = NULL;
     struct oipc_stream stream;
     struct view_counts counts = {0, 0};
+    unsigned fec_k = OIPC_VIEW_FEC_K;
+    const int fec_k_set = fec_k_cfg(&fec_k);
     uint64_t tell_us = mono_us() + OIPC_VIEW_TELL_US;
     int told_codec = 0;
     int auto_codec = OIPC_STREAM_UNKNOWN;
@@ -296,7 +320,7 @@ static int run_loop(int port, int codec)
     oipc_stream_init(&stream);
     /* With "auto" the first parameter set opens it. */
     if (codec != OIPC_VIEW_CODEC_AUTO) {
-        pipe = open_pipe(codec);
+        pipe = open_pipe(codec, fec_k);
     }
     if (!pipe && codec != OIPC_VIEW_CODEC_AUTO) {
         fprintf(stderr, "oipc_view: video pipeline unavailable\n");
@@ -365,6 +389,7 @@ static int run_loop(int port, int codec)
             uint8_t buf[OIPC_VIEW_RX_BUF];
             ssize_t n;
             enum oipc_stream_verdict what;
+            int told;
 
             n = view_recv(fd, buf, sizeof buf, MSG_DONTWAIT | MSG_TRUNC);
             if (n < 0) {
@@ -383,6 +408,15 @@ static int run_loop(int port, int codec)
                 break;
             }
             if (n > (ssize_t)sizeof buf) {
+                continue;
+            }
+            told = told_fec_k(buf, (size_t)n);
+            if (told >= 0) {
+                if (told > 0 && !fec_k_set && (unsigned)told != fec_k) {
+                    fec_k = (unsigned)told;
+                    oipc_video_fec_k(pipe, fec_k);
+                    fprintf(stderr, "oipc_view: a repair block has %u packets\n", fec_k);
+                }
                 continue;
             }
             counts.packets++;
@@ -408,7 +442,7 @@ static int run_loop(int port, int codec)
                 } else {
                     auto_codec = stream.codec;
                     fprintf(stderr, "oipc_view: the air unit sends %s\n", codec_name(auto_codec));
-                    pipe = open_pipe(auto_codec);
+                    pipe = open_pipe(auto_codec, fec_k);
                     if (!pipe) {
                         break;
                     }
