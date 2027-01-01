@@ -19,6 +19,34 @@ ffmpeg -f lavfi -i testsrc2=s=1280x720:r=60 -t 10 -pix_fmt yuv420p -c:v libx264 
 
 `bash test/lane-o-play.sh film.h265 600` tries it on a PC first (600: the number of its pictures).
 
+## A film of pictures in strips
+
+[Pictures in strips](strips.md) go through the decoder as many small pictures. `tools/make_strip_film.py` makes such a film with
+ffmpeg and checks it on the PC, with one software decoder (`hd90`, `720`, `480` or `480x3`; 5 seconds unless `--seconds` says otherwise):
+
+```sh
+python3 tools/make_strip_film.py hd90 strips.h265
+```
+
+It prints the two commands to play what it wrote, each answering another question:
+
+| File | Started with | Answers |
+|---|---|---|
+| `strips.joined.h265` | `-r 360` | Does DJI's decoder take the joined stream, and how fast? |
+| `strips.h265` | `-s 0,208,432,656 -r 360` | The same with the packets of an air unit: does `oipc_view` put them together and join them in time? |
+
+`-r` counts strips: 360 is 90 pictures a second, 400 is the most. `--late` lets some strips in the joined file come behind the next ones, as
+after a repaired packet. `--keep-level` leaves the level of a single strip in its headers; with `-s`, `OIPC_VIEW_RATE=0` in front of the
+command does the same. Try that if the decoder refuses the film. Whether DJI's decoder takes late strips is a question of its own
+([strips.md](strips.md)), so play the film without `--late` first.
+
+**`oipc_view` does not put the strips in their place yet:** it shows them one after the other, as small pictures. What counts is its last
+line, where `pictures=` and `decoded=` have to be equal, with `errors=0`, and with `-s` a second line:
+
+```text
+oipc_view: strips=4 rows=896 given=5400 lost=0 late=0 waited=0 unusable=0
+```
+
 ## Before the start
 
 - tinkerglass runs (`tg start`): it hides DJI's home picture and gives it back.

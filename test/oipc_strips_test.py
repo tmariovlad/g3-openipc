@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Pictures in strips from oipc_play's packets to the decoder: what it is given, under which number, and what a loss does.
+
+usage: oipc_strips_test.py OIPC_PLAY OIPC_VIEW OIPC_STRIPS_RIG
+"""
+import collections
+import os
+import random
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+
+import oipc_join_ref as ref
+from oipc_strip_streams import four, in_order
+
+PLAY, VIEW, RIG = (os.path.abspath(x) for x in sys.argv[1:4])
+WORK = tempfile.mkdtemp(prefix="oipc_strips_")
+RUNNING, SIZE_CHANGED = 0, 1
+PICTURES = 24
+
+# width, rows of a strip, rows that the SPS cuts off below, first rows, the seams that come of it
+Form = collections.namedtuple("Form", "width height cut tops seams")
+FORMS = [
+    Form(1600, 240, 0, (0, 208, 432, 656), (224, 440, 664, 896)),
+    Form(1600, 240, 16, (0, 208, 432, 656), (224, 440, 664, 896)),
+    Form(1280, 192, 0, (0, 176, 352, 528), (184, 360, 536, 720)),
+    Form(640, 128, 0, (0, 112, 224, 352), (120, 232, 352, 480)),
+    Form(640, 160, 0, (0, 160, 320), (160, 320, 480, 480)),
+    Form(640, 240, 0, (0, 240), (240, 480, 480, 480)),
+]
+
+
+def film(form, seed=1, **more):
+    return four(seed, PICTURES, strips=len(form.tops), w=form.width, h=form.height + form.cut, crop=form.cut, **more)
+
+
+def one_film(strips):
+    return b"".join(strips[k][n] for n, k in in_order(PICTURES, len(strips)))
+
+
+def write(name, data):
+    path = os.path.join(WORK, name)
+    with open(path, "wb") as f:
+        f.write(data)
+    return path
+
+
+def rows(form):
+    return ",".join(map(str, form.tops))
+
+
+def play(path, *args):
+    """-> the packets that oipc_play sends"""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 21)
+        s.settimeout(0.7)
+        p = subprocess.Popen([PLAY, "-n", "-l", "1", "-p", str(s.getsockname()[1]), *args, path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        got = []
+        try:
+            while True:
+                got.append(s.recv(65535))
+        except socket.timeout:
+            pass
+        log = p.communicate(timeout=10)[0].decode()
+        assert p.returncode == 0, log
+        return got
+
+
+Ext = collections.namedtuple("Ext", "strips strip last packet picture rows tops")
+
+
+def ext(p):
+    """Read after docs/strips.md, not with the code under test"""
+    assert p[0] == 0x90 and p[12:16] == b"QS\0\4" and p[16] >> 4 == 1 and p[17] & 0x0D == 0
+    return Ext(p[16] & 15, p[17] >> 4, p[17] >> 1 & 1, *struct.unpack(">HHH", p[18:24]), struct.unpack(">4H", p[24:32]))
+
+
+Result = collections.namedtuple("Result", "opened given refused state counts form seams")
+Counts = collections.namedtuple("Counts", "given lost late waited unusable")
+
+
+def decoder_gets(packets, hold=0, rate=None):
+    """`packets`: packets, or b"X" and b"R" (see the rig). `given`: [(number, access unit)]"""
+    data = b"".join(p if p in (b"X", b"R") else b"P" + struct.pack(">H", len(p)) + p for p in packets)
+    r = subprocess.run([RIG, str(hold)] + ([] if rate is None else [str(rate)]), input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert r.returncode == 0, r.stderr.decode(errors="replace")
+    out, at, opened, given, refused = r.stdout, 0, [], [], []
+    while out[at:at + 1] != b"E":
+        op, at = out[at:at + 1], at + 1
+        if op == b"O":
+            opened.append(struct.unpack_from(">II", out, at))
+            at += 8
+        elif op == b"A":
+            pts, n = struct.unpack_from(">QI", out, at)
+            given.append((pts, out[at + 12:at + 12 + n]))
+            at += 12 + n
+        else:
+            assert op == b"N", op
+            refused += struct.unpack_from(">Q", out, at)
+            at += 8
+    v = struct.unpack_from(">18I", out, at + 1)
+    return Result(opened, given, refused, v[0], Counts(*v[1:6]), v[6:14], v[14:18])
+
+
+def expected(strips, order, rate=120):
+    m = ref.Merger(len(strips), rate=rate)
+    return [m.feed(1 + n, k, strips[k][n]) for n, k in order]
+
+
+def where(result, count):
+    """-> picture, counted from the first one that came, and strip of each access unit"""
+    first = result.given[0][0] // count
+    return [(pts // count - first, pts % count) for pts, _ in result.given]
+
+
+def by_strip(packets):
+    out = collections.OrderedDict()
+    for p in packets:
+        out.setdefault((ext(p).picture, ext(p).strip), []).append(p)
+    return out
+
+
+def test_packets():
+    """What oipc_play sends is what docs/strips.md says."""
+    for form in FORMS:
+        strips, count = film(form), len(form.tops)
+        packets = play(write("film", one_film(strips)), "-s", rows(form), "-r", "400")
+        assert max(map(len, packets)) <= 1412
+        groups = by_strip(packets)
+        assert list(groups) == in_order(PICTURES, count), "strip after strip, picture after picture"
+        for (n, k), g in groups.items():
+            e = [ext(p) for p in g]
+            assert {(x.strips, x.rows, x.tops) for x in e} == {(count, form.seams[count - 1], form.tops + (0,) * (4 - count))}
+            assert [x.packet for x in e] == list(range(len(g))) and [x.last for x in e] == [0] * (len(g) - 1) + [1]
+            assert [p[1] >> 7 for p in g] == [0] * (len(g) - 1) + [int(k == count - 1)], "the marker ends the picture, not the strip"
+            assert {p[4:8] for p in g} == {groups[n, 0][0][4:8]}
+        seq = [int.from_bytes(p[2:4], "big") for p in packets]
+        assert all((b - a) & 0xFFFF == 1 for a, b in zip(seq, seq[1:]))
+
+
+def test_all_forms():
+    """The decoder gets what the joiner's Python twin makes, each picture under its number, and the strips say where they belong."""
+    for form in FORMS:
+        strips, count = film(form), len(form.tops)
+        r = decoder_gets(play(write("film", one_film(strips)), "-s", rows(form), "-r", "400"))
+        assert r.state == RUNNING and r.opened == [(form.width, form.height + form.cut)], (form, r.opened)
+        assert where(r, count) == in_order(PICTURES, count) and r.given[0][0] > 0
+        assert [au for _, au in r.given] == expected(strips, in_order(PICTURES, count)), form
+        assert r.counts == (count * PICTURES, 0, 0, 0, 0)
+        assert r.form == (count, form.width, form.height, form.seams[count - 1], *form.tops, *[0] * (4 - count))
+        assert r.seams == form.seams, (form, r.seams)
+
+
+def packets_for(form, **more):
+    strips = film(form, **more)
+    return strips, by_strip(play(write("film", one_film(strips)), "-s", rows(form), "-r", "400"))
+
+
+def flat(groups):
+    return [p for g in groups for p in g]
+
+
+def test_lost_strip():
+    """None of its packets, or one of them: the other strips come as before, and the lost one is named by nobody."""
+    for form in (FORMS[0], FORMS[4]):
+        strips, groups = packets_for(form, apart=False)
+        for gone in ((10, 1), (3, 0), (7, len(strips) - 1)):
+            order = [x for x in groups if x != gone]
+            for some in (groups[gone][1:], []):
+                r = decoder_gets(flat(some if x == gone else g for x, g in groups.items()))
+                assert where(r, len(strips)) == order and [au for _, au in r.given] == expected(strips, order), (form, gone)
+                assert r.counts.lost == 1 and r.counts.given == len(order) and r.state == RUNNING
+
+
+def test_repaired_packet():
+    """It comes behind later strips. They do not wait for it, and its strip still goes to the decoder when it is there."""
+    for form in (FORMS[0], FORMS[4]):
+        strips, groups = packets_for(form, apart=False)
+        late = (9, 0)
+        group = groups[late]
+        behind = (9, 2)
+        sent = flat(group[:-1] if x == late else g + group[-1:] * (x == behind) for x, g in groups.items())
+        order = [x for x in groups if x != late]
+        order.insert(order.index(behind) + 1, late)
+        r = decoder_gets(sent)
+        assert where(r, len(strips)) == order and [au for _, au in r.given] == expected(strips, order), form
+        assert r.counts == (len(order), 0, 0, 0, 0)
+        # a packet twice, or a strip that comes when its next picture was already shown: nothing
+        sent = flat(g + g[-1:] for g in groups.values()) + groups[9, 0]
+        assert decoder_gets(sent).given == decoder_gets(flat(groups.values())).given
+
+
+def test_hold():
+    strips, groups = packets_for(FORMS[0], poc_bits=8)  # strip 2 has a keyframe at 11
+    sent = flat(g for x, g in groups.items() if x != (8, 2))
+    r = decoder_gets(sent, hold=1)
+    assert set(groups) - set(where(r, 4)) == {(8, 2), (9, 2), (10, 2)} and r.counts[1:] == (1, 0, 2, 0)
+    assert set(groups) - set(where(decoder_gets(sent), 4)) == {(8, 2)}
+
+
+def test_level():
+    """The rate reaches the joiner, in oipc_view as well."""
+    strips, groups = packets_for(FORMS[2])
+    for rate in (0, 90, 300):
+        r = decoder_gets(flat(groups.values()), rate=rate)
+        assert [au for _, au in r.given] == expected(strips, in_order(PICTURES, 4), rate), rate
+    dump = write("dump", b"")
+    for rate, want in (("300", 300), ("0", 0), ("x", 120)):
+        write("dump", b"")
+        log = through_view(FORMS[2], write("film", one_film(strips)), dump, 400, 1, OIPC_VIEW_RATE=rate)
+        with open(dump, "rb") as f:
+            assert f.read() == b"".join(expected(strips, in_order(PICTURES, 4), want)), (rate, log)
+
+
+def test_refused():
+    """What the decoder did not take is never named as a reference."""
+    strips, groups = packets_for(FORMS[0], apart=False)
+    for gone in ((10, 1), (23, 3)):
+        order = [x for x in groups if x != gone]
+        r = decoder_gets(flat([b"X"] * (x == gone) + g for x, g in groups.items()))
+        assert where(r, 4) == order and [au for _, au in r.given] == expected(strips, order) and len(r.refused) == 1
+
+
+def test_changes():
+    """Another form, or whole pictures, needs another decoder. So does nothing else, not even strips that lead to no picture."""
+    a = flat(packets_for(FORMS[0])[1].values())
+    b = flat(packets_for(FORMS[3])[1].values())
+    whole = play(write("whole", b"".join(film(FORMS[2])[0])), "-r", "400")
+    assert whole[0][0] == 0x80
+    for first, then in ((a, b), (b, a), (a, whole), (whole, b)):
+        assert decoder_gets(first + [b"R"] + then).state == SIZE_CHANGED
+    lone = [p for p in a if ext(p).strip == 1]
+    r = decoder_gets(lone + [b"R"] + whole)
+    assert r.state == RUNNING and r.opened == [(1280, 192)] and len(r.given) == PICTURES and r.counts.given == 0
+    r = decoder_gets(a + [b"R"] + a)
+    assert r.state == RUNNING and len(r.given) == 8 * PICTURES and [x for x, _ in r.given] == sorted({x for x, _ in r.given})
+    assert ref.nal_type(ref.nals(r.given[4 * PICTURES][1])[3]) == 19, "a new beginning is an IDR picture"
+
+
+def test_strips_that_do_not_fit():
+    """The rows of the packets and the size in the SPS must agree, or nothing is opened."""
+    _, groups = packets_for(FORMS[0])
+    wrong = [p[:22] + struct.pack(">H", 900) + p[24:] for p in flat(groups.values())]
+    r = decoder_gets(wrong)
+    assert r.opened == [] and r.given == [] and r.counts.unusable > 0
+    path = write("film", one_film(film(FORMS[0])))
+    for bad in ("0", "", "0,208,432,", "0,208,432,656,880", "0,208,432,656,", "0,250,432,656", "16,208,432,656", "0,209,432,656", "0,208,x,656", "0,208,208,656", "-16,0"):
+        p = subprocess.run([PLAY, "-n", "-s", bad, path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+        assert p.returncode == 2 and b"do not make up a picture" in p.stdout, (bad, p.stdout)
+
+
+def test_garbage():
+    """Packets with bits turned over, cut, doubled, left out and in the wrong order, under sanitizers"""
+    rng = random.Random(3)
+    clean = [flat(packets_for(f, seed=s)[1].values()) for s, f in enumerate(FORMS)]
+    given = 0
+    for _ in range(60):
+        out = []
+        for p in rng.choice(clean):
+            what, p = rng.randrange(30), bytearray(p)
+            if what == 0:
+                p[rng.randrange(len(p))] ^= 1 << rng.randrange(8)
+            elif what == 1:
+                p[rng.randrange(12, 32)] = rng.randrange(256)
+            elif what == 2:
+                del p[rng.randrange(len(p)):]
+            elif what == 3:
+                out.append(bytes(p))
+            elif what == 4:
+                continue
+            out.append(bytes(p))
+            if what == 5 and len(out) > 9:
+                out.insert(-rng.randrange(1, 9), out.pop())
+        out = [p for p in out if p not in (b"X", b"R")]
+        given += len(decoder_gets(out, rng.randrange(2)).given)
+    assert given > 500, given
+
+
+def through_view(form, path, dump, rate, rounds, **more):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    env = dict(os.environ, OIPC_PLAY_VIEW=VIEW, OIPC_VIEW_HIDE_GUI="0", OIPC_PLAY_DECODERS=os.path.join(WORK, "none"), OIPC_FAKE_DUMP=dump, **more)
+    p = subprocess.run([PLAY, "-p", str(port), "-l", str(rounds), "-s", rows(form), "-r", str(rate), path], env=env, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, timeout=60, text=True)
+    assert p.returncode == 0, p.stdout
+    return p.stdout
+
+
+def test_programs():
+    """oipc_play starts the real oipc_view, whose decoder is fake, at the speeds of docs/strips.md. The film goes round, and ends in the middle of a picture."""
+    for form, rate in ((FORMS[0], 360), (FORMS[1], 360), (FORMS[2], 400), (FORMS[3], 400), (FORMS[4], 240)):
+        strips, count = film(form), len(form.tops)
+        path, dump = write("film", one_film(strips) + strips[0][0]), write("dump", b"")
+        log = through_view(form, path, dump, rate, 3)
+        total = 3 * PICTURES * count
+        assert f"pictures={total} refused=0 decoded={total} ready={total} " in log, log
+        assert f"oipc_view: strips={count} rows={form.seams[count - 1]} given={total} lost=0 late=0 waited=0 unusable=0\n" in log, log
+        m = ref.Merger(count)
+        want = [m.feed(1 + PICTURES * r + n, k, strips[k][n]) for r in range(3) for n, k in in_order(PICTURES, count)]
+        with open(dump, "rb") as f:
+            assert f.read() == b"".join(want), form
+
+
+for name, test in list(globals().items()):
+    if name.startswith("test_"):
+        test()
+        print(name + ": ok", flush=True)
