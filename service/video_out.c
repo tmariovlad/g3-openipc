@@ -248,7 +248,7 @@ struct fpvos_video_out {
     unsigned fill_have, fill_ever; /* its strips; those that the buffer ever got, until there is a whole picture */
     int reseat;                 /* the panel was off: it gets the picture anew */
     struct oipc_beam beam;
-    double copy_us;             /* what a strip costs */
+    double copy_us, copy_mean_us; /* what a strip costs: at most, and mostly */
     struct { uint64_t n; double at; } wants[N_WANTS]; /* the last pictures, and how late a refresh their strips want: strip_wants() */
     uint32_t strips_shown, strips_after, strips_replaced, strips_kept, strips_raced;
 
@@ -1017,8 +1017,10 @@ static int copy_strip(fpvos_video_out *v, void *to, void *from, int k, int whole
     return r;
 }
 
-/* So much it may cost the next time: the most of late, but not for ever what was once held up */
+/* So much it may cost the next time: the most of late, but not for ever what was once held up. And what it mostly costs: by the most,
+ * one slow copy would have the next strips left out though there was time for them. */
 static void copy_took(fpvos_video_out *v, double us) {
+    v->copy_mean_us += (fmin(us, COPY_MOST_US) - v->copy_mean_us) * 0.02;
     v->copy_us = us > v->copy_us ? fmin(us, COPY_MOST_US) : v->copy_us + (us - v->copy_us) * 0.02;
 }
 
@@ -1078,7 +1080,7 @@ static double fill_until(const fpvos_video_out *v) {
     if (v->fill < 0 || !v->fill_have || v->last < 0 || v->direct || !v->pace.locked || !v->cadence.valid) return 0.0;
     int missing = 0;
     for (int k = 0; k < v->q.count; k++) missing += !(v->fill_have >> k & 1u);
-    const double work = missing * v->copy_us + (v->enlarge.n ? (double)v->enlarge.us_sum / v->enlarge.n : 0.0);
+    const double work = missing * v->copy_mean_us + (v->enlarge.n ? (double)v->enlarge.us_sum / v->enlarge.n : 0.0);
     return oipc_cadence_of(&v->cadence, v->fill_n) + v->pace.latency - v->lead - 100.0 - work;
 }
 
@@ -1200,7 +1202,7 @@ static int direct_step(fpvos_video_out *v, double *until) {
 static void strip_wants(fpvos_video_out *v, int k, uint64_t n, double now) {
     if (!v->follow || !v->cadence.valid) return;
     const int i = (int)(n % N_WANTS);
-    double at = now + v->copy_us;
+    double at = now + (v->direct ? v->copy_us : v->copy_mean_us);
     if (v->direct) { /* written before the panel, with the timing that it will have, gets to its rows */
         at += OIPC_BEAM_BEFORE - (OIPC_BEAM_BLANK + v->panel_top + oipc_strips_seam(&v->q, k)) * (v->pace.h / OIPC_BEAM_CLOCK);
     } else if (v->enlarge.n) at += (double)v->enlarge.us_sum / v->enlarge.n;
@@ -1661,7 +1663,7 @@ static fpvos_video_out *open_video(int codec, int width, int height, int hide_gu
     v->pic_w = width;
     v->pic_h = height;
     v->fill = v->last = v->front = -1;
-    v->copy_us = COPY_FIRST_US;
+    v->copy_us = v->copy_mean_us = COPY_FIRST_US;
     if (q) {
         v->q = *q;
         v->direct = g_prefs.direct;
