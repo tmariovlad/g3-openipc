@@ -67,13 +67,24 @@ int panel_out_open(panel_out *p, void *hal, void *disp) {
     return w[T_KHZ] == k_timing[T_KHZ] && w[T_W] == k_timing[T_W] && w[T_ROWS] == k_timing[T_ROWS] && fabs(rate(p) - 100.0) < 1.0 ? 0 : -1;
 }
 
+/* The other end of the socket is closed when the guard has ended, by whatever */
+static int guard_lives(const panel_out *p) {
+    struct pollfd f = { .fd = p->guard, .events = POLLIN };
+    return p->guard >= 0 && poll(&f, 1, 0) == 0;
+}
+
 /* The child does nothing but system calls before it runs our program anew: other threads may hold any lock. */
 static int guard_start(panel_out *p) {
-    if (p->guard >= 0) return 0;
+    if (guard_lives(p)) return 0;
+    if (p->guard >= 0) {
+        fprintf(stderr, "panel: the guard process has ended\n");
+        (void)close(p->guard);
+        p->guard = -1;
+    }
     int fd[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, fd) != 0) return -1;
     (void)fcntl(fd[1], F_SETFD, FD_CLOEXEC);
-    char *const argv[] = { (char *)"fpvos_view", (char *)"panel-guard", NULL };
+    char *const argv[] = { (char *)"oipc_view", (char *)"panel-guard", NULL };
     char *envp[128]; /* as ours, for the libraries' path, but never the preload */
     int n = 0;
     for (char **e = environ; e && *e && n < 127; e++) if (strncmp(*e, "LD_PRELOAD=", 11) != 0) envp[n++] = *e;
@@ -100,16 +111,41 @@ static int guard_start(panel_out *p) {
     return 0;
 }
 
+int panel_out_guarded(panel_out *p) { return guard_start(p); }
+
+#define GUARD_TERM_MS 2000.0 /* the session gives the viewer 1.7 s to end, tinkerglass both 3: this leaves one for the reset */
+#define GUARD_TRIES   20     /* each is ten, see own_again() */
+
+static volatile sig_atomic_t g_term;
+static void on_term(int sig) { (void)sig; g_term = 1; }
+
+static int reset_for_sure(int (*reset)(void)) {
+    int r = -1;
+    for (int i = 0; i < GUARD_TRIES && (r = reset()) != 0; i++) usleep(300000);
+    return r;
+}
+
 int panel_out_guard_main(int (*reset)(void)) {
+    struct sigaction term = { .sa_handler = on_term };
+    (void)sigaction(SIGTERM, &term, NULL);
     signal(SIGINT, SIG_IGN);
-    signal(SIGTERM, SIG_IGN);
     signal(SIGHUP, SIG_IGN);
     signal(SIGPIPE, SIG_IGN);
     char c = 'r';
-    if (write(0, &c, 1) != 1) return 1;
+    (void)!write(0, &c, 1); /* nobody may be there to read it: then the end comes at once below */
+    for (double until = 0.0;;) {
+        struct pollfd f = { .fd = 0, .events = POLLIN };
+        const int there = poll(&f, 1, 100);
+        if (there > 0 || (there < 0 && errno != EINTR)) break;
+        if (g_term && until == 0.0) until = mono_us() + GUARD_TERM_MS * 1e3;
+        if (until > 0.0 && mono_us() > until) {
+            (void)reset(); /* it hangs. It may still set its timing again, so its end is waited for all the same */
+            until = INFINITY;
+        }
+    }
     ssize_t n;
     do n = read(0, &c, 1); while (n < 0 && errno == EINTR);
-    return n == 1 && c == 'q' ? 0 : reset();
+    return n == 1 && c == 'q' ? 0 : reset_for_sure(reset);
 }
 
 static int output_on(panel_out *p) {

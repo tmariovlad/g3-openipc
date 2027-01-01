@@ -32,12 +32,17 @@ int panel_out_align(panel_out *p, int h, int v, double at, double *refresh);
 int panel_out_is_ours(const panel_out *p);
 /* The next panel_out_align() sets the timing even if it is the same: the panel does not do what the driver says */
 void panel_out_again(panel_out *p);
+/* Is the guard process still there? If not, another one is started. Returns -1 if that fails: restore the panel then. */
+int panel_out_guarded(panel_out *p);
 /* Its own mode again, if it was changed, and the output on */
 int panel_out_restore(panel_out *p);
 /* The same without having opened it: for the guard */
 int panel_out_reset(void *hal, void *disp);
 
-/* `fpvos_view panel-guard`: waits on stdin; without a 'q' before its end, resets the panel */
+/* `oipc_view panel-guard`: waits on stdin; without a 'q' before its end, resets the panel. By hand: with </dev/null.
+ *
+ * tinkerglass stops a mod by SIGTERM to all of its programs, this one too, and SIGKILL 3 s later. So it does not end at a
+ * SIGTERM, but resets the panel in time before the SIGKILL if the viewer has neither done so nor ended by then. */
 int panel_out_guard_main(int (*reset)(void));
 
 #endif /* FPVOS_PANEL_OUT_H */

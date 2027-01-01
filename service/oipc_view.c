@@ -9,6 +9,7 @@
 #include "oipc_view.h"
 #include "oipc_stream.h"
 #include "oipc_video.h"
+#include "panel_out.h"
 #include "video_out.h"
 
 #include <errno.h>
@@ -404,6 +405,11 @@ int oipc_view_main_entry(int argc, char **argv)
     int port = 0;
     int codec = OIPC_VIEW_CODEC_AUTO;
     int opt;
+
+    /* How panel_out.c starts us a second time: it mends the panel's timing when the first ends without having done so */
+    if (argc == 2 && strcmp(argv[1], "panel-guard") == 0) {
+        return panel_out_guard_main(fpvos_video_panel_reset);
+    }
 
     g_stop = 0;
 #ifdef OIPC_VIEW_TEST
