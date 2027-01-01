@@ -83,6 +83,19 @@ static int hide_gui_cfg(void)
     return 1;
 }
 
+static struct oipc_video *open_pipe(int codec)
+{
+    const char *hold = getenv("OIPC_VIEW_HOLD");
+    const char *rate = getenv("OIPC_VIEW_RATE");
+    struct oipc_video *pipe = oipc_video_create((enum oipc_rtp_codec)codec, 0, 0, hide_gui_cfg(), OIPC_VIEW_REORDER);
+
+    oipc_video_hold(pipe, hold != NULL && strcmp(hold, "1") == 0);
+    if (rate != NULL && *rate >= '0' && *rate <= '9') {
+        oipc_video_rate(pipe, atoi(rate));
+    }
+    return pipe;
+}
+
 static int silence_ms_cfg(void)
 {
     const char *v = getenv("OIPC_VIEW_SILENCE_MS");
@@ -163,6 +176,16 @@ static void tell(const struct view_counts *c, const struct oipc_stream *stream, 
             c->packets, c->other, stream->codec == OIPC_STREAM_UNKNOWN ? "unknown" : codec_name(stream->codec), w, h,
             oipc_video_pictures(pipe), oipc_video_refused(pipe), (unsigned)decoded, (unsigned)shown, (unsigned)skipped,
             (unsigned)errors);
+    {
+        const struct oipc_video_strip_counts n = oipc_video_strip_counts(pipe);
+        struct oipc_strips form;
+        const int open = oipc_video_strips(pipe, &form);
+
+        if (open || n.given + n.waited + n.unusable != 0u) {
+            fprintf(stderr, "oipc_view: strips=%d rows=%d given=%u lost=%u late=%u waited=%u unusable=%u\n", open ? form.count : 0,
+                    open ? form.rows : 0, n.given, n.lost, n.late, n.waited, n.unusable);
+        }
+    }
 }
 
 static void view_shutdown(struct oipc_video *pipe)
@@ -234,7 +257,7 @@ static int run_loop(int port, int codec)
     oipc_stream_init(&stream);
     /* With "auto" the first parameter set opens it. */
     if (codec != OIPC_VIEW_CODEC_AUTO) {
-        pipe = oipc_video_create((enum oipc_rtp_codec)codec, 0, 0, hide_gui_cfg(), OIPC_VIEW_REORDER);
+        pipe = open_pipe(codec);
     }
     if (!pipe && codec != OIPC_VIEW_CODEC_AUTO) {
         fprintf(stderr, "oipc_view: video pipeline unavailable\n");
@@ -337,7 +360,7 @@ static int run_loop(int port, int codec)
                 } else {
                     auto_codec = stream.codec;
                     fprintf(stderr, "oipc_view: the air unit sends %s\n", codec_name(auto_codec));
-                    pipe = oipc_video_create((enum oipc_rtp_codec)auto_codec, 0, 0, hide_gui_cfg(), OIPC_VIEW_REORDER);
+                    pipe = open_pipe(auto_codec);
                     if (!pipe) {
                         break;
                     }

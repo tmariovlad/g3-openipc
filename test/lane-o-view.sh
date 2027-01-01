@@ -21,6 +21,7 @@ CFLAGS=(
 VIDEO_SRCS=(
   service/oipc_rtp.c
   service/oipc_video.c
+  service/oipc_join.c
   service/oipc_view.c
   service/video_out.c
   service/panel_out.c
